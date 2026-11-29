@@ -51,11 +51,35 @@ fn spawn_core() -> Option<Child> {
         .ok()
 }
 
+fn load_bearer_token() -> Option<String> {
+    if let Ok(tok) = std::env::var("LINGONBERRY_API_TOKEN") {
+        let t = tok.trim().to_string();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    let home = std::env::var_os("LINGONBERRY_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| std::path::PathBuf::from(h).join(".lingonberry"))
+        })?;
+    std::fs::read_to_string(home.join("api.token"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn stop_core(state: &State<'_, CoreChild>) {
-    let _ = reqwest::blocking::Client::new()
+    let client = reqwest::blocking::Client::new();
+    let mut req = client
         .post(format!("{CORE_URL}/shutdown"))
-        .timeout(Duration::from_millis(400))
-        .send();
+        .timeout(Duration::from_millis(400));
+    if let Some(tok) = load_bearer_token() {
+        req = req.bearer_auth(tok);
+    }
+    let _ = req.send();
 
     if let Ok(mut guard) = state.0.lock() {
         if let Some(mut child) = guard.take() {
@@ -102,8 +126,11 @@ async fn fetch_core_snapshot() -> Result<serde_json::Value, String> {
 #[tauri::command]
 async fn kill_worker_pid(pid: u32) -> Result<serde_json::Value, String> {
     let client = reqwest::Client::new();
-    let resp = client
-        .post(format!("{CORE_URL}/kill/{pid}"))
+    let mut req = client.post(format!("{CORE_URL}/kill/{pid}"));
+    if let Some(tok) = load_bearer_token() {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("kill request failed: {e}"))?;

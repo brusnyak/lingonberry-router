@@ -1,0 +1,250 @@
+use crate::config::Config;
+use crate::types::{DiscoveredWorker, KeyCostTier, ModelCapability};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+/// Infers model capabilities from model identifier and provider metadata without
+/// requiring hardcoded routing tables per provider.
+pub fn probe_model_capabilities(model_id: Option<&str>, provider: &str, agent: &str) -> Vec<String> {
+    let mut caps: BTreeSet<ModelCapability> = BTreeSet::new();
+    let lower_model = model_id.unwrap_or("").to_ascii_lowercase();
+    let lower_prov = provider.to_ascii_lowercase();
+
+    if lower_model.contains("vl")
+        || lower_model.contains("vision")
+        || lower_model.contains("gemini")
+        || lower_model.contains("4o")
+    {
+        caps.insert(ModelCapability::Vision);
+    }
+
+    if lower_model.contains("reasoning")
+        || lower_model.contains("ultra")
+        || lower_model.contains("r1")
+        || lower_model.contains("o1")
+        || lower_model.contains("o3")
+        || lower_model.contains("sonnet")
+        || lower_model.contains("opus")
+        || lower_model.contains("nano-omni")
+    {
+        caps.insert(ModelCapability::Reasoning);
+    }
+
+    if lower_model.contains("coder")
+        || lower_model.contains("bolt")
+        || lower_model.contains("code")
+        || lower_model.contains("sonnet")
+        || lower_model.contains("codex")
+        || lower_model.contains("qwen3")
+        || matches!(agent, "claude" | "codex" | "opencode" | "kilo" | "pi")
+    {
+        caps.insert(ModelCapability::Coding);
+    }
+
+    if lower_model.contains("lightning")
+        || lower_model.contains("flash")
+        || lower_model.contains("instant")
+        || lower_model.contains("bolt")
+        || lower_model.contains("mini")
+        || lower_prov == "groq"
+    {
+        caps.insert(ModelCapability::Fast);
+    }
+
+    if lower_model.contains("ultra")
+        || lower_model.contains("550b")
+        || lower_model.contains("opus")
+        || lower_model.contains("sonnet")
+        || lower_prov == "openrouter"
+        || agent == "claude"
+        || agent == "codex"
+    {
+        caps.insert(ModelCapability::Orchestrator);
+    }
+
+    if lower_prov == "ollama"
+        || lower_prov == "nim"
+        || lower_prov == "groq"
+        || lower_prov == "kilo"
+        || lower_prov == "opencode"
+        || lower_model.contains(":free")
+    {
+        caps.insert(ModelCapability::Cheap);
+    }
+
+    if caps.is_empty() {
+        caps.insert(ModelCapability::Fast);
+    }
+
+    caps.into_iter().map(|c| c.as_str().to_string()).collect()
+}
+
+/// Derives required and preferred capabilities from task classification and prompt signals.
+pub fn derive_task_capabilities(task_class: &str, raw_prompt: &str) -> (Vec<String>, Vec<String>) {
+    let lower = raw_prompt.to_ascii_lowercase();
+    let mut required: BTreeSet<ModelCapability> = BTreeSet::new();
+    let mut preferred: BTreeSet<ModelCapability> = BTreeSet::new();
+
+    match task_class {
+        "engineering_build" => {
+            required.insert(ModelCapability::Coding);
+            preferred.insert(ModelCapability::Fast);
+            preferred.insert(ModelCapability::Cheap);
+        }
+        "debug_fix" => {
+            required.insert(ModelCapability::Coding);
+            required.insert(ModelCapability::Reasoning);
+            preferred.insert(ModelCapability::Fast);
+        }
+        "security_audit" => {
+            required.insert(ModelCapability::Reasoning);
+            preferred.insert(ModelCapability::Coding);
+        }
+        "research_plan" => {
+            required.insert(ModelCapability::Reasoning);
+            preferred.insert(ModelCapability::Orchestrator);
+        }
+        _ => {
+            required.insert(ModelCapability::Fast);
+            preferred.insert(ModelCapability::Cheap);
+        }
+    }
+
+    // Intent overrides from prompt signals
+    if ["screenshot", "diagram", "image", "mockup", "vision", "ui snapshot"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        required.insert(ModelCapability::Vision);
+    }
+    if ["orchestrate", "architecture", "multi-repo", "swarm", "dag"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        preferred.insert(ModelCapability::Orchestrator);
+    }
+
+    (
+        required.into_iter().map(|c| c.as_str().to_string()).collect(),
+        preferred.into_iter().map(|c| c.as_str().to_string()).collect(),
+    )
+}
+
+/// Evaluates how well a worker satisfies required + preferred capabilities.
+/// Returns `(capability_score 0.0..=1.0, missing_required_capabilities)`.
+pub fn evaluate_worker_capabilities(
+    worker: &DiscoveredWorker,
+    required: &[String],
+    preferred: &[String],
+) -> (f64, Vec<String>) {
+    let worker_caps: BTreeSet<String> = if worker.capabilities.is_empty() {
+        probe_model_capabilities(worker.model.as_deref(), &worker.provider, &worker.agent)
+            .into_iter()
+            .collect()
+    } else {
+        worker.capabilities.iter().cloned().collect()
+    };
+
+    let missing: Vec<String> = required
+        .iter()
+        .filter(|cap| !worker_caps.contains(cap.as_str()))
+        .cloned()
+        .collect();
+
+    let req_ratio = if required.is_empty() {
+        1.0
+    } else {
+        (required.len().saturating_sub(missing.len())) as f64 / required.len() as f64
+    };
+    let pref_hits = preferred
+        .iter()
+        .filter(|cap| worker_caps.contains(cap.as_str()))
+        .count();
+    let pref_ratio = if preferred.is_empty() {
+        1.0
+    } else {
+        pref_hits as f64 / preferred.len() as f64
+    };
+
+    let cost_bonus = match worker.cost_tier {
+        KeyCostTier::Local => 0.10,
+        KeyCostTier::FreeTier => 0.06,
+        KeyCostTier::MeteredPaid => 0.0,
+    };
+
+    let score = (0.70 * req_ratio + 0.20 * pref_ratio + cost_bonus).clamp(0.0, 1.0);
+    (score, missing)
+}
+
+pub fn capability_matrix_payload(workers: &[DiscoveredWorker], cfg: &Config) -> Value {
+    let worker_profiles: Vec<Value> = workers
+        .iter()
+        .map(|w| {
+            let caps = if w.capabilities.is_empty() {
+                probe_model_capabilities(w.model.as_deref(), &w.provider, &w.agent)
+            } else {
+                w.capabilities.clone()
+            };
+            json!({
+                "worker_id": w.id,
+                "agent": w.agent,
+                "provider": w.provider,
+                "model": w.model,
+                "cost_tier": w.cost_tier.as_str(),
+                "capabilities": caps,
+            })
+        })
+        .collect();
+
+    json!({
+        "taxonomy": ["reasoning", "vision", "coding", "fast", "cheap", "orchestrator"],
+        "task_policy": {
+            "engineering_build": { "required": ["coding"], "preferred": ["fast", "cheap"] },
+            "debug_fix": { "required": ["coding", "reasoning"], "preferred": ["fast"] },
+            "security_audit": { "required": ["reasoning"], "preferred": ["coding"] },
+            "research_plan": { "required": ["reasoning"], "preferred": ["orchestrator"] },
+            "general_synthesis": { "required": ["fast"], "preferred": ["cheap"] }
+        },
+        "provider_rpm": cfg.provider_rpm,
+        "workers": worker_profiles,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probes_vision_and_coding_capabilities() {
+        let vl = probe_model_capabilities(Some("nvidia/nemotron-3.5-super-vl-120b-a12b"), "nim", "pi");
+        assert!(vl.contains(&"vision".to_string()));
+        assert!(vl.contains(&"cheap".to_string()));
+
+        let bolt = probe_model_capabilities(Some("nvidia/nemotron-3.5-bolt-e4b"), "nim", "pi");
+        assert!(bolt.contains(&"coding".to_string()));
+        assert!(bolt.contains(&"fast".to_string()));
+    }
+
+    #[test]
+    fn evaluates_capability_fit_and_missing_list() {
+        let worker = DiscoveredWorker {
+            id: "pi:nim".into(),
+            agent: "pi".into(),
+            key_name: None,
+            provider: "nim".into(),
+            base_url: Some("https://integrate.api.nvidia.com/v1".into()),
+            model: Some("nvidia/nemotron-3.5-bolt-e4b".into()),
+            write_access: true,
+            path: None,
+            cost_tier: KeyCostTier::FreeTier,
+            is_remote: false,
+            ssh_host: None,
+            tunnel_port: None,
+            capabilities: vec!["coding".into(), "fast".into(), "cheap".into()],
+        };
+        let (score, missing) =
+            evaluate_worker_capabilities(&worker, &["coding".into(), "vision".into()], &["fast".into()]);
+        assert_eq!(missing, vec!["vision".to_string()]);
+        assert!(score > 0.5 && score < 0.9);
+    }
+}

@@ -20,6 +20,12 @@ struct Snapshot: Codable {
     let swarm: SwarmSummary?
     let gateway: GatewayMemorySummary?
     let specs: [KiroSpecManifest]?
+    let graphs: [GraphSpec]?
+    let graph_executions: [GraphExecutionState]?
+    let dispatch_events: [DispatchEvent]?
+    let trusted_workspaces: [TrustedWorkspace]?
+    let indexed_skills_count: Int?
+    let prompt_templates_count: Int?
 }
 
 struct Overview: Codable {
@@ -46,6 +52,9 @@ struct WorkerStatus: Codable, Identifiable {
     let cost_tier: String?
     let source: String?
     let fail_count: Int?
+    let last_used_at: Double?
+    let observed_rpm_limit: Int?
+    let observed_rpm_remaining: Int?
 
     var id: String { name }
     var isCooling: Bool { cooling_remaining_s > 0 }
@@ -199,6 +208,8 @@ struct TelemetryPoint: Codable {
 // MARK: - Readiness, Self-Config & Overnight
 
 struct ReadinessReport: Codable {
+    let daemon_ok: Bool?
+    let dispatch_ready: Bool?
     let pi_installed: Bool
     let pi_path: String?
     let mini_harness_ready: Bool
@@ -206,6 +217,10 @@ struct ReadinessReport: Codable {
     let free_keys_count: Int
     let paid_keys_count: Int
     let external_skills_count: Int
+    let indexed_cold_skills_count: Int?
+    let prompt_templates_count: Int?
+    let trusted_workspaces_count: Int?
+    let mcp_configured_agents: [String]?
     let mode: String
     let recommendations: [String]
 }
@@ -213,6 +228,82 @@ struct ReadinessReport: Codable {
 struct ReadinessEndpointResponse: Codable {
     let readiness: ReadinessReport
     let pi_install_cmd: String?
+}
+
+struct TrustedWorkspace: Codable, Identifiable {
+    let path: String
+    let project_hash: String
+    let config_sha256: String
+    let profiles: [String]
+    let trusted_at: String
+
+    var id: String { project_hash }
+}
+
+struct WorkspaceTrustCheck: Codable {
+    let trusted: Bool
+    let reason: String
+    let project_hash: String
+    let config_sha256: String?
+    let profiles: [String]
+}
+
+struct DoctorResponse: Codable {
+    let ok: Bool
+    let daemon_ok: Bool
+    let dispatch_ready: Bool
+    let token_ok: Bool
+    let needs_keys: Bool
+    let port: Int
+    let agents: Int
+    let keys: Int
+    let workers: Int
+    let readiness: ReadinessReport
+    let workspace_trust: WorkspaceTrustCheck?
+}
+
+struct SkillIndexEntry: Codable, Identifiable {
+    let id: String
+    let name: String
+    let description: String
+    let vault_root: String
+    let path: String
+    let source: String
+    let tags: [String]
+    let byte_len: Int
+    let token_estimate: Int
+    let sha256: String
+}
+
+struct SkillsSearchResponse: Codable {
+    let query: String
+    let total_indexed: Int
+    let results: [SkillIndexEntry]
+}
+
+struct PromptTemplate: Codable, Identifiable {
+    let id: String
+    let title: String
+    let category: String
+    let description: String
+    let variables: [String]
+    let template: String
+    let recommended_gate: String
+    let capabilities: [String]
+    let source: String
+}
+
+struct PromptsListResponse: Codable {
+    let prompts: [PromptTemplate]
+}
+
+struct HygieneReport: Codable {
+    let pruned_runs: Int
+    let pruned_receipts: Int
+    let pruned_worktrees: Int
+    let deduped_memory_lines: Int
+    let vacuumed: Bool
+    let ran_at: String
 }
 
 struct OvernightTicket: Codable, Identifiable {
@@ -532,6 +623,125 @@ struct SpecActionResponse: Codable {
     let ok: Bool?
     let error: String?
     let spec: KiroSpecManifest?
+    let snapshot: Snapshot?
+}
+
+// MARK: - GraphBuilder, Dispatch Events, Preflight RPM Check
+
+struct DispatchEvent: Codable, Identifiable {
+    let event_id: String
+    let ts: Double
+    let caller: String
+    let router: String
+    let worker: String
+    let key_name: String?
+    let provider: String?
+    let graph_id: String?
+    let run_id: String?
+    let node_id: String?
+    let status: String
+    let sandbox_tier: String?
+
+    var id: String { event_id }
+}
+
+struct KeyRpmMetric: Codable, Identifiable {
+    let key_name: String
+    let provider: String
+    let rpm_limit: Int
+    let rpm_used: Int
+    let headroom: Int
+    let inflight: Int
+    let cooling_remaining_s: UInt64
+    let last_used_at: Double
+    let observed_rpm_limit: Int?
+    let observed_rpm_remaining: Int?
+
+    var id: String { key_name }
+}
+
+struct RpmCheckResult: Codable {
+    let allowed: Bool
+    let provider: String
+    let rpm_limit: Int
+    let rpm_used: Int
+    let headroom: Int
+    let cooling_keys: Int
+    let recommended_key: String?
+    let recommended_wait_s: UInt64
+    let keys: [KeyRpmMetric]
+}
+
+struct GraphNode: Codable, Identifiable {
+    let id: String
+    let label: String
+    let kind: String
+    let prompt: String?
+    let worker_id: String?
+    let gate_cmd: String?
+    let nested_graph_id: String?
+    let sandbox_tier: String?
+    let x: Double?
+    let y: Double?
+}
+
+struct GraphEdge: Codable {
+    let from: String
+    let to: String
+    let condition: String
+    let match_pattern: String?
+    let max_iterations: Int?
+}
+
+struct GraphSpec: Codable, Identifiable {
+    let id: String
+    let name: String
+    let description: String
+    let created_at: String
+    let sha256_digest: String
+    let max_global_iterations: Int?
+    let nodes: [GraphNode]
+    let edges: [GraphEdge]
+}
+
+struct HumanCheckpointPrompt: Codable {
+    let node_id: String
+    let label: String
+    let message: String
+    let created_at: String?
+}
+
+struct GraphNodeResult: Codable {
+    let node_id: String
+    let status: String
+    let run_id: String?
+    let output: String?
+    let gate_passed: Bool?
+    let attempts: Int?
+}
+
+struct GraphExecutionState: Codable, Identifiable {
+    let execution_id: String
+    let graph_id: String
+    let graph_name: String
+    let status: String
+    let created_at: String
+    let updated_at: String
+    let current_wave: Int
+    let active_node_ids: [String]
+    let completed_node_ids: [String]
+    let node_results: [String: GraphNodeResult]
+    let edge_retry_counts: [String: Int]
+    let waiting_checkpoint: HumanCheckpointPrompt?
+    let error: String?
+
+    var id: String { execution_id }
+}
+
+struct GraphActionResponse: Codable {
+    let ok: Bool?
+    let error: String?
+    let execution: GraphExecutionState?
     let snapshot: Snapshot?
 }
 

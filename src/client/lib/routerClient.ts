@@ -4,22 +4,36 @@ import type {
   CookedPromptInfo,
   DiscoveredWorker,
   DiscoveryData,
+  DispatchEvent,
+  DoctorReport,
   GatewayMemorySummary,
+  GraphEdge,
+  GraphExecutionState,
+  GraphNode,
+  GraphSpec,
+  HygieneReport,
   JobRow,
+  KeyRpmMetric,
   KiroSpecManifest,
   LiveCronProcess,
   MergeQueueItem,
   OvernightSummary,
   PathLease,
+  PromptTemplate,
   ReadinessReport,
   Receipt,
+  RenderedPrompt,
+  RpmCheckResult,
   Run,
   SandboxHealth,
   SelfConfigPlan,
   SessionStep,
+  SkillDocument,
+  SkillIndexEntry,
   Snapshot,
   SwarmSummary,
   TelemetryPoint,
+  TrustedWorkspace,
   WatchdogStatus,
 } from '../../types';
 
@@ -34,6 +48,7 @@ export interface RouterRuntimeState {
   receipts: Receipt[];
   selfConfig: SelfConfigPlan;
   capabilities: CapabilitiesInfo;
+  rpmCheck?: RpmCheckResult | null;
 }
 
 function deterministicSha256Hex(input: string): string {
@@ -318,6 +333,23 @@ class StaticSandbox {
   ];
 
   private specs: KiroSpecManifest[] = [];
+  private graphs: GraphSpec[] = [];
+  private graphExecutions: GraphExecutionState[] = [];
+  private dispatchEvents: DispatchEvent[] = [];
+  private lastUsedAt = new Map<string, number>([
+    ['KILO_FREE', Date.now() / 1000 - 180],
+    ['OPENCODE_FREE', Date.now() / 1000 - 240],
+    ['NIM_1', Date.now() / 1000 - 300],
+    ['NIM_2', Date.now() / 1000 - 360],
+    ['GROQ_API_KEY', Date.now() / 1000 - 420],
+    ['GEMINI_API_KEY', Date.now() / 1000 - 480],
+  ]);
+  private rpmWindowHits = new Map<string, number[]>([
+    ['KILO_FREE', [Date.now() / 1000 - 42, Date.now() / 1000 - 19]],
+    ['OPENCODE_FREE', [Date.now() / 1000 - 33]],
+    ['NIM_1', [Date.now() / 1000 - 28]],
+  ]);
+  private observedRateLimits = new Map<string, { limit: number; remaining: number }>();
 
   private jobs: JobRow[] = [
     {
@@ -400,7 +432,184 @@ class StaticSandbox {
   private applied = new Set<string>([
     '~/.agent-skills/lingonberry-router/SKILL.md',
     '~/.lingonberry/CONSTITUTION.md',
+    '~/.claude.json',
+    '~/.codex/config.toml',
   ]);
+  private skillVaultPaths: string[] = [
+    '~/.agent-skills',
+    '~/.lingonberry/harness/skills',
+    '~/cold-skills-vault',
+  ];
+  private trustedWorkspaces: TrustedWorkspace[] = [
+    {
+      path: '~/Developer/lingonberry-router',
+      project_hash: '9e2a41c80f7d',
+      config_sha256: deterministicSha256Hex('lingonberry-router-fnox'),
+      profiles: ['staging', 'local'],
+      trusted_at: new Date(Date.now() - 86_400_000).toISOString(),
+      status: 'trusted',
+    },
+    {
+      path: '~/Developer/client-monorepo',
+      project_hash: '4c10d8a92b0e',
+      config_sha256: deterministicSha256Hex('client-monorepo-fnox'),
+      profiles: ['dev'],
+      trusted_at: new Date(Date.now() - 172_800_000).toISOString(),
+      status: 'trusted',
+    },
+  ];
+  private coldSkills: Array<SkillIndexEntry & { body: string }> = [
+    {
+      id: 'cold-rust-async-auditor',
+      name: 'rust-async-auditor',
+      description: 'Audit tokio locks, channel backpressure, and cancellation safety across async Rust crates.',
+      vault_root: '~/cold-skills-vault',
+      path: '~/cold-skills-vault/rust-async-auditor/SKILL.md',
+      source: 'cold-vault',
+      tags: ['rust', 'tokio', 'concurrency', 'audit'],
+      byte_len: 1480,
+      token_estimate: 370,
+      sha256: deterministicSha256Hex('rust-async-auditor'),
+      body: `---\nname: rust-async-auditor\ndescription: Audit tokio locks, channel backpressure, and cancellation safety across async Rust crates.\n---\n\n# Rust Async Auditor\n1. Inspect Mutex guards held across \`.await\` boundaries.\n2. Verify \`tokio::select!\` branches cancel cleanly.\n3. Gate changes with \`cargo test --locked\`.`,
+    },
+    {
+      id: 'cold-fnox-secret-hygiene',
+      name: 'fnox-secret-hygiene',
+      description: 'Scope project-local fnox profiles strictly to trusted worktrees with SHA-256 verification.',
+      vault_root: '~/cold-skills-vault',
+      path: '~/cold-skills-vault/fnox-secret-hygiene/SKILL.md',
+      source: 'cold-vault',
+      tags: ['fnox', 'secrets', 'security', 'trust'],
+      byte_len: 1290,
+      token_estimate: 320,
+      sha256: deterministicSha256Hex('fnox-secret-hygiene'),
+      body: `---\nname: fnox-secret-hygiene\ndescription: Scope project-local fnox profiles strictly to trusted worktrees with SHA-256 verification.\n---\n\n# fnox Secret Hygiene\n1. Always invoke \`fnox\` with \`FNOX_NON_INTERACTIVE=1\`.\n2. Namespace project slots with \`fnox_proj:<hash>|KEY\`.\n3. Reject untrusted repositories before loading workspace manifests.`,
+    },
+    {
+      id: 'cold-swiftui-menubar-stats',
+      name: 'swiftui-menubar-stats',
+      description: 'Stats-inspired macOS MenuBarExtra layout rules without SwiftUIMacros dependencies.',
+      vault_root: '~/.agent-skills',
+      path: '~/.agent-skills/swiftui-menubar-stats/SKILL.md',
+      source: 'global-skill',
+      tags: ['swiftui', 'macos', 'menubar', 'ui'],
+      byte_len: 1620,
+      token_estimate: 405,
+      sha256: deterministicSha256Hex('swiftui-menubar-stats'),
+      body: `---\nname: swiftui-menubar-stats\ndescription: Stats-inspired macOS MenuBarExtra layout rules without SwiftUIMacros dependencies.\n---\n\n# SwiftUI Menu Bar Layout\n1. Use \`@ViewState\` alias for CLT compatibility.\n2. Separate compact Idle/Active gauges from Classic popover.`,
+    },
+    {
+      id: 'cold-parallel-fanout-planner',
+      name: 'parallel-fanout-planner',
+      description: 'Partition repository modules into non-overlapping PathLease branches for lingonberry_fanout.',
+      vault_root: '~/.lingonberry/harness/skills',
+      path: '~/.lingonberry/harness/skills/parallel-fanout-planner/SKILL.md',
+      source: 'mini-harness',
+      tags: ['fanout', 'swarm', 'parallel', 'graph'],
+      byte_len: 1180,
+      token_estimate: 295,
+      sha256: deterministicSha256Hex('parallel-fanout-planner'),
+      body: `---\nname: parallel-fanout-planner\ndescription: Partition repository modules into non-overlapping PathLease branches for lingonberry_fanout.\n---\n\n# Parallel Fanout Planner\nSplit tasks with disjoint glob ownership and pass all branches to \`lingonberry_fanout\` in one call.`,
+    },
+  ];
+  private promptTemplates: PromptTemplate[] = [
+    {
+      id: 'parallel-fanout-audit',
+      title: 'Parallel Fanout Audit',
+      category: 'audit',
+      description: 'Split a module or subsystem review into non-overlapping security, logic, and test branches.',
+      variables: ['target', 'focus'],
+      template:
+        'Audit {{target}} across three non-overlapping tracks focusing on {{focus}}: (1) auth/secret isolation, (2) concurrency & state bugs, (3) test coverage gaps.',
+      recommended_gate: 'test',
+      capabilities: ['reasoning', 'code'],
+      source: 'built-in',
+    },
+    {
+      id: 'architecture-first-build',
+      title: 'Architecture-First Feature Spec',
+      category: 'architecture',
+      description: 'Plan explicit file boundaries, invariants, and verification gates before writing code.',
+      variables: ['feature', 'constraints'],
+      template:
+        'Design and implement {{feature}} respecting constraints: {{constraints}}. Define touched files, failure modes, and run build verification.',
+      recommended_gate: 'build',
+      capabilities: ['reasoning', 'long_context'],
+      source: 'built-in',
+    },
+    {
+      id: 'systematic-root-cause',
+      title: 'Systematic Root-Cause Debug',
+      category: 'debug',
+      description: 'Reproduce failure, isolate minimal failing unit test, verify hypothesis, and fix without regressions.',
+      variables: ['symptom', 'module'],
+      template:
+        'Investigate "{{symptom}}" in {{module}}. Write a minimal failing reproduction test before editing production code, then verify clean pass.',
+      recommended_gate: 'test',
+      capabilities: ['debugging', 'code'],
+      source: 'built-in',
+    },
+    {
+      id: 'security-review-constitution',
+      title: 'Security & Secret Audit',
+      category: 'security',
+      description: 'Check loopback auth guards, key isolation, command injection vectors, and fnox trust boundaries.',
+      variables: ['surface'],
+      template:
+        'Perform a strict security audit on {{surface}}. Check bearer token validation, path traversal, shell argument escaping, and zero-key-leak guarantees.',
+      recommended_gate: 'gitleaks',
+      capabilities: ['reasoning', 'security'],
+      source: 'built-in',
+    },
+    {
+      id: 'fnox-scoped-deploy-check',
+      title: 'Scoped fnox Profile Check',
+      category: 'ops',
+      description: 'Verify workspace SHA-256 trust and validate profile-scoped environment resolution without printing secrets.',
+      variables: ['workspace', 'profile'],
+      template:
+        'Verify workspace trust for {{workspace}} using fnox profile {{profile}} with FNOX_NON_INTERACTIVE=1, confirming key slots without exposing raw secret values.',
+      recommended_gate: 'none',
+      capabilities: ['fast'],
+      source: 'built-in',
+    },
+    {
+      id: 'cold-skill-distill',
+      title: 'Distill Cold Skill Procedure',
+      category: 'skills',
+      description: 'Synthesize minimal checklist steps from cold skill vault documentation retrieved via MCP.',
+      variables: ['skill_name', 'goal'],
+      template:
+        'Using cold skill "{{skill_name}}", distill only the executable checklist items required to accomplish: {{goal}}.',
+      recommended_gate: 'none',
+      capabilities: ['long_context'],
+      source: 'built-in',
+    },
+    {
+      id: 'cross-os-tray-sync',
+      title: 'Cross-OS Tray Parity Review',
+      category: 'architecture',
+      description: 'Verify SwiftUI, Tauri, Linux GTK4, and Windows WPF clients attach loopback bearer tokens identically.',
+      variables: ['endpoint'],
+      template:
+        'Audit macOS SwiftUI, Tauri, Linux GTK4, and Windows WPF tray clients for bearer auth compliance on {{endpoint}}.',
+      recommended_gate: 'build',
+      capabilities: ['code'],
+      source: 'built-in',
+    },
+    {
+      id: 'graph-checkpoint-workflow',
+      title: 'GraphBuilder DAG with Human Gate',
+      category: 'orchestration',
+      description: 'Compose a cyclic-safe agent -> gate -> human_checkpoint DAG workflow.',
+      variables: ['objective', 'gate_cmd'],
+      template:
+        'Build a GraphBuilder workflow for "{{objective}}" with agent execution, {{gate_cmd}} gate verification, and an owner human_checkpoint before merge.',
+      recommended_gate: 'test',
+      capabilities: ['reasoning'],
+      source: 'built-in',
+    },
+  ];
   private nextPid = 42100;
   private inflightByKey = new Map<string, number>();
   private coolingUntil = new Map<string, number>();
@@ -435,7 +644,109 @@ class StaticSandbox {
 
   constructor() {
     this.seedSpecs();
+    this.seedGraphs();
     this.seedCompletedHistory();
+  }
+
+  private seedGraphs() {
+    const specPrNodes: GraphNode[] = [
+      {
+        id: 'plan',
+        label: 'Architecture Plan',
+        kind: 'agent',
+        prompt: 'Design minimal implementation plan with explicit file boundaries and test coverage',
+        sandbox_tier: 'seatbelt',
+        x: 60,
+        y: 90,
+      },
+      {
+        id: 'implement',
+        label: 'Implement Patch',
+        kind: 'agent',
+        prompt: 'Implement planned changes strictly inside workspace scope',
+        sandbox_tier: 'seatbelt',
+        x: 270,
+        y: 90,
+      },
+      {
+        id: 'verify_gate',
+        label: 'Test & Build Gate',
+        kind: 'gate',
+        gate_cmd: 'test',
+        sandbox_tier: 'seatbelt',
+        x: 490,
+        y: 90,
+      },
+      {
+        id: 'human_signoff',
+        label: 'Owner Review Gate',
+        kind: 'human_checkpoint',
+        prompt: 'Approve diff & test gate results before merging or running release push',
+        x: 710,
+        y: 90,
+      },
+    ];
+    const specPrEdges: GraphEdge[] = [
+      { from: 'plan', to: 'implement', condition: 'always', max_iterations: 1 },
+      { from: 'implement', to: 'verify_gate', condition: 'always', max_iterations: 1 },
+      { from: 'verify_gate', to: 'implement', condition: 'on_failure_retry', max_iterations: 2 },
+      { from: 'verify_gate', to: 'human_signoff', condition: 'gate_passed', max_iterations: 1 },
+    ];
+    this.graphs.push({
+      id: 'graph-spec-pr-loop',
+      name: 'Spec-to-PR Gate Loop',
+      description:
+        'Plans implementation, executes build/test gate, pauses for human checkpoint before final PR synthesis',
+      created_at: new Date(Date.now() - 3200_000).toISOString(),
+      sha256_digest: deterministicSha256Hex(JSON.stringify({ nodes: specPrNodes, edges: specPrEdges })),
+      max_global_iterations: 8,
+      nodes: specPrNodes,
+      edges: specPrEdges,
+    });
+
+    const secNodes: GraphNode[] = [
+      {
+        id: 'audit',
+        label: 'Security Audit',
+        kind: 'agent',
+        prompt: 'Audit auth headers, sandbox rules, and key isolation across modules',
+        sandbox_tier: 'docker',
+        x: 90,
+        y: 90,
+      },
+      {
+        id: 'gitleaks_gate',
+        label: 'Gitleaks Secret Scan',
+        kind: 'gate',
+        gate_cmd: 'gitleaks',
+        sandbox_tier: 'seatbelt',
+        x: 340,
+        y: 90,
+      },
+      {
+        id: 'brief',
+        label: 'Remediation Brief',
+        kind: 'agent',
+        prompt: 'Produce concise remediation summary from verified audit findings',
+        sandbox_tier: 'seatbelt',
+        x: 600,
+        y: 90,
+      },
+    ];
+    const secEdges: GraphEdge[] = [
+      { from: 'audit', to: 'gitleaks_gate', condition: 'always', max_iterations: 1 },
+      { from: 'gitleaks_gate', to: 'brief', condition: 'gate_passed', max_iterations: 1 },
+    ];
+    this.graphs.push({
+      id: 'graph-security-audit',
+      name: 'Security Audit & Hardening',
+      description: 'Audits secrets and sandbox rules, gates with gitleaks check, summarizes findings',
+      created_at: new Date(Date.now() - 2800_000).toISOString(),
+      sha256_digest: deterministicSha256Hex(JSON.stringify({ nodes: secNodes, edges: secEdges })),
+      max_global_iterations: 6,
+      nodes: secNodes,
+      edges: secEdges,
+    });
   }
 
   private seedSpecs() {
@@ -584,6 +895,71 @@ class StaticSandbox {
         { ts: baseTs + 2.1, stage: 'gate', title: 'Diff scope & gate passed', detail: '14/14 assertions · zero secret leak', tone: 'done' },
       ],
     });
+    this.dispatchEvents.push({
+      event_id: 'evt-seed-91a4',
+      ts: baseTs,
+      caller: 'tg:owner',
+      router: 'lingonberry-core',
+      worker: 'pi:KILO_FREE',
+      key_name: 'KILO_FREE',
+      provider: 'kilo',
+      graph_id: null,
+      run_id: '91a4f02c',
+      node_id: null,
+      status: 'done',
+      sandbox_tier: 'seatbelt',
+    });
+  }
+
+  private getRpmUsedInWindow(keyName: string): number {
+    const cutoff = Date.now() / 1000 - 60;
+    const hits = (this.rpmWindowHits.get(keyName) ?? []).filter((t) => t >= cutoff);
+    this.rpmWindowHits.set(keyName, hits);
+    return hits.length;
+  }
+
+  private recordRpmHit(keyName: string) {
+    const now = Date.now() / 1000;
+    const cutoff = now - 60;
+    const hits = (this.rpmWindowHits.get(keyName) ?? []).filter((t) => t >= cutoff);
+    hits.push(now);
+    this.rpmWindowHits.set(keyName, hits);
+    this.lastUsedAt.set(keyName, now);
+  }
+
+  private emitDispatchEvent(ev: Omit<DispatchEvent, 'event_id' | 'ts' | 'router'>) {
+    this.dispatchEvents.unshift({
+      event_id: `evt-${Math.random().toString(16).slice(2, 10)}`,
+      ts: Date.now() / 1000,
+      router: 'lingonberry-core',
+      ...ev,
+    });
+    if (this.dispatchEvents.length > 60) this.dispatchEvents.length = 60;
+  }
+
+  private leaseLruFreeWorker(): DiscoveredWorker {
+    const now = Date.now() / 1000;
+    const freeWorkers = this.discovery.workers.filter(
+      (w) => w.cost_tier !== 'metered_paid' && w.key_name
+    );
+    const ranked = [...freeWorkers].sort((a, b) => {
+      const ka = a.key_name!;
+      const kb = b.key_name!;
+      const coolA = (this.coolingUntil.get(ka) ?? 0) > now ? 1 : 0;
+      const coolB = (this.coolingUntil.get(kb) ?? 0) > now ? 1 : 0;
+      if (coolA !== coolB) return coolA - coolB;
+      const infA = this.inflightByKey.get(ka) ?? 0;
+      const infB = this.inflightByKey.get(kb) ?? 0;
+      if (infA !== infB) return infA - infB;
+      const rpmA = this.getRpmUsedInWindow(ka);
+      const rpmB = this.getRpmUsedInWindow(kb);
+      if (rpmA !== rpmB) return rpmA - rpmB;
+      const luA = this.lastUsedAt.get(ka) ?? 0;
+      const luB = this.lastUsedAt.get(kb) ?? 0;
+      if (luA !== luB) return luA - luB;
+      return ka.localeCompare(kb);
+    });
+    return ranked[0] ?? this.discovery.workers[0];
   }
 
   private getWatchdogStatus(activeWorkers: number): WatchdogStatus {
@@ -599,7 +975,7 @@ class StaticSandbox {
         : null;
     const rpmUsed: Record<string, number> = {};
     for (const [prov, keys] of Object.entries(this.discovery.keys)) {
-      rpmUsed[prov] = keys.reduce((acc, k) => acc + (this.inflightByKey.get(k) ?? 0) * 3, 0);
+      rpmUsed[prov] = keys.reduce((acc, k) => acc + this.getRpmUsedInWindow(k), 0);
     }
     return {
       memory_pressure: this.simulatedPressure,
@@ -656,6 +1032,8 @@ class StaticSandbox {
       recent_notes: [...this.memoryNotes],
     };
     const readiness: ReadinessReport = {
+      daemon_ok: true,
+      dispatch_ready: true,
       pi_installed: true,
       pi_path: '/Users/dev/.cargo/bin/pi',
       mini_harness_ready: true,
@@ -663,6 +1041,10 @@ class StaticSandbox {
       free_keys_count: 6,
       paid_keys_count: 2,
       external_skills_count: 14,
+      indexed_cold_skills_count: this.coldSkills.length,
+      prompt_templates_count: this.promptTemplates.length,
+      trusted_workspaces_count: this.trustedWorkspaces.length,
+      mcp_configured_agents: ['claude', 'codex'],
       mode: 'full-harness',
       recommendations: [
         'pi-rust execution layer verified',
@@ -698,6 +1080,7 @@ class StaticSandbox {
         keys.map((k) => {
           const cool = Math.max(0, Math.ceil((this.coolingUntil.get(k) ?? 0) - now));
           const inflight = this.inflightByKey.get(k) ?? 0;
+          const obs = this.observedRateLimits.get(k);
           const status =
             cool > 0
               ? ('down' as const)
@@ -712,11 +1095,14 @@ class StaticSandbox {
             key: k,
             provider: prov,
             cooling_remaining_s: cool,
-            rpm_limit: this.providerRpmCaps.get(prov) ?? 40,
+            rpm_limit: obs ? Math.min(this.providerRpmCaps.get(prov) ?? 40, obs.limit) : (this.providerRpmCaps.get(prov) ?? 40),
             inflight,
             cost_tier: 'free_tier',
             source: 'keychain',
             fail_count: cool > 0 ? 1 : 0,
+            last_used_at: this.lastUsedAt.get(k) ?? 0,
+            observed_rpm_limit: obs?.limit ?? null,
+            observed_rpm_remaining: obs?.remaining ?? null,
           };
         })
       ),
@@ -778,6 +1164,20 @@ class StaticSandbox {
       swarm,
       gateway,
       specs: this.specs.map((s) => ({ ...s, tasks_dag: s.tasks_dag.map((t) => ({ ...t })) })),
+      graphs: this.graphs.map((g) => ({
+        ...g,
+        nodes: g.nodes.map((n) => ({ ...n })),
+        edges: g.edges.map((e) => ({ ...e })),
+      })),
+      graph_executions: this.graphExecutions.map((ge) => ({
+        ...ge,
+        node_results: { ...ge.node_results },
+        edge_retry_counts: { ...ge.edge_retry_counts },
+      })),
+      dispatch_events: [...this.dispatchEvents],
+      trusted_workspaces: this.trustedWorkspaces.map((w) => ({ ...w })),
+      indexed_skills_count: this.coldSkills.length,
+      prompt_templates_count: this.promptTemplates.length,
     };
 
     return {
@@ -792,34 +1192,18 @@ class StaticSandbox {
         rust_core_present: true,
         runtime: 'static-sandbox',
       },
+      rpmCheck: this.checkRpmHeadroom('all'),
     };
   }
 
   getSelfConfig(): SelfConfigPlan {
     const entries = [
       {
-        target: 'Global Agentic Skills + Constitution',
-        scope: 'global' as const,
-        path: '~/.agent-skills/lingonberry-router/SKILL.md',
+        target: 'Claude Native MCP Server (mcpServers)',
+        scope: 'native-mcp' as const,
+        path: '~/.claude.json',
         reason:
-          'Single shared source of truth: every agent reading global skills inherits Lingonberry routing without per-agent duplication.',
-        snippet:
-          '---\nname: lingonberry-router\ndescription: Delegate heavy, parallel, or multi-provider work via lingonberry-core.\n---\nRun `lingonberry-core route "<prompt>"` before dispatch.',
-      },
-      {
-        target: 'Shared Cross-Channel Memory (MEMORY.md)',
-        scope: 'global' as const,
-        path: '~/.lingonberry/memory/MEMORY.md',
-        reason:
-          'Shared context across Telegram, Slack, Discord, and MCP chats without per-surface fragmentation.',
-        snippet: this.memoryNotes.join('\n'),
-      },
-      {
-        target: 'MCP Tool Bridge (lingonberry-core mcp)',
-        scope: 'global' as const,
-        path: '~/.lingonberry/mcp.json',
-        reason:
-          'Exposes route, run, swarm leases, and Kiro spec approval as standard MCP tools.',
+          'Registers lingonberry-core mcp natively in Claude Code without relying on passive Markdown hints.',
         snippet: JSON.stringify(
           { mcpServers: { 'lingonberry-router': { command: 'lingonberry-core', args: ['mcp'] } } },
           null,
@@ -827,31 +1211,202 @@ class StaticSandbox {
         ),
       },
       {
-        target: 'claude (light pointer)',
-        scope: 'light-pointer' as const,
-        path: '~/.claude/CLAUDE.md',
-        reason: 'Discovered Claude Code: 2-line pointer to shared global skill.',
-        snippet:
-          '<!-- lingonberry:start -->\nRead `~/.agent-skills/lingonberry-router/SKILL.md` for subagent dispatch.\n<!-- lingonberry:end -->',
+        target: 'Codex Native MCP Server ([mcp_servers])',
+        scope: 'native-mcp' as const,
+        path: '~/.codex/config.toml',
+        reason:
+          'Merges [mcp_servers.lingonberry_router] cleanly into Codex CLI config while preserving existing settings.',
+        snippet: '[mcp_servers.lingonberry_router]\ncommand = "lingonberry-core"\nargs = ["mcp"]',
       },
       {
-        target: 'codex (light pointer)',
-        scope: 'light-pointer' as const,
-        path: '~/.codex/AGENTS.md',
-        reason: 'Discovered Codex CLI: 2-line pointer to shared global skill.',
+        target: 'OpenCode Native MCP Entry',
+        scope: 'native-mcp' as const,
+        path: '~/.config/opencode/opencode.json',
+        reason: 'Registers lingonberry-router stdio MCP tools inside OpenCode configuration.',
+        snippet: JSON.stringify(
+          { mcp: { 'lingonberry-router': { type: 'local', command: ['lingonberry-core', 'mcp'], enabled: true } } },
+          null,
+          2
+        ),
+      },
+      {
+        target: 'Global Agentic Skills + Anti-Subagent Constitution',
+        scope: 'global' as const,
+        path: '~/.agent-skills/lingonberry-router/SKILL.md',
+        reason:
+          'Enforces parallel lingonberry_fanout dispatch and lazy skills_search retrieval without bloating context.',
         snippet:
-          '<!-- lingonberry:start -->\nUse `lingonberry-core` per `~/.agent-skills/lingonberry-router/SKILL.md`.\n<!-- lingonberry:end -->',
+          '---\nname: lingonberry-router\ndescription: Delegate parallel and heavy work via lingonberry_fanout MCP.\n---\nNever invoke internal subagents; batch >=2 tasks into one lingonberry_fanout call.',
+      },
+      {
+        target: 'Shared Cross-Channel Memory (MEMORY.md)',
+        scope: 'global' as const,
+        path: '~/.lingonberry/memory/MEMORY.md',
+        reason: 'Shared context across Telegram, Slack, Discord, and MCP chats.',
+        snippet: this.memoryNotes.join('\n'),
+      },
+      {
+        target: 'Session Context Hook',
+        scope: 'session-hook' as const,
+        path: '~/.lingonberry/hooks/session-context.sh',
+        reason: 'Injects compact worker headroom + skill vault counts at agent session start.',
+        snippet: 'exec lingonberry-core discover --quiet',
       },
     ];
     return {
       os: 'macOS Primary (Apple Silicon · SwiftUI + Rust Core)',
       preferred_root: '~/.agent-skills',
       strategy:
-        'Global-first injection: canonical skill, shared MEMORY.md, and MCP bridge plus 2-line idempotent pointers.',
+        'Native MCP server wiring + anti-subagent fanout constitution + lazy cold-vault FTS5 index.',
       targets: entries.map((e) => ({
         ...e,
         status: this.applied.has(e.path) ? 'applied' : 'ready',
       })),
+    };
+  }
+
+  getDoctorReport(cwd?: string): DoctorReport {
+    const base = this.getState();
+    const trimmed = cwd?.trim();
+    const matched = trimmed
+      ? this.trustedWorkspaces.find(
+          (w) => w.path === trimmed || trimmed.startsWith(w.path)
+        )
+      : undefined;
+    return {
+      ok: true,
+      daemon_ok: true,
+      dispatch_ready: (base.snapshot.readiness?.free_keys_count ?? 0) > 0,
+      token_ok: true,
+      needs_keys: false,
+      port: 8799,
+      agents: base.discovery.agents.length,
+      keys: 6,
+      workers: base.discovery.workers.length,
+      readiness: base.snapshot.readiness!,
+      workspace_trust: trimmed
+        ? {
+            trusted: Boolean(matched),
+            reason: matched
+              ? 'Verified SHA-256 workspace manifest'
+              : 'Workspace contains unverified fnox.toml / .env manifest',
+            project_hash: matched?.project_hash ?? deterministicSha256Hex(trimmed).slice(0, 12),
+            config_sha256: matched?.config_sha256 ?? null,
+            profiles: matched?.profiles ?? [],
+          }
+        : null,
+    };
+  }
+
+  searchColdSkills(query: string, limit = 15): { query: string; total_indexed: number; results: SkillIndexEntry[] } {
+    const q = query.trim().toLowerCase();
+    const matched = !q
+      ? this.coldSkills
+      : this.coldSkills.filter(
+          (s) =>
+            s.name.toLowerCase().includes(q) ||
+            s.description.toLowerCase().includes(q) ||
+            s.tags.some((t) => t.toLowerCase().includes(q))
+        );
+    return {
+      query,
+      total_indexed: this.coldSkills.length,
+      results: matched.slice(0, limit).map(({ body: _b, ...entry }) => entry),
+    };
+  }
+
+  readColdSkill(id: string): SkillDocument | null {
+    const hit = this.coldSkills.find((s) => s.id === id || s.name === id);
+    if (!hit) return null;
+    return {
+      id: hit.id,
+      name: hit.name,
+      description: hit.description,
+      source: hit.source,
+      path: hit.path,
+      body: hit.body,
+      truncated: false,
+      total_bytes: hit.body.length,
+    };
+  }
+
+  updateVaultPaths(paths: string[]): string[] {
+    this.skillVaultPaths = paths.map((p) => p.trim()).filter(Boolean);
+    return [...this.skillVaultPaths];
+  }
+
+  getSkillVaultPaths(): string[] {
+    return [...this.skillVaultPaths];
+  }
+
+  listPrompts(category?: string, query?: string): PromptTemplate[] {
+    const cat = category?.trim().toLowerCase();
+    const q = query?.trim().toLowerCase();
+    return this.promptTemplates.filter((p) => {
+      if (cat && cat !== 'all' && p.category.toLowerCase() !== cat) return false;
+      if (
+        q &&
+        !p.title.toLowerCase().includes(q) &&
+        !p.description.toLowerCase().includes(q) &&
+        !p.id.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }
+
+  renderPromptTemplate(id: string, variables: Record<string, string>): RenderedPrompt {
+    const tpl = this.promptTemplates.find((p) => p.id === id) ?? this.promptTemplates[0];
+    const missing: string[] = [];
+    let rendered = tpl.template;
+    for (const v of tpl.variables) {
+      const val = variables[v]?.trim();
+      if (!val) missing.push(v);
+      rendered = rendered.split(`{{${v}}}`).join(val || `<${v}>`);
+    }
+    return {
+      template_id: tpl.id,
+      title: tpl.title,
+      rendered_prompt: rendered,
+      recommended_gate: tpl.recommended_gate,
+      capabilities: tpl.capabilities,
+      missing_variables: missing,
+    };
+  }
+
+  trustWorkspaceDir(path: string, profiles: string[]): TrustedWorkspace {
+    const cleanPath = path.trim();
+    const cleanProfiles = profiles.map((p) => p.trim()).filter(Boolean);
+    const entry: TrustedWorkspace = {
+      path: cleanPath,
+      project_hash: deterministicSha256Hex(cleanPath).slice(0, 12),
+      config_sha256: deterministicSha256Hex(`${cleanPath}:${cleanProfiles.join(',')}`),
+      profiles: cleanProfiles,
+      trusted_at: new Date().toISOString(),
+      status: 'trusted',
+    };
+    this.trustedWorkspaces = [
+      entry,
+      ...this.trustedWorkspaces.filter((w) => w.path !== cleanPath),
+    ];
+    return entry;
+  }
+
+  revokeWorkspaceTrust(path: string): boolean {
+    const before = this.trustedWorkspaces.length;
+    this.trustedWorkspaces = this.trustedWorkspaces.filter((w) => w.path !== path);
+    return this.trustedWorkspaces.length < before;
+  }
+
+  runHygieneSweep(vacuum = false): HygieneReport {
+    return {
+      pruned_runs: 3,
+      pruned_receipts: 3,
+      pruned_worktrees: 1,
+      deduped_memory_lines: 2,
+      vacuumed: vacuum,
+      ran_at: new Date().toISOString(),
     };
   }
 
@@ -934,11 +1489,24 @@ class StaticSandbox {
     const complexity = this.classifyComplexity(prompt);
     const cooked = this.cook(prompt, fanoutGroup ? 'fanout' : 'execute', worktree);
     const chosen =
-      this.discovery.workers.find((w) => w.id === workerId) ??
-      this.discovery.workers.find((w) => w.id === 'pi:KILO_FREE') ??
-      this.discovery.workers[0];
+      (workerId ? this.discovery.workers.find((w) => w.id === workerId) : undefined) ??
+      this.leaseLruFreeWorker();
 
     const keyName = chosen.key_name ?? null;
+    if (keyName) {
+      this.recordRpmHit(keyName);
+    }
+    this.emitDispatchEvent({
+      caller,
+      worker: chosen.id,
+      key_name: keyName,
+      provider: chosen.provider,
+      graph_id: specId?.startsWith('graph-') ? specId : null,
+      run_id: null,
+      node_id: null,
+      status: 'running',
+      sandbox_tier: sandboxTier,
+    });
     const receipt: Receipt = {
       receipt_id: `rcpt-${Math.random().toString(16).slice(2, 10)}`,
       context_hash: Math.random().toString(16).slice(2, 18),
@@ -1507,6 +2075,333 @@ class StaticSandbox {
   applySelfConfig(paths: string[]) {
     for (const p of paths) this.applied.add(p);
   }
+
+  checkRpmHeadroom(provider = 'all'): RpmCheckResult {
+    const now = Date.now() / 1000;
+    const keys: KeyRpmMetric[] = [];
+    for (const [prov, keyList] of Object.entries(this.discovery.keys)) {
+      if (provider !== 'all' && prov !== provider) continue;
+      for (const k of keyList) {
+        const cool = Math.max(0, Math.ceil((this.coolingUntil.get(k) ?? 0) - now));
+        const used = this.getRpmUsedInWindow(k);
+        const obs = this.observedRateLimits.get(k);
+        const cap = obs ? Math.min(this.providerRpmCaps.get(prov) ?? 40, obs.limit) : (this.providerRpmCaps.get(prov) ?? 40);
+        const headroom = cool > 0 ? 0 : Math.max(0, cap - used);
+        keys.push({
+          key_name: k,
+          provider: prov,
+          rpm_limit: cap,
+          rpm_used: used,
+          headroom: obs && cool === 0 ? Math.min(headroom, obs.remaining) : headroom,
+          inflight: this.inflightByKey.get(k) ?? 0,
+          cooling_remaining_s: cool,
+          last_used_at: this.lastUsedAt.get(k) ?? 0,
+          observed_rpm_limit: obs?.limit ?? null,
+          observed_rpm_remaining: obs?.remaining ?? null,
+        });
+      }
+    }
+    keys.sort((a, b) => {
+      const ca = a.cooling_remaining_s > 0 ? 1 : 0;
+      const cb = b.cooling_remaining_s > 0 ? 1 : 0;
+      if (ca !== cb) return ca - cb;
+      if (a.inflight !== b.inflight) return a.inflight - b.inflight;
+      if (a.rpm_used !== b.rpm_used) return a.rpm_used - b.rpm_used;
+      if (a.last_used_at !== b.last_used_at) return a.last_used_at - b.last_used_at;
+      return a.key_name.localeCompare(b.key_name);
+    });
+    const totalLimit = keys.reduce((s, k) => s + k.rpm_limit, 0);
+    const totalUsed = keys.reduce((s, k) => s + k.rpm_used, 0);
+    const totalHeadroom = keys.reduce((s, k) => s + k.headroom, 0);
+    const coolingKeys = keys.filter((k) => k.cooling_remaining_s > 0);
+    const recommended = keys.find((k) => k.cooling_remaining_s === 0 && k.headroom > 0);
+    return {
+      allowed: Boolean(recommended),
+      provider,
+      rpm_limit: totalLimit,
+      rpm_used: totalUsed,
+      headroom: totalHeadroom,
+      cooling_keys: coolingKeys.length,
+      recommended_key: recommended?.key_name ?? null,
+      recommended_wait_s: recommended
+        ? 0
+        : coolingKeys.length > 0
+          ? Math.min(...coolingKeys.map((k) => k.cooling_remaining_s))
+          : 5,
+      keys,
+    };
+  }
+
+  simulate429Rotation(provider = 'all'): RpmCheckResult {
+    const before = this.checkRpmHeadroom(provider);
+    const target =
+      before.keys.find((k) => k.cooling_remaining_s === 0) ?? before.keys[0];
+    if (target) {
+      this.coolingUntil.set(target.key_name, Date.now() / 1000 + 20);
+      this.observedRateLimits.set(target.key_name, {
+        limit: target.rpm_limit,
+        remaining: 0,
+      });
+      const after = this.checkRpmHeadroom(provider);
+      this.emitDispatchEvent({
+        caller: 'rpm:guard',
+        worker: after.recommended_key ? `pi:${after.recommended_key}` : 'cooldown',
+        key_name: after.recommended_key ?? target.key_name,
+        provider: target.provider,
+        status: `429_rotated:${target.key_name}->${after.recommended_key ?? 'wait'}`,
+        sandbox_tier: 'proxy',
+      });
+      return after;
+    }
+    return before;
+  }
+
+  createGraphSpec(params: {
+    name: string;
+    description: string;
+    max_global_iterations?: number;
+    nodes: GraphNode[];
+    edges: GraphEdge[];
+  }): GraphSpec {
+    if (!params.name.trim()) {
+      throw new Error('Graph name cannot be empty.');
+    }
+    if (params.nodes.length === 0) {
+      throw new Error('Graph requires at least one node.');
+    }
+    const nodeIds = new Set(params.nodes.map((n) => n.id));
+    for (const e of params.edges) {
+      if (!nodeIds.has(e.from) || !nodeIds.has(e.to)) {
+        throw new Error(`Edge ${e.from} -> ${e.to} references an unknown node.`);
+      }
+    }
+    // Enforce cycle safety matching Rust GraphBuilder: any directed cycle must contain an on_failure_retry edge with max_iterations >= 1
+    const adj = new Map<string, GraphEdge[]>();
+    for (const e of params.edges) {
+      adj.set(e.from, [...(adj.get(e.from) ?? []), e]);
+    }
+    const visiting = new Set<string>();
+    const visited = new Set<string>();
+    const stack: GraphEdge[] = [];
+    const dfs = (u: string) => {
+      visiting.add(u);
+      for (const edge of adj.get(u) ?? []) {
+        stack.push(edge);
+        if (visiting.has(edge.to)) {
+          const cycleEdges: GraphEdge[] = [];
+          for (let i = stack.length - 1; i >= 0; i -= 1) {
+            cycleEdges.push(stack[i]);
+            if (stack[i].from === edge.to) break;
+          }
+          const hasBoundedRetry = cycleEdges.some(
+            (ce) => ce.condition === 'on_failure_retry' && ce.max_iterations >= 1
+          );
+          if (!hasBoundedRetry) {
+            throw new Error(
+              `Unbounded cycle detected reaching "${edge.to}" without an on_failure_retry edge (max_iterations >= 1).`
+            );
+          }
+        } else if (!visited.has(edge.to)) {
+          dfs(edge.to);
+        }
+        stack.pop();
+      }
+      visiting.delete(u);
+      visited.add(u);
+    };
+    for (const n of params.nodes) {
+      if (!visited.has(n.id)) dfs(n.id);
+    }
+
+    const id = `graph-${params.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 24)}-${Math.random().toString(16).slice(2, 6)}`;
+    const spec: GraphSpec = {
+      id,
+      name: params.name.trim(),
+      description: params.description.trim() || 'Custom GraphBuilder DAG workflow',
+      created_at: new Date().toISOString(),
+      sha256_digest: deterministicSha256Hex(JSON.stringify({ id, nodes: params.nodes, edges: params.edges })),
+      max_global_iterations: Math.max(1, params.max_global_iterations ?? 8),
+      nodes: params.nodes,
+      edges: params.edges,
+    };
+    this.graphs.unshift(spec);
+    return spec;
+  }
+
+  runGraphSpec(graphId: string): GraphExecutionState {
+    const graph = this.graphs.find((g) => g.id === graphId);
+    if (!graph) throw new Error(`Graph ${graphId} not found`);
+    const incoming = new Set(graph.edges.map((e) => e.to));
+    const roots = graph.nodes.filter((n) => !incoming.has(n.id)).map((n) => n.id);
+    const initial = roots.length > 0 ? roots : graph.nodes[0] ? [graph.nodes[0].id] : [];
+    const nowIso = new Date().toISOString();
+    const exec: GraphExecutionState = {
+      execution_id: `gexec-${Math.random().toString(16).slice(2, 10)}`,
+      graph_id: graph.id,
+      graph_name: graph.name,
+      status: 'running',
+      created_at: nowIso,
+      updated_at: nowIso,
+      current_wave: 0,
+      active_node_ids: initial,
+      completed_node_ids: [],
+      node_results: {},
+      edge_retry_counts: {},
+      waiting_checkpoint: null,
+      error: null,
+    };
+    this.graphExecutions.unshift(exec);
+    if (this.graphExecutions.length > 24) this.graphExecutions.length = 24;
+    this.advanceGraphWave(exec.execution_id, graph);
+    return exec;
+  }
+
+  private advanceGraphWave(executionId: string, graph: GraphSpec) {
+    const step = () => {
+      const exec = this.graphExecutions.find((e) => e.execution_id === executionId);
+      if (!exec || exec.status === 'completed' || exec.status === 'failed') return;
+      const queue = [...exec.active_node_ids];
+      if (queue.length === 0) {
+        exec.status = 'completed';
+        exec.updated_at = new Date().toISOString();
+        return;
+      }
+
+      const nextWave: string[] = [];
+      for (const nid of queue) {
+        const node = graph.nodes.find((n) => n.id === nid);
+        if (!node) continue;
+        if (node.kind === 'human_checkpoint') {
+          exec.status = 'waiting_human';
+          exec.waiting_checkpoint = {
+            node_id: node.id,
+            label: node.label,
+            message: node.prompt ?? `Approve checkpoint '${node.label}'`,
+            created_at: new Date().toISOString(),
+          };
+          exec.active_node_ids = [node.id];
+          exec.updated_at = new Date().toISOString();
+          this.emitDispatchEvent({
+            caller: `graph:${graph.id}`,
+            worker: 'checkpoint:owner',
+            graph_id: graph.id,
+            node_id: node.id,
+            status: 'waiting_human',
+            sandbox_tier: 'checkpoint',
+          });
+          return;
+        }
+
+        const chosen = this.leaseLruFreeWorker();
+        if (node.kind === 'agent' || node.kind === 'nested_graph') {
+          if (chosen.key_name) this.recordRpmHit(chosen.key_name);
+          this.emitDispatchEvent({
+            caller: `graph:${graph.id}`,
+            worker: chosen.id,
+            key_name: chosen.key_name,
+            provider: chosen.provider,
+            graph_id: graph.id,
+            node_id: node.id,
+            status: 'done',
+            sandbox_tier: node.sandbox_tier ?? 'seatbelt',
+          });
+        }
+        const prevAttempts = exec.node_results[node.id]?.attempts ?? 0;
+        exec.node_results[node.id] = {
+          node_id: node.id,
+          status: node.kind === 'gate' ? 'passed' : 'done',
+          output:
+            node.kind === 'gate'
+              ? `Gate ${node.gate_cmd ?? 'test'} verified cleanly`
+              : `Executed via ${chosen.id} (${chosen.key_name ?? 'local'})`,
+          gate_passed: true,
+          attempts: prevAttempts + 1,
+        };
+        if (!exec.completed_node_ids.includes(node.id)) {
+          exec.completed_node_ids.push(node.id);
+        }
+        for (const edge of graph.edges.filter((e) => e.from === node.id)) {
+          if (
+            edge.condition === 'always' ||
+            edge.condition === 'gate_passed' ||
+            edge.condition === 'output_contains'
+          ) {
+            if (!nextWave.includes(edge.to)) nextWave.push(edge.to);
+          }
+        }
+      }
+
+      exec.current_wave += 1;
+      exec.active_node_ids = nextWave;
+      exec.updated_at = new Date().toISOString();
+      if (exec.active_node_ids.length === 0) {
+        exec.status = 'completed';
+        return;
+      }
+      setTimeout(step, 700);
+    };
+
+    setTimeout(step, 550);
+  }
+
+  resumeGraphExecution(
+    graphId: string,
+    executionId: string,
+    action: 'approve' | 'reject',
+    note?: string
+  ): GraphExecutionState {
+    const graph = this.graphs.find((g) => g.id === graphId);
+    const exec = this.graphExecutions.find(
+      (e) => e.execution_id === executionId && e.graph_id === graphId
+    );
+    if (!graph || !exec) throw new Error('Graph execution not found');
+    const cpNodeId = exec.waiting_checkpoint?.node_id ?? exec.active_node_ids[0];
+    if (action === 'reject') {
+      exec.status = 'failed';
+      exec.error = note?.trim() || 'Rejected at human checkpoint';
+      exec.waiting_checkpoint = null;
+      exec.active_node_ids = [];
+      exec.updated_at = new Date().toISOString();
+      return exec;
+    }
+    if (cpNodeId) {
+      if (!exec.completed_node_ids.includes(cpNodeId)) {
+        exec.completed_node_ids.push(cpNodeId);
+      }
+      exec.node_results[cpNodeId] = {
+        node_id: cpNodeId,
+        status: 'approved',
+        output: note?.trim() || 'Approved by operator',
+        gate_passed: true,
+        attempts: 1,
+      };
+      const next = graph.edges
+        .filter((e) => e.from === cpNodeId && e.condition !== 'on_failure_retry')
+        .map((e) => e.to);
+      exec.active_node_ids = next;
+    }
+    exec.waiting_checkpoint = null;
+    exec.updated_at = new Date().toISOString();
+    if (exec.active_node_ids.length === 0) {
+      exec.status = 'completed';
+    } else {
+      exec.status = 'running';
+      this.advanceGraphWave(exec.execution_id, graph);
+    }
+    this.emitDispatchEvent({
+      caller: 'operator:review',
+      worker: `graph:${graph.id}`,
+      graph_id: graph.id,
+      node_id: cpNodeId ?? null,
+      status: 'approved',
+      sandbox_tier: 'checkpoint',
+    });
+    return exec;
+  }
 }
 
 const sandbox = new StaticSandbox();
@@ -1532,15 +2427,16 @@ export async function loadRouterState(): Promise<RouterRuntimeState> {
     return sandbox.getState();
   }
   try {
-    const [snapshot, discovery, receipts, selfConfig, capabilities] = await Promise.all([
+    const [snapshot, discovery, receipts, selfConfig, capabilities, rpmCheck] = await Promise.all([
       fetchJson<Snapshot>('/api/snapshot'),
       fetchJson<DiscoverResponse>('/api/discover'),
       fetchJson<Receipt[]>('/api/receipts'),
       fetchJson<SelfConfigPlan>('/api/self-config'),
       fetchJson<CapabilitiesInfo>('/api/capabilities'),
+      fetchJson<RpmCheckResult>('/api/rpm/check').catch(() => null),
     ]);
     detectedMode = 'live-api';
-    return { mode: 'live-api', snapshot, discovery, receipts, selfConfig, capabilities };
+    return { mode: 'live-api', snapshot, discovery, receipts, selfConfig, capabilities, rpmCheck };
   } catch {
     if (inTray) throw new Error('core offline');
     detectedMode = 'static-preview';
@@ -1821,3 +2717,210 @@ export async function triggerRescan(): Promise<RouterRuntimeState> {
   await fetchJson('/api/rescan', { method: 'POST' });
   return loadRouterState();
 }
+
+export async function createGraphSpec(params: {
+  name: string;
+  description: string;
+  max_global_iterations?: number;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    sandbox.createGraphSpec(params);
+    return sandbox.getState();
+  }
+  await fetchJson('/api/graphs', { method: 'POST', body: JSON.stringify(params) });
+  return loadRouterState();
+}
+
+export async function runGraphSpec(graphId: string): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    sandbox.runGraphSpec(graphId);
+    return sandbox.getState();
+  }
+  await fetchJson(`/api/graphs/${encodeURIComponent(graphId)}/run`, { method: 'POST' });
+  return loadRouterState();
+}
+
+export async function resumeGraphExecution(
+  graphId: string,
+  executionId: string,
+  action: 'approve' | 'reject',
+  note?: string
+): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    sandbox.resumeGraphExecution(graphId, executionId, action, note);
+    return sandbox.getState();
+  }
+  await fetchJson(`/api/graphs/${encodeURIComponent(graphId)}/resume`, {
+    method: 'POST',
+    body: JSON.stringify({ execution_id: executionId, action, note }),
+  });
+  return loadRouterState();
+}
+
+export async function checkRpmHeadroom(provider = 'all'): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    const state = sandbox.getState();
+    state.rpmCheck = sandbox.checkRpmHeadroom(provider);
+    return state;
+  }
+  const res = await fetchJson<RpmCheckResult>('/api/rpm/check', {
+    method: 'POST',
+    body: JSON.stringify({ provider }),
+  });
+  const state = await loadRouterState();
+  state.rpmCheck = res;
+  return state;
+}
+
+export async function simulate429Rotation(provider = 'all'): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    const rpmCheck = sandbox.simulate429Rotation(provider);
+    const state = sandbox.getState();
+    state.rpmCheck = rpmCheck;
+    return state;
+  }
+  return checkRpmHeadroom(provider);
+}
+
+export async function fetchDoctor(cwd?: string, strict = false): Promise<DoctorReport> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.getDoctorReport(cwd);
+  }
+  const params = new URLSearchParams();
+  if (cwd) params.set('cwd', cwd);
+  if (strict) params.set('strict', '1');
+  const qs = params.toString();
+  return fetchJson<DoctorReport>(`/api/doctor${qs ? `?${qs}` : ''}`);
+}
+
+export async function searchSkills(
+  query: string,
+  limit = 15
+): Promise<{ query: string; total_indexed: number; results: SkillIndexEntry[] }> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.searchColdSkills(query, limit);
+  }
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  return fetchJson(`/api/skills/search?${params.toString()}`);
+}
+
+export async function readSkill(id: string): Promise<SkillDocument> {
+  if (detectedMode === 'static-preview') {
+    const doc = sandbox.readColdSkill(id);
+    if (!doc) throw new Error('Skill not found');
+    return doc;
+  }
+  const res = await fetchJson<{ ok: boolean; document: SkillDocument }>(
+    `/api/skills/read?id=${encodeURIComponent(id)}`
+  );
+  return res.document;
+}
+
+export async function reindexSkills(cwd?: string): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.getState();
+  }
+  const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
+  await fetchJson(`/api/skills/reindex${qs}`, { method: 'POST' });
+  return loadRouterState();
+}
+
+export async function updateSkillVaults(
+  paths: string[]
+): Promise<{ state: RouterRuntimeState; skill_vault_paths: string[] }> {
+  if (detectedMode === 'static-preview') {
+    const updated = sandbox.updateVaultPaths(paths);
+    return { state: sandbox.getState(), skill_vault_paths: updated };
+  }
+  const res = await fetchJson<{ skill_vault_paths: string[] }>('/api/skills/vaults', {
+    method: 'POST',
+    body: JSON.stringify({ paths }),
+  });
+  return { state: await loadRouterState(), skill_vault_paths: res.skill_vault_paths };
+}
+
+export function getDefaultSkillVaults(): string[] {
+  return sandbox.getSkillVaultPaths();
+}
+
+export async function fetchPrompts(
+  category?: string,
+  query?: string,
+  cwd?: string
+): Promise<PromptTemplate[]> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.listPrompts(category, query);
+  }
+  const params = new URLSearchParams();
+  if (category && category !== 'all') params.set('category', category);
+  if (query) params.set('q', query);
+  if (cwd) params.set('cwd', cwd);
+  const qs = params.toString();
+  const res = await fetchJson<{ prompts: PromptTemplate[] }>(`/api/prompts${qs ? `?${qs}` : ''}`);
+  return res.prompts;
+}
+
+export async function renderPrompt(
+  id: string,
+  variables: Record<string, string>,
+  cwd?: string
+): Promise<RenderedPrompt> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.renderPromptTemplate(id, variables);
+  }
+  const res = await fetchJson<{ ok: boolean; rendered: RenderedPrompt }>('/api/prompts/render', {
+    method: 'POST',
+    body: JSON.stringify({ id, variables, cwd }),
+  });
+  return res.rendered;
+}
+
+export async function fetchTrustedWorkspaces(cwd?: string): Promise<TrustedWorkspace[]> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.getState().snapshot.trusted_workspaces ?? [];
+  }
+  const qs = cwd ? `?cwd=${encodeURIComponent(cwd)}` : '';
+  const res = await fetchJson<{ workspaces: TrustedWorkspace[] }>(`/api/workspaces/trust${qs}`);
+  return res.workspaces;
+}
+
+export async function trustWorkspace(
+  path: string,
+  profiles: string[]
+): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    sandbox.trustWorkspaceDir(path, profiles);
+    return sandbox.getState();
+  }
+  await fetchJson('/api/workspaces/trust', {
+    method: 'POST',
+    body: JSON.stringify({ path, profiles }),
+  });
+  return loadRouterState();
+}
+
+export async function revokeWorkspaceTrust(path: string): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    sandbox.revokeWorkspaceTrust(path);
+    return sandbox.getState();
+  }
+  await fetchJson('/api/workspaces/trust', {
+    method: 'DELETE',
+    body: JSON.stringify({ path }),
+  });
+  return loadRouterState();
+}
+
+export async function runHygieneSweep(vacuum = false): Promise<HygieneReport> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.runHygieneSweep(vacuum);
+  }
+  const res = await fetchJson<{ ok: boolean; report: HygieneReport }>('/api/hygiene/run', {
+    method: 'POST',
+    body: JSON.stringify({ vacuum, dedup_memory: true }),
+  });
+  return res.report;
+}
+

@@ -15,8 +15,12 @@ concurrency:
 
 jobs:
   core:
-    name: Core (Rust) — test and build
-    runs-on: ubuntu-latest
+    name: Core (Rust) — ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: core
@@ -28,6 +32,49 @@ jobs:
           workspaces: core
       - run: cargo test --locked
       - run: cargo build --locked
+
+  web:
+    name: Web UI — test, lint, build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run lint
+      - run: npm run build
+
+  macos-tray:
+    name: macOS SwiftUI Bar & Config CLI
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: swift test --package-path ui/macos-swift
+      - run: swift build -c release --package-path ui/macos-swift
+      - run: swift build -c release --package-path cli/lingonberry-config
+
+  windows-tray:
+    name: Windows WPF Tray
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet build ui/windows/LingonberryTray.csproj --configuration Release
+
+  linux-tray:
+    name: Linux GTK4 Tray Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install GTK4 dev libraries
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev pkg-config libdbus-1-dev
+      - run: cargo check --manifest-path ui/linux/Cargo.toml
 
   secrets:
     name: Secret scan (gitleaks)

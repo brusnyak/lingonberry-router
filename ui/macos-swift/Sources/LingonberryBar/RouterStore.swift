@@ -11,6 +11,13 @@ enum SetupTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum MenuBarLayoutMode: String, CaseIterable, Identifiable {
+    case compact = "Compact"
+    case classic = "Classic"
+
+    var id: String { rawValue }
+}
+
 final class RouterStore: ObservableObject {
     @Published var snapshot: Snapshot?
     @Published var isRouterUp: Bool = false
@@ -24,6 +31,15 @@ final class RouterStore: ObservableObject {
     @Published var sessionFilter: String = "all"
     @Published var showSetup: Bool = false
     @Published var setupTab: SetupTab = .keys
+    @Published var menuBarLayout: MenuBarLayoutMode = {
+        let saved = UserDefaults.standard.string(forKey: "lingonberry.menubar.layout")
+        return saved.flatMap(MenuBarLayoutMode.init(rawValue:)) ?? .compact
+    }() {
+        didSet {
+            UserDefaults.standard.set(menuBarLayout.rawValue, forKey: "lingonberry.menubar.layout")
+        }
+    }
+    @Published var rpmCheck: RpmCheckResult?
 
     // Setup / Keychain / Self-Config / Overnight state
     @Published var discoverData: DiscoverData?
@@ -431,6 +447,29 @@ final class RouterStore: ObservableObject {
     }
 
     @MainActor
+    func resumeGraph(graphId: String, executionId: String?, action: String = "approve") async {
+        isBusyAction = true
+        actionError = nil
+        defer { isBusyAction = false }
+        do {
+            let resp = try await client.resumeGraph(graphId: graphId, executionId: executionId, action: action)
+            if let snap = resp.snapshot { self.snapshot = snap }
+            self.actionNotice = action == "approve" ? "Approved checkpoint for \(graphId)" : "Aborted checkpoint"
+        } catch {
+            self.actionError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func refreshRpmCheck(provider: String? = nil) async {
+        do {
+            self.rpmCheck = try await client.checkRpmHeadroom(provider: provider)
+        } catch {
+            // Best-effort poll; keep snapshot values
+        }
+    }
+
+    @MainActor
     func quit() async {
         try? await client.shutdown()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -476,6 +515,12 @@ final class RouterStore: ObservableObject {
     var swarm: SwarmSummary? { snapshot?.swarm }
     var gateway: GatewayMemorySummary? { snapshot?.gateway }
     var specs: [KiroSpecManifest] { snapshot?.specs ?? [] }
+    var graphs: [GraphSpec] { snapshot?.graphs ?? [] }
+    var graphExecutions: [GraphExecutionState] { snapshot?.graph_executions ?? [] }
+    var waitingCheckpoints: [GraphExecutionState] {
+        graphExecutions.filter { $0.status == "waiting_human" }
+    }
+    var dispatchEvents: [DispatchEvent] { snapshot?.dispatch_events ?? [] }
     var pendingTickets: [OvernightTicket] {
         (overnight?.tickets ?? []).filter { $0.status == "pending_approval" }
     }

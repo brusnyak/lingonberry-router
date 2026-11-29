@@ -94,6 +94,38 @@ pub struct Config {
     /// Optional per-key or per-provider tier overrides: "local" | "free_tier" | "metered_paid".
     #[serde(default)]
     pub key_tiers: BTreeMap<String, String>,
+    /// Uninstalled external ("cold") skill directories indexed lazily in SQLite FTS5 without bloating caller context.
+    #[serde(default)]
+    pub skill_vault_paths: Vec<String>,
+    /// Additional directories scanned for markdown/JSON prompt library templates.
+    #[serde(default)]
+    pub prompt_library_paths: Vec<String>,
+    /// Default fnox profiles (-P) applied inside trusted workspaces.
+    #[serde(default)]
+    pub fnox_profiles: Vec<String>,
+    /// Explicit global or custom fnox.toml config path (-c).
+    #[serde(default)]
+    pub fnox_config_path: Option<String>,
+    /// Pass --non-interactive and FNOX_NON_INTERACTIVE=1 when resolving fnox secrets in daemon mode.
+    #[serde(default = "default_true")]
+    pub fnox_non_interactive: bool,
+    /// Optional path to a custom capability profile catalog JSON.
+    #[serde(default)]
+    pub capabilities_config_path: Option<String>,
+    /// Data hygiene retention window in days for runs/receipts/tickets.
+    #[serde(default = "default_hygiene_retention_days")]
+    pub hygiene_retention_days: u64,
+    /// Data hygiene age cutoff in days for pruning inactive git worktrees.
+    #[serde(default = "default_hygiene_worktree_days")]
+    pub hygiene_worktree_days: u64,
+}
+
+fn default_hygiene_retention_days() -> u64 {
+    30
+}
+
+fn default_hygiene_worktree_days() -> u64 {
+    7
 }
 
 fn default_provider_rpm() -> BTreeMap<String, usize> {
@@ -121,6 +153,14 @@ impl Default for Config {
             overnight_max_runs_per_night: default_overnight_max_runs(),
             overnight_budget_usd: 0.0,
             key_tiers: BTreeMap::new(),
+            skill_vault_paths: Vec::new(),
+            prompt_library_paths: Vec::new(),
+            fnox_profiles: Vec::new(),
+            fnox_config_path: None,
+            fnox_non_interactive: true,
+            capabilities_config_path: None,
+            hygiene_retention_days: default_hygiene_retention_days(),
+            hygiene_worktree_days: default_hygiene_worktree_days(),
         }
     }
 }

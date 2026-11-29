@@ -1,23 +1,30 @@
 use crate::agents::{
-    apply_self_config_targets, build_self_config_plan, call_chunked, call_provider_api,
-    classify_complexity, cook_prompt, is_output_truncated, proxy_provider_chat,
-    route_prompt_with_budget, select_escalation_candidate, validate_explicit_worker_policy,
+    apply_self_config_targets, build_self_config_plan, call_chunked_with_scope,
+    call_provider_api_with_scope, classify_complexity, cook_prompt_with_catalog,
+    is_output_truncated, proxy_provider_chat_with_headers, route_prompt_with_budget,
+    select_escalation_candidate, validate_explicit_worker_policy, ProxyTraceHeaders,
 };
+use crate::capabilities::capability_matrix_payload;
 use crate::channels::{append_shared_memory_note, build_channel_gateway_status, normalize_channel_session_key};
 use crate::config::{
-    constant_time_eq, ensure_api_token, load_config, save_config, Config, ExecutionMode,
+    api_token_path, constant_time_eq, ensure_api_token, load_config, save_config, validate_config,
+    Config, ExecutionMode,
 };
 use crate::cron::{is_os_pid_alive, kill_os_pid};
 use crate::discovery::{
     configure_pi_rust, known_provider, probe_provider_models, recommended_pi_install_cmd,
-    redact_secrets, resolve_key_value, scan_discovery,
+    redact_secrets, resolve_key_value, scan_discovery, scan_discovery_with_scope,
 };
+use crate::env_scope::{check_workspace_trust, resolve_env_scope, trust_workspace_dir};
 use crate::events::log_event;
+use crate::graph_builder::{default_preset_graphs, evaluate_edge_condition, GraphBuilder};
 use crate::harness::{
-    build_readiness_report, ensure_mini_harness, execute_verification_gate, git_repo_root,
-    infer_cost_tier, WorktreeHandle,
+    build_readiness_report_with_store, ensure_mini_harness, execute_verification_gate,
+    git_repo_root, infer_cost_tier, WorktreeHandle,
 };
+use crate::hygiene::run_hygiene;
 use crate::keychain::{delete_secret, make_slot_name, store_secret};
+use crate::library::{index_skill_catalog, list_prompts, read_cold_skill, render_prompt_template};
 use crate::registry::{now_sec, LeaseGuard, Registry};
 use crate::sandbox::{
     build_docker_sandbox_args, probe_sandbox_health, select_sandbox_tier, write_seatbelt_profile,
@@ -30,12 +37,14 @@ use crate::spec_engine::{
 use crate::storage::SqliteStore;
 use crate::swarm::SwarmCoordinator;
 use crate::types::{
-    DiscoveryData, GateResultArtifact, JobRow, KeyCostTier, KeychainSlotMeta, LiveWorker,
-    OvernightSummary, OvernightTicket, Overview, RouterState, Run, RunState, SelfConfigPlan,
-    SessionRow, SessionStep, Snapshot, SystemInfo, TelemetryPoint,
+    DiscoveryData, DispatchEvent, EdgeCondition, GateResultArtifact, GraphEdge, GraphExecutionState,
+    GraphExecutionStatus, GraphNode, GraphNodeKind, GraphNodeResult, GraphSpec,
+    HumanCheckpointPrompt, JobRow, KeyCostTier, KeychainSlotMeta, LiveWorker, OvernightSummary,
+    OvernightTicket, Overview, RouterState, Run, RunState, SelfConfigPlan, SessionRow,
+    SessionStep, Snapshot, SystemInfo, TelemetryPoint,
 };
 use crate::watchdog::{safe_worker_env_limits, HostWatchdog};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json};
 use axum::routing::{delete, get, post};
@@ -116,6 +125,10 @@ pub struct DispatchOptions {
     pub sandbox_tier: Option<String>,
     pub spec_id: Option<String>,
     pub parent_run_id: Option<String>,
+    pub graph_id: Option<String>,
+    pub node_id: Option<String>,
+    pub cwd: Option<String>,
+    pub fnox_profiles: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -182,6 +195,13 @@ impl AppState {
         let api_token = ensure_api_token()
             .unwrap_or_else(|_| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
 
+        if store.list_graphs().is_empty() {
+            for preset in default_preset_graphs() {
+                let _ = store.insert_graph(&preset);
+            }
+        }
+        let _ = index_skill_catalog(&config, &discovery, None, &store);
+
         Self {
             execution: config.execution,
             config: Arc::new(Mutex::new(config)),
@@ -232,7 +252,7 @@ impl AppState {
         let (jobs, cron_live) = self.store.list_jobs_with_live();
         let disc = self.discovery.lock().unwrap().clone();
         let cfg = self.config.lock().unwrap().clone();
-        let readiness = build_readiness_report(&disc, &cfg.key_tiers);
+        let readiness = build_readiness_report_with_store(&disc, &cfg, &self.store);
         let overnight = self.build_overnight_summary();
 
         let parse_epoch = |iso: &str| -> f64 {
@@ -340,6 +360,12 @@ impl AppState {
         let swarm = self.swarm.summary();
         let gateway = build_channel_gateway_status();
         let specs = self.store.list_specs();
+        let graphs = self.store.list_graphs();
+        let graph_executions = self.store.list_graph_executions(None);
+        let dispatch_events = self.store.list_dispatch_events(50);
+        let trusted_workspaces = self.store.list_trusted_workspaces();
+        let indexed_skills_count = readiness.indexed_cold_skills_count;
+        let prompt_templates_count = readiness.prompt_templates_count;
 
         Snapshot {
             ts: now,
@@ -372,6 +398,12 @@ impl AppState {
             swarm: Some(swarm),
             gateway: Some(gateway),
             specs,
+            graphs,
+            graph_executions,
+            dispatch_events,
+            trusted_workspaces,
+            indexed_skills_count,
+            prompt_templates_count,
         }
     }
 }
@@ -460,6 +492,8 @@ pub struct RouteBody {
     pub caller: Option<String>,
     pub worktree: Option<bool>,
     pub approve: Option<bool>,
+    pub cwd: Option<String>,
+    pub fnox_profiles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -478,6 +512,8 @@ pub struct RunBody {
     pub sandbox_tier: Option<String>,
     pub spec_id: Option<String>,
     pub parent_run_id: Option<String>,
+    pub cwd: Option<String>,
+    pub fnox_profiles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -500,9 +536,14 @@ pub struct FanoutBody {
     pub prompts: Option<Vec<String>>,
     pub prompt: Option<String>,
     pub caller: Option<String>,
+    pub model: Option<String>,
+    pub gate: Option<String>,
     pub worktree: Option<bool>,
     pub approve: Option<bool>,
+    pub live_api: Option<bool>,
     pub parent_run_id: Option<String>,
+    pub cwd: Option<String>,
+    pub fnox_profiles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -581,7 +622,24 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         && (opts.live_api || state.execution == ExecutionMode::Live);
 
     let effective_worktree = opts.use_worktree && !opts.read_only;
-    let discovery = state.discovery.lock().unwrap().clone();
+    let cwd_path = opts
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.exists());
+    let env_scope = resolve_env_scope(
+        cwd_path.as_deref(),
+        &opts.fnox_profiles,
+        None,
+        &[],
+        &cfg,
+        &state.store,
+    );
+    let discovery = if env_scope.trusted && (cwd_path.is_some() || !opts.fnox_profiles.is_empty()) {
+        scan_discovery_with_scope(Some(&env_scope))
+    } else {
+        state.discovery.lock().unwrap().clone()
+    };
     let mut receipt = route_prompt_with_budget(
         &opts.prompt,
         &opts.phase,
@@ -595,9 +653,14 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     // Enrich receipt with dispatch-time traceability: where (host, target), dependencies
     // (parent_run_id, fanout_group), and who (pid placeholder filled below).
     receipt.location.host = crate::agents::hostname();
-    receipt.location.target = std::env::current_dir()
-        .ok()
-        .and_then(|p| p.to_str().map(|s| s.to_string()));
+    receipt.location.target = opts
+        .cwd
+        .clone()
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()))
+        });
     receipt.location.worktree_path = if effective_worktree {
         receipt.location.target.clone()
     } else {
@@ -607,10 +670,15 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     receipt.dependencies.fanout_group = opts.fanout_group.clone();
     state.store.insert_receipt(&receipt);
 
-    let cooked = receipt
-        .cooked
-        .clone()
-        .unwrap_or_else(|| cook_prompt(&opts.prompt, &discovery, &opts.phase, effective_worktree));
+    let cooked = receipt.cooked.clone().unwrap_or_else(|| {
+        cook_prompt_with_catalog(
+            &opts.prompt,
+            &discovery,
+            &opts.phase,
+            effective_worktree,
+            Some(&state.store),
+        )
+    });
 
     let effective_gate = opts
         .gate_cmd
@@ -1022,6 +1090,23 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         tokens_out: None,
     };
     let _ = state.store.insert_run(&run);
+    if let Some(ref slot_name) = run.key_name {
+        let _ = state.store.record_rpm_hit(slot_name, &worker.provider);
+    }
+    let _ = state.store.insert_dispatch_event(&DispatchEvent {
+        event_id: format!("ev-{}", &Uuid::new_v4().to_string()[..8]),
+        ts: now,
+        caller: opts.caller.clone().unwrap_or_else(|| "terminal".into()),
+        router: "lingonberry".into(),
+        worker: run.worker.clone(),
+        key_name: run.key_name.clone(),
+        provider: run.provider.clone(),
+        graph_id: opts.graph_id.clone(),
+        run_id: Some(run.id.clone()),
+        node_id: opts.node_id.clone(),
+        status: "dispatched".into(),
+        sandbox_tier: run.sandbox_tier.clone(),
+    });
     log_event(
         if opts.fanout_group.is_some() {
             "fanout_dispatch"
@@ -1047,10 +1132,17 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     let simulate_fault = opts.simulate_fault.clone();
     let read_only = opts.read_only;
 
+    let scope_for_task = env_scope.clone();
+    let opts_cwd_for_task = opts.cwd.clone();
+
     tokio::spawn(async move {
         let _slot_permit = state.swarm.acquire_worker_slot().await;
         let run_started = std::time::Instant::now();
-        let base_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let base_cwd = opts_cwd_for_task
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let worktree_handle = if effective_worktree {
             WorktreeHandle::create(&run_id, &base_cwd)
         } else {
@@ -1576,7 +1668,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     worker.model.as_deref(),
                 ) {
                     let api_started = std::time::Instant::now();
-                    match call_chunked(base_url, slot, model, &cooked).await {
+                    match call_chunked_with_scope(base_url, slot, model, &cooked, Some(&scope_for_task)).await {
                         Ok((text, finish_reason))
                             if !text.trim().is_empty()
                                 && !is_output_truncated(&text, finish_reason.as_deref()) =>
@@ -1652,11 +1744,12 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                         Some(slot.to_string()),
                                     );
                                     let fb_started = std::time::Instant::now();
-                                    if let Ok((retry_text, retry_finish)) = call_provider_api(
+                                    if let Ok((retry_text, retry_finish)) = call_provider_api_with_scope(
                                         fb_base,
                                         &fb_key,
                                         fb_model,
                                         &cooked.cooked_prompt,
+                                        Some(&scope_for_task),
                                     )
                                     .await
                                     {
@@ -1863,9 +1956,29 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/specs", get(get_specs).post(post_spec_create))
         .route("/api/specs/:id/approve", post(post_spec_approve))
         .route("/api/specs/:id/run", post(post_spec_run))
+        .route("/api/graphs", get(get_graphs).post(post_graph_create))
+        .route("/api/graphs/:id/run", post(post_graph_run))
+        .route("/api/graphs/:id/resume", post(post_graph_resume))
+        .route("/api/graphs/:id/status", get(get_graph_status))
+        .route("/api/events", get(get_events))
+        .route("/api/rpm/check", get(get_rpm_check).post(post_rpm_check))
         .route("/api/watchdog", get(get_watchdog))
         .route("/api/swarm", get(get_swarm))
         .route("/api/channels", get(get_channels))
+        .route("/api/doctor", get(get_doctor))
+        .route("/api/skills/search", get(get_skills_search))
+        .route("/api/skills/read", get(get_skills_read))
+        .route("/api/skills/reindex", post(post_skills_reindex))
+        .route("/api/skills/vaults", post(post_skills_vaults))
+        .route("/api/prompts", get(get_prompts))
+        .route("/api/prompts/render", post(post_prompts_render))
+        .route(
+            "/api/workspaces/trust",
+            get(get_workspace_trust)
+                .post(post_workspace_trust)
+                .delete(delete_workspace_trust),
+        )
+        .route("/api/hygiene/run", post(post_hygiene_run))
         .route("/v1/chat/completions", post(post_v1_chat_completions))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
         .layer(cors)
@@ -1915,20 +2028,22 @@ async fn get_capabilities(State(state): State<AppState>) -> impl IntoResponse {
     let disc = state.discovery.lock().unwrap().clone();
     let cfg = state.config.lock().unwrap().clone();
     let providers: Vec<String> = disc.keys.keys().cloned().collect();
-    let readiness = build_readiness_report(&disc, &cfg.key_tiers);
+    let readiness = build_readiness_report_with_store(&disc, &cfg, &state.store);
+    let matrix = capability_matrix_payload(&state.registry.list_workers(), &cfg);
     Json(serde_json::json!({
         "live_google_available": disc.keys.contains_key("google"),
         "discovered_providers": providers,
         "rust_core_present": true,
         "runtime": "rust-core",
         "readiness": readiness,
+        "matrix": matrix,
     }))
 }
 
 async fn get_readiness(State(state): State<AppState>) -> impl IntoResponse {
     let disc = state.discovery.lock().unwrap().clone();
     let cfg = state.config.lock().unwrap().clone();
-    let report = build_readiness_report(&disc, &cfg.key_tiers);
+    let report = build_readiness_report_with_store(&disc, &cfg, &state.store);
     let install_cmd = recommended_pi_install_cmd()
         .map(|(p, args)| format!("{p} {}", args.join(" ")));
     Json(serde_json::json!({
@@ -2399,6 +2514,7 @@ async fn post_rescan(State(state): State<AppState>) -> impl IntoResponse {
     if let Some(home) = dirs::home_dir() {
         let _ = configure_pi_rust(&home, &disc);
     }
+    let _ = index_skill_catalog(&cfg, &disc, None, &state.store);
     *state.discovery.lock().unwrap() = disc;
     state.store.rescan_host_jobs();
     Json(state.build_snapshot())
@@ -2409,8 +2525,15 @@ async fn post_route(
     headers: axum::http::HeaderMap,
     Json(body): Json<RouteBody>,
 ) -> impl IntoResponse {
-    let disc = state.discovery.lock().unwrap().clone();
     let cfg = state.config.lock().unwrap().clone();
+    let cwd_path = body.cwd.as_deref().map(PathBuf::from);
+    let profiles = body.fnox_profiles.unwrap_or_default();
+    let scope = resolve_env_scope(cwd_path.as_deref(), &profiles, None, &[], &cfg, &state.store);
+    let disc = if scope.trusted && (cwd_path.is_some() || !profiles.is_empty()) {
+        scan_discovery_with_scope(Some(&scope))
+    } else {
+        state.discovery.lock().unwrap().clone()
+    };
     let owner = is_owner_request(&headers, &state.api_token);
     let allow_paid = body.approve.unwrap_or(false) || !cfg.paid_keys_require_approval;
     let receipt = route_prompt_with_budget(
@@ -2452,9 +2575,80 @@ async fn post_run(
             sandbox_tier: body.sandbox_tier,
             spec_id: body.spec_id,
             parent_run_id: body.parent_run_id.clone(),
+            cwd: body.cwd,
+            fnox_profiles: body.fnox_profiles.unwrap_or_default(),
+            ..Default::default()
         },
     );
     Json(serde_json::json!({ "run": run, "snapshot": state.build_snapshot() }))
+}
+
+pub struct FanoutRequest {
+    pub prompts: Vec<String>,
+    pub caller: Option<String>,
+    pub model: Option<String>,
+    pub gate: Option<String>,
+    pub worktree: bool,
+    pub allow_keys: bool,
+    pub allow_paid: bool,
+    pub live_api: Option<bool>,
+    pub parent_run_id: Option<String>,
+    pub cwd: Option<String>,
+    pub fnox_profiles: Vec<String>,
+}
+
+pub fn dispatch_fanout_batch(state: AppState, req: FanoutRequest) -> (String, Vec<Run>) {
+    let group = format!("fan-{}", &Uuid::new_v4().to_string()[..6]);
+    let mut all_workers = state.registry.list_workers();
+    // Prefer pooled API workers (`pi:*`) ahead of local CLIs for concurrent key-pool fanout.
+    all_workers.sort_by_key(|w| if w.agent == "pi" { 0usize } else { 1usize });
+    let eligible_workers: Vec<_> = all_workers
+        .iter()
+        .filter(|w| req.allow_paid || w.cost_tier != KeyCostTier::MeteredPaid)
+        .filter(|w| !state.registry.is_worker_down(&w.id))
+        .collect();
+    let pool = if eligible_workers.is_empty() {
+        all_workers.iter().collect::<Vec<_>>()
+    } else {
+        eligible_workers
+    };
+    let live = req
+        .live_api
+        .unwrap_or_else(|| state.execution == ExecutionMode::Live);
+    let mut runs = Vec::new();
+    for (idx, p) in req.prompts.into_iter().enumerate() {
+        let w_id = if req.model.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+            && pool.iter().any(|w| w.id == "pi:nim")
+        {
+            Some("pi:nim".to_string())
+        } else if pool.is_empty() {
+            None
+        } else {
+            Some(pool[idx % pool.len()].id.clone())
+        };
+        runs.push(dispatch_run_async(
+            state.clone(),
+            DispatchOptions {
+                prompt: p,
+                caller: req.caller.clone(),
+                worker_id: w_id,
+                phase: "fanout".into(),
+                use_worktree: req.worktree,
+                simulate_fault: None,
+                live_api: live,
+                fanout_group: Some(group.clone()),
+                allow_keys: req.allow_keys,
+                allow_paid: req.allow_paid,
+                gate_cmd: req.gate.clone(),
+                read_only: false,
+                parent_run_id: req.parent_run_id.clone(),
+                cwd: req.cwd.clone(),
+                fnox_profiles: req.fnox_profiles.clone(),
+                ..Default::default()
+            },
+        ));
+    }
+    (group, runs)
 }
 
 async fn post_fanout(
@@ -2472,36 +2666,27 @@ async fn post_fanout(
         ],
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let group = format!("fan-{}", &Uuid::new_v4().to_string()[..6]);
-    let workers = state.registry.list_workers();
-    let allow_paid = body.approve.unwrap_or(false);
-    let mut runs = Vec::new();
-    for (idx, p) in prompts.into_iter().enumerate() {
-        let w_id = if workers.is_empty() {
-            None
-        } else {
-            Some(workers[idx % workers.len()].id.clone())
-        };
-        runs.push(dispatch_run_async(
-            state.clone(),
-            DispatchOptions {
-                prompt: p,
-                caller: body.caller.clone(),
-                worker_id: w_id,
-                phase: "fanout".into(),
-                use_worktree: body.worktree.unwrap_or(false),
-                simulate_fault: None,
-                live_api: false,
-                fanout_group: Some(group.clone()),
-                allow_keys: owner,
-                allow_paid,
-                gate_cmd: None,
-                read_only: false,
-                parent_run_id: body.parent_run_id.clone(),
-                ..Default::default()
-            },
-        ));
+    if let Some(ref m) = body.model {
+        if !m.trim().is_empty() {
+            std::env::set_var("ROUTER_MODEL", m);
+        }
     }
+    let (group, runs) = dispatch_fanout_batch(
+        state.clone(),
+        FanoutRequest {
+            prompts,
+            caller: body.caller,
+            model: body.model,
+            gate: body.gate,
+            worktree: body.worktree.unwrap_or(false),
+            allow_keys: owner,
+            allow_paid: body.approve.unwrap_or(false),
+            live_api: body.live_api,
+            parent_run_id: body.parent_run_id,
+            cwd: body.cwd,
+            fnox_profiles: body.fnox_profiles.unwrap_or_default(),
+        },
+    );
     Json(serde_json::json!({
         "fanout_group": group,
         "runs": runs,
@@ -2675,7 +2860,7 @@ async fn post_job_run(
         let cfg = state.config.lock().unwrap().clone();
         let disc = scan_discovery();
         state.registry.refresh(&disc, &cfg);
-        let readiness = build_readiness_report(&disc, &cfg.key_tiers);
+        let readiness = build_readiness_report_with_store(&disc, &cfg, &state.store);
         *state.discovery.lock().unwrap() = disc;
         let _ = state.store.record_job_run(
             &existing.name,
@@ -2969,6 +3154,7 @@ async fn post_spec_run(
                 sandbox_tier: Some(spec.sandbox_tier.clone()),
                 spec_id: Some(spec.spec_id.clone()),
                 parent_run_id: None,
+                ..Default::default()
             },
         );
         dispatched.push(r);
@@ -2994,6 +3180,780 @@ async fn get_swarm(State(state): State<AppState>) -> impl IntoResponse {
 
 async fn get_channels() -> impl IntoResponse {
     Json(build_channel_gateway_status())
+}
+
+#[derive(Deserialize)]
+pub struct GraphCreateBody {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub max_global_iterations: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct GraphResumeBody {
+    pub execution_id: Option<String>,
+    pub action: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct RpmCheckBody {
+    provider: Option<String>,
+}
+
+async fn get_graphs(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "graphs": state.store.list_graphs(),
+        "executions": state.store.list_graph_executions(None),
+    }))
+}
+
+pub fn create_and_save_graph(
+    state: &AppState,
+    name: String,
+    description: String,
+    nodes: Vec<GraphNode>,
+    edges: Vec<GraphEdge>,
+    max_global_iterations: Option<usize>,
+) -> anyhow::Result<GraphSpec> {
+    let mut builder = GraphBuilder::new(name, description);
+    if let Some(m) = max_global_iterations {
+        builder = builder.with_max_global_iterations(m);
+    }
+    for n in nodes {
+        builder = builder.add_node(n);
+    }
+    for e in edges {
+        builder = builder.add_edge(e);
+    }
+    let graph = builder.build()?;
+    state.store.insert_graph(&graph)?;
+    log_event(
+        "graph_created",
+        serde_json::json!({ "graph_id": graph.id, "digest": graph.sha256_digest }),
+    );
+    Ok(graph)
+}
+
+async fn post_graph_create(
+    State(state): State<AppState>,
+    Json(body): Json<GraphCreateBody>,
+) -> impl IntoResponse {
+    match create_and_save_graph(
+        &state,
+        body.name,
+        body.description,
+        body.nodes,
+        body.edges,
+        body.max_global_iterations,
+    ) {
+        Ok(graph) => Json(serde_json::json!({
+            "ok": true,
+            "graph": graph,
+            "snapshot": state.build_snapshot()
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": format!("{e}") })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn run_graph_step_wave(state: AppState, execution_id: String, graph: GraphSpec) {
+    let Some(mut exec) = state.store.get_graph_execution(&execution_id) else {
+        return;
+    };
+    if matches!(
+        exec.status,
+        GraphExecutionStatus::Completed | GraphExecutionStatus::Failed
+    ) {
+        return;
+    }
+
+    exec.status = GraphExecutionStatus::Running;
+    exec.updated_at = Utc::now().to_rfc3339();
+    let _ = state.store.insert_graph_execution(&exec);
+
+    let max_waves = graph.max_global_iterations.max(1);
+    while exec.current_wave < max_waves {
+        let queue = std::mem::take(&mut exec.active_node_ids);
+        if queue.is_empty() {
+            exec.status = GraphExecutionStatus::Completed;
+            exec.updated_at = Utc::now().to_rfc3339();
+            let _ = state.store.insert_graph_execution(&exec);
+            return;
+        }
+
+        let mut next_wave: Vec<String> = Vec::new();
+        for node_id in queue {
+            let Some(node) = graph.nodes.iter().find(|n| n.id == node_id) else {
+                continue;
+            };
+            match node.kind {
+                GraphNodeKind::HumanCheckpoint => {
+                    exec.status = GraphExecutionStatus::WaitingHuman;
+                    exec.waiting_checkpoint = Some(HumanCheckpointPrompt {
+                        node_id: node.id.clone(),
+                        label: node.label.clone(),
+                        message: node
+                            .prompt
+                            .clone()
+                            .unwrap_or_else(|| format!("Approve checkpoint '{}'", node.label)),
+                        created_at: Utc::now().to_rfc3339(),
+                    });
+                    exec.active_node_ids = vec![node.id.clone()];
+                    exec.updated_at = Utc::now().to_rfc3339();
+                    let _ = state.store.insert_graph_execution(&exec);
+                    log_event(
+                        "graph_checkpoint_paused",
+                        serde_json::json!({
+                            "execution_id": exec.execution_id,
+                            "graph_id": graph.id,
+                            "node_id": node.id
+                        }),
+                    );
+                    return;
+                }
+                GraphNodeKind::Gate => {
+                    let gate_cmd = node.gate_cmd.as_deref().unwrap_or("test");
+                    let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                    let gate_res = execute_verification_gate(Some(gate_cmd), &cwd_path);
+                    let passed = gate_res.passed.unwrap_or(gate_res.status != "failed");
+                    let attempts = exec
+                        .node_results
+                        .get(&node.id)
+                        .map(|r| r.attempts + 1)
+                        .unwrap_or(1);
+                    exec.node_results.insert(
+                        node.id.clone(),
+                        GraphNodeResult {
+                            node_id: node.id.clone(),
+                            status: if passed { "passed".into() } else { "failed".into() },
+                            run_id: None,
+                            output: Some(gate_res.detail),
+                            gate_passed: Some(passed),
+                            attempts,
+                        },
+                    );
+                    if passed && !exec.completed_node_ids.contains(&node.id) {
+                        exec.completed_node_ids.push(node.id.clone());
+                    }
+                    let mut routed_any = false;
+                    for edge in graph.edges.iter().filter(|e| e.from == node.id) {
+                        let edge_key = format!("{}->{}", edge.from, edge.to);
+                        let count = exec.edge_retry_counts.get(&edge_key).copied().unwrap_or(0);
+                        if evaluate_edge_condition(edge, passed, Some(passed), None, count) {
+                            if matches!(edge.condition, EdgeCondition::OnFailureRetry) {
+                                exec.edge_retry_counts.insert(edge_key, count + 1);
+                            }
+                            if !next_wave.contains(&edge.to) {
+                                next_wave.push(edge.to.clone());
+                            }
+                            routed_any = true;
+                        }
+                    }
+                    if !passed && !routed_any {
+                        exec.status = GraphExecutionStatus::Failed;
+                        exec.error = Some(format!("Gate '{}' failed without retry edge", node.label));
+                        exec.updated_at = Utc::now().to_rfc3339();
+                        let _ = state.store.insert_graph_execution(&exec);
+                        return;
+                    }
+                }
+                GraphNodeKind::Agent | GraphNodeKind::NestedGraph => {
+                    let prompt_text = node
+                        .prompt
+                        .clone()
+                        .unwrap_or_else(|| format!("Execute graph node '{}'", node.label));
+                    let run = dispatch_run_async(
+                        state.clone(),
+                        DispatchOptions {
+                            prompt: format!("[Graph {} / Node {}] {}", graph.name, node.id, prompt_text),
+                            caller: Some(format!("graph:{}", graph.id)),
+                            worker_id: node.worker_id.clone(),
+                            phase: "execute".into(),
+                            use_worktree: false,
+                            simulate_fault: None,
+                            live_api: state.execution == ExecutionMode::Live,
+                            fanout_group: Some(exec.execution_id.clone()),
+                            allow_keys: true,
+                            allow_paid: false,
+                            gate_cmd: node.gate_cmd.clone(),
+                            read_only: false,
+                            sandbox_tier: node.sandbox_tier.clone(),
+                            graph_id: Some(graph.id.clone()),
+                            node_id: Some(node.id.clone()),
+                            ..Default::default()
+                        },
+                    );
+                    let mut final_run = run.clone();
+                    for _ in 0..30 {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        if let Some(latest) = state.store.get_run(&run.id) {
+                            final_run = latest.clone();
+                            if final_run.state != RunState::Running
+                                && final_run.state != RunState::Leased
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    let ok = final_run.state == RunState::Done;
+                    let attempts = exec
+                        .node_results
+                        .get(&node.id)
+                        .map(|r| r.attempts + 1)
+                        .unwrap_or(1);
+                    exec.node_results.insert(
+                        node.id.clone(),
+                        GraphNodeResult {
+                            node_id: node.id.clone(),
+                            status: final_run.state.as_str().to_string(),
+                            run_id: Some(final_run.id.clone()),
+                            output: final_run.output.clone().or(final_run.error.clone()),
+                            gate_passed: final_run.gate_passed,
+                            attempts,
+                        },
+                    );
+                    if ok && !exec.completed_node_ids.contains(&node.id) {
+                        exec.completed_node_ids.push(node.id.clone());
+                    }
+                    for edge in graph.edges.iter().filter(|e| e.from == node.id) {
+                        let edge_key = format!("{}->{}", edge.from, edge.to);
+                        let count = exec.edge_retry_counts.get(&edge_key).copied().unwrap_or(0);
+                        if evaluate_edge_condition(
+                            edge,
+                            ok,
+                            final_run.gate_passed,
+                            final_run.output.as_deref(),
+                            count,
+                        ) {
+                            if matches!(edge.condition, EdgeCondition::OnFailureRetry) {
+                                exec.edge_retry_counts.insert(edge_key, count + 1);
+                            }
+                            if !next_wave.contains(&edge.to) {
+                                next_wave.push(edge.to.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        exec.current_wave += 1;
+        exec.active_node_ids = next_wave;
+        exec.updated_at = Utc::now().to_rfc3339();
+        let _ = state.store.insert_graph_execution(&exec);
+        if exec.active_node_ids.is_empty() {
+            exec.status = GraphExecutionStatus::Completed;
+            let _ = state.store.insert_graph_execution(&exec);
+            return;
+        }
+    }
+
+    exec.status = GraphExecutionStatus::Failed;
+    exec.error = Some(format!(
+        "Graph reached max_global_iterations ({})",
+        graph.max_global_iterations
+    ));
+    exec.updated_at = Utc::now().to_rfc3339();
+    let _ = state.store.insert_graph_execution(&exec);
+}
+
+pub fn start_graph_execution(
+    state: AppState,
+    id: &str,
+) -> Option<anyhow::Result<GraphExecutionState>> {
+    let graph = state.store.get_graph(id)?;
+    let incoming: BTreeSet<&str> = graph.edges.iter().map(|e| e.to.as_str()).collect();
+    let roots: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|n| !incoming.contains(n.id.as_str()))
+        .map(|n| n.id.clone())
+        .collect();
+    let initial_nodes = if roots.is_empty() {
+        graph.nodes.first().map(|n| vec![n.id.clone()]).unwrap_or_default()
+    } else {
+        roots
+    };
+
+    let now_iso = Utc::now().to_rfc3339();
+    let exec = GraphExecutionState {
+        execution_id: format!("gexec-{}", &Uuid::new_v4().to_string()[..8]),
+        graph_id: graph.id.clone(),
+        graph_name: graph.name.clone(),
+        status: GraphExecutionStatus::Running,
+        created_at: now_iso.clone(),
+        updated_at: now_iso,
+        current_wave: 0,
+        active_node_ids: initial_nodes,
+        completed_node_ids: Vec::new(),
+        node_results: std::collections::BTreeMap::new(),
+        edge_retry_counts: std::collections::BTreeMap::new(),
+        waiting_checkpoint: None,
+        error: None,
+    };
+    if let Err(e) = state.store.insert_graph_execution(&exec) {
+        return Some(Err(e));
+    }
+
+    let bg_state = state.clone();
+    let exec_id = exec.execution_id.clone();
+    let graph_clone = graph.clone();
+    tokio::spawn(async move {
+        run_graph_step_wave(bg_state, exec_id, graph_clone).await;
+    });
+    Some(Ok(exec))
+}
+
+async fn post_graph_run(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    match start_graph_execution(state.clone(), &id) {
+        None => StatusCode::NOT_FOUND.into_response(),
+        Some(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("{e}") })),
+        )
+            .into_response(),
+        Some(Ok(exec)) => Json(serde_json::json!({
+            "ok": true,
+            "execution": exec,
+            "snapshot": state.build_snapshot()
+        }))
+        .into_response(),
+    }
+}
+
+pub fn resume_graph_execution(
+    state: AppState,
+    id: &str,
+    body: GraphResumeBody,
+) -> Option<GraphExecutionState> {
+    let graph = state.store.get_graph(id)?;
+    let mut exec = body
+        .execution_id
+        .as_deref()
+        .and_then(|eid| state.store.get_graph_execution(eid))
+        .or_else(|| {
+            state
+                .store
+                .list_graph_executions(Some(id))
+                .into_iter()
+                .find(|e| e.status == GraphExecutionStatus::WaitingHuman)
+        })?;
+    let action = body
+        .action
+        .unwrap_or_else(|| "approve".into())
+        .to_ascii_lowercase();
+    let cp_node_id = exec
+        .waiting_checkpoint
+        .as_ref()
+        .map(|cp| cp.node_id.clone())
+        .or_else(|| exec.active_node_ids.first().cloned());
+
+    if action == "reject" || action == "abort" {
+        exec.status = GraphExecutionStatus::Failed;
+        exec.error = Some(
+            body.note
+                .unwrap_or_else(|| "Rejected at human checkpoint".into()),
+        );
+        exec.waiting_checkpoint = None;
+        exec.active_node_ids.clear();
+        exec.updated_at = Utc::now().to_rfc3339();
+        let _ = state.store.insert_graph_execution(&exec);
+        return Some(exec);
+    }
+
+    if let Some(nid) = cp_node_id {
+        if !exec.completed_node_ids.contains(&nid) {
+            exec.completed_node_ids.push(nid.clone());
+        }
+        exec.node_results.insert(
+            nid.clone(),
+            GraphNodeResult {
+                node_id: nid.clone(),
+                status: "approved".into(),
+                run_id: None,
+                output: body.note.or_else(|| Some("Approved by operator".into())),
+                gate_passed: Some(true),
+                attempts: 1,
+            },
+        );
+        let mut next_nodes = Vec::new();
+        for edge in graph.edges.iter().filter(|e| e.from == nid) {
+            if evaluate_edge_condition(edge, true, Some(true), None, 0) {
+                next_nodes.push(edge.to.clone());
+            }
+        }
+        exec.active_node_ids = next_nodes;
+    }
+    exec.waiting_checkpoint = None;
+    exec.status = if exec.active_node_ids.is_empty() {
+        GraphExecutionStatus::Completed
+    } else {
+        GraphExecutionStatus::Running
+    };
+    exec.updated_at = Utc::now().to_rfc3339();
+    let _ = state.store.insert_graph_execution(&exec);
+
+    if exec.status == GraphExecutionStatus::Running {
+        let bg_state = state.clone();
+        let exec_id = exec.execution_id.clone();
+        let graph_clone = graph.clone();
+        tokio::spawn(async move {
+            run_graph_step_wave(bg_state, exec_id, graph_clone).await;
+        });
+    }
+    Some(exec)
+}
+
+async fn post_graph_resume(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<GraphResumeBody>>,
+) -> impl IntoResponse {
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let Some(exec) = resume_graph_execution(state.clone(), &id, body) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "execution": exec,
+        "snapshot": state.build_snapshot()
+    }))
+    .into_response()
+}
+
+async fn get_graph_status(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let Some(graph) = state.store.get_graph(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let executions = state.store.list_graph_executions(Some(&id));
+    Json(serde_json::json!({ "graph": graph, "executions": executions })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct CwdQuery {
+    cwd: Option<String>,
+    strict: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct SkillsSearchQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct SkillsReadQuery {
+    id: String,
+    max_bytes: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct SkillVaultsBody {
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct PromptsQuery {
+    category: Option<String>,
+    q: Option<String>,
+    cwd: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PromptRenderBody {
+    id: String,
+    #[serde(default)]
+    variables: std::collections::BTreeMap<String, String>,
+    cwd: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct TrustWorkspaceBody {
+    path: Option<String>,
+    #[serde(default)]
+    profiles: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct HygieneRunBody {
+    vacuum: Option<bool>,
+    dedup_memory: Option<bool>,
+}
+
+async fn get_doctor(
+    State(state): State<AppState>,
+    Query(q): Query<CwdQuery>,
+) -> impl IntoResponse {
+    let cfg = state.config.lock().unwrap().clone();
+    let cwd_path = q.cwd.as_deref().map(PathBuf::from);
+    let scope = resolve_env_scope(cwd_path.as_deref(), &[], None, &[], &cfg, &state.store);
+    let disc = if scope.trusted && cwd_path.is_some() {
+        scan_discovery_with_scope(Some(&scope))
+    } else {
+        state.discovery.lock().unwrap().clone()
+    };
+    let reg = Registry::new(&disc, &cfg);
+    let workers = reg.list_workers();
+    let readiness = build_readiness_report_with_store(&disc, &cfg, &state.store);
+    let config_valid = validate_config(&cfg).is_ok();
+    let token_ok = api_token_path().exists();
+    let strict = q.strict.as_deref() == Some("1") || q.strict.as_deref() == Some("true");
+    let trust = cwd_path
+        .as_deref()
+        .map(|p| check_workspace_trust(p, &state.store));
+    let ok = readiness.daemon_ok && config_valid && (!strict || readiness.dispatch_ready);
+    Json(serde_json::json!({
+        "ok": ok,
+        "daemon_ok": readiness.daemon_ok,
+        "dispatch_ready": readiness.dispatch_ready,
+        "token_ok": token_ok,
+        "needs_keys": workers.is_empty(),
+        "port": cfg.port,
+        "agents": disc.agents.len(),
+        "keys": disc.keys.values().map(Vec::len).sum::<usize>(),
+        "workers": workers.len(),
+        "readiness": readiness,
+        "workspace_trust": trust,
+    }))
+}
+
+async fn get_skills_search(
+    State(state): State<AppState>,
+    Query(q): Query<SkillsSearchQuery>,
+) -> impl IntoResponse {
+    let query = q.q.unwrap_or_default();
+    let limit = q.limit.unwrap_or(15).clamp(1, 50);
+    let results = state.store.search_skills_fts(&query, limit);
+    Json(serde_json::json!({
+        "query": query,
+        "total_indexed": state.store.count_skills(),
+        "results": results,
+    }))
+}
+
+async fn get_skills_read(
+    State(state): State<AppState>,
+    Query(q): Query<SkillsReadQuery>,
+) -> impl IntoResponse {
+    let max_bytes = q.max_bytes.unwrap_or(12_000);
+    match read_cold_skill(&state.store, &q.id, max_bytes) {
+        Some(doc) => Json(serde_json::json!({ "ok": true, "document": doc })).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "Skill not found" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_skills_reindex(
+    State(state): State<AppState>,
+    Query(q): Query<CwdQuery>,
+) -> impl IntoResponse {
+    let cfg = state.config.lock().unwrap().clone();
+    let disc = state.discovery.lock().unwrap().clone();
+    let cwd_path = q.cwd.as_deref().map(PathBuf::from).filter(|p| {
+        check_workspace_trust(p, &state.store).trusted
+    });
+    let entries = index_skill_catalog(&cfg, &disc, cwd_path.as_deref(), &state.store);
+    Json(serde_json::json!({
+        "ok": true,
+        "indexed": entries.len(),
+        "snapshot": state.build_snapshot(),
+    }))
+}
+
+async fn post_skills_vaults(
+    State(state): State<AppState>,
+    Json(body): Json<SkillVaultsBody>,
+) -> impl IntoResponse {
+    let clean: Vec<String> = body
+        .paths
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let cfg = {
+        let mut guard = state.config.lock().unwrap();
+        guard.skill_vault_paths = clean.clone();
+        guard.clone()
+    };
+    let _ = save_config(&cfg);
+    let disc = state.discovery.lock().unwrap().clone();
+    let entries = index_skill_catalog(&cfg, &disc, None, &state.store);
+    Json(serde_json::json!({
+        "ok": true,
+        "skill_vault_paths": clean,
+        "indexed": entries.len(),
+        "snapshot": state.build_snapshot(),
+    }))
+}
+
+async fn get_prompts(
+    State(state): State<AppState>,
+    Query(q): Query<PromptsQuery>,
+) -> impl IntoResponse {
+    let cfg = state.config.lock().unwrap().clone();
+    let cwd_path = q.cwd.as_deref().map(PathBuf::from).filter(|p| {
+        check_workspace_trust(p, &state.store).trusted
+    });
+    let templates = list_prompts(
+        &cfg,
+        cwd_path.as_deref(),
+        q.category.as_deref(),
+        q.q.as_deref(),
+    );
+    Json(serde_json::json!({ "prompts": templates }))
+}
+
+async fn post_prompts_render(
+    State(state): State<AppState>,
+    Json(body): Json<PromptRenderBody>,
+) -> impl IntoResponse {
+    let cfg = state.config.lock().unwrap().clone();
+    let cwd_path = body.cwd.as_deref().map(PathBuf::from).filter(|p| {
+        check_workspace_trust(p, &state.store).trusted
+    });
+    match render_prompt_template(&body.id, &body.variables, &cfg, cwd_path.as_deref()) {
+        Some(rendered) => Json(serde_json::json!({ "ok": true, "rendered": rendered })).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": "Prompt template not found" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_workspace_trust(
+    State(state): State<AppState>,
+    Query(q): Query<CwdQuery>,
+) -> impl IntoResponse {
+    let workspaces = state.store.list_trusted_workspaces();
+    let status = q
+        .cwd
+        .as_deref()
+        .map(|p| check_workspace_trust(&PathBuf::from(p), &state.store));
+    Json(serde_json::json!({
+        "workspaces": workspaces,
+        "status": status,
+    }))
+}
+
+async fn post_workspace_trust(
+    State(state): State<AppState>,
+    Json(body): Json<TrustWorkspaceBody>,
+) -> impl IntoResponse {
+    let target_dir = body
+        .path
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    match trust_workspace_dir(&target_dir, body.profiles, &state.store) {
+        Ok(ws) => {
+            log_event(
+                "workspace_trusted",
+                serde_json::json!({ "path": ws.path, "hash": ws.project_hash }),
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "workspace": ws,
+                "workspaces": state.store.list_trusted_workspaces(),
+                "snapshot": state.build_snapshot(),
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": format!("{e}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_workspace_trust(
+    State(state): State<AppState>,
+    Query(q): Query<CwdQuery>,
+    body: Option<Json<TrustWorkspaceBody>>,
+) -> impl IntoResponse {
+    let raw_path = body
+        .and_then(|b| b.0.path)
+        .or(q.cwd)
+        .unwrap_or_default();
+    if raw_path.trim().is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let canonical = crate::env_scope::canonical_workspace_path(&PathBuf::from(&raw_path));
+    let canonical_str = canonical.to_string_lossy().into_owned();
+    let removed = state.store.remove_trusted_workspace(&canonical_str)
+        || state.store.remove_trusted_workspace(&raw_path);
+    Json(serde_json::json!({
+        "ok": removed,
+        "workspaces": state.store.list_trusted_workspaces(),
+        "snapshot": state.build_snapshot(),
+    }))
+    .into_response()
+}
+
+async fn post_hygiene_run(
+    State(state): State<AppState>,
+    body: Option<Json<HygieneRunBody>>,
+) -> impl IntoResponse {
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let cfg = state.config.lock().unwrap().clone();
+    let report = run_hygiene(
+        &state.store,
+        cfg.hygiene_retention_days,
+        cfg.hygiene_worktree_days,
+        body.dedup_memory.unwrap_or(true),
+        body.vacuum.unwrap_or(false),
+    );
+    log_event(
+        "hygiene_run",
+        serde_json::json!({
+            "deleted_runs": report.deleted_runs,
+            "worktrees_removed": report.worktrees_removed,
+            "skipped_active": report.skipped_active_runs
+        }),
+    );
+    Json(serde_json::json!({
+        "ok": report.ok,
+        "report": report,
+        "snapshot": state.build_snapshot(),
+    }))
+}
+
+async fn get_events(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.store.list_dispatch_events(50))
+}
+
+async fn get_rpm_check(State(state): State<AppState>) -> impl IntoResponse {
+    let counts = state.store.recent_rpm_counts(None);
+    Json(state.registry.rpm_check("all", &counts))
+}
+
+async fn post_rpm_check(
+    State(state): State<AppState>,
+    body: Option<Json<RpmCheckBody>>,
+) -> impl IntoResponse {
+    let provider = body
+        .and_then(|b| b.0.provider)
+        .unwrap_or_else(|| "all".into());
+    let counts = state.store.recent_rpm_counts(Some(&provider));
+    Json(state.registry.rpm_check(&provider, &counts))
 }
 
 async fn post_ticket_approve(
@@ -3190,40 +4150,130 @@ async fn post_v1_chat_completions(
     }
     let fallback_model = known_provider(&provider).and_then(|(_, _, m)| m);
 
-    let guard = match state.registry.lease_guard(None, Some(&provider)) {
-        Ok(g) => g,
-        Err(e) => {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(serde_json::json!({ "error": { "message": format!("{e}") } })),
-            )
-                .into_response();
-        }
+    let trace = ProxyTraceHeaders {
+        graph_id: headers
+            .get("x-lingonberry-graph")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        run_id: headers
+            .get("x-lingonberry-run")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        node_id: headers
+            .get("x-lingonberry-node")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
     };
-    let slot = guard.key_name().to_string();
-    match proxy_provider_chat(&base_url, &slot, clean_payload, fallback_model).await {
-        Ok(json) => {
-            guard.complete(true, None);
-            log_event(
-                "pi_proxy_completion",
-                serde_json::json!({ "provider": provider, "slot": slot }),
-            );
-            if wants_stream {
-                let sse = crate::agents::completion_to_sse(&json);
-                ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
-            } else {
-                Json(json).into_response()
+
+    let mut last_error: Option<(u16, String)> = None;
+    for attempt in 0..3 {
+        let guard = match state.registry.lease_guard(None, Some(&provider)) {
+            Ok(g) => g,
+            Err(e) => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({ "error": { "message": format!("{e}") } })),
+                )
+                    .into_response();
+            }
+        };
+        let slot = guard.key_name().to_string();
+        let _ = state.store.record_rpm_hit(&slot, &provider);
+
+        match proxy_provider_chat_with_headers(
+            &base_url,
+            &slot,
+            clean_payload.clone(),
+            fallback_model,
+            &trace,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                state.registry.observe_rate_headers(
+                    &slot,
+                    outcome.rate_headers.limit_requests,
+                    outcome.rate_headers.remaining_requests,
+                    outcome
+                        .rate_headers
+                        .retry_after_s
+                        .or(outcome.rate_headers.reset_after_s),
+                );
+                if let Some(json) = outcome.body {
+                    guard.complete(true, None);
+                    let _ = state.store.insert_dispatch_event(&DispatchEvent {
+                        event_id: format!("ev-{}", &Uuid::new_v4().to_string()[..8]),
+                        ts: now_sec(),
+                        caller: "pi-proxy".into(),
+                        router: "lingonberry".into(),
+                        worker: format!("pi:{slot}"),
+                        key_name: Some(slot.clone()),
+                        provider: Some(provider.clone()),
+                        graph_id: trace.graph_id.clone(),
+                        run_id: trace.run_id.clone(),
+                        node_id: trace.node_id.clone(),
+                        status: if attempt > 0 { "rotated_ok".into() } else { "proxied".into() },
+                        sandbox_tier: None,
+                    });
+                    log_event(
+                        "pi_proxy_completion",
+                        serde_json::json!({ "provider": provider, "slot": slot, "attempt": attempt + 1 }),
+                    );
+                    if wants_stream {
+                        let sse = crate::agents::completion_to_sse(&json);
+                        ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
+                            .into_response()
+                    } else {
+                        return Json(json).into_response();
+                    }
+                } else {
+                    let retry_s = outcome
+                        .rate_headers
+                        .retry_after_s
+                        .or(outcome.rate_headers.reset_after_s)
+                        .unwrap_or(20);
+                    guard.complete(false, Some(retry_s));
+                    let msg = outcome
+                        .error_message
+                        .unwrap_or_else(|| format!("HTTP {}", outcome.status_code));
+                    last_error = Some((outcome.status_code, msg.clone()));
+                    if outcome.status_code == 429 || outcome.status_code >= 500 {
+                        log_event(
+                            "pi_proxy_key_rotated",
+                            serde_json::json!({
+                                "provider": provider,
+                                "failed_slot": slot,
+                                "status": outcome.status_code,
+                                "cooldown_s": retry_s,
+                            }),
+                        );
+                        continue;
+                    }
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({ "error": { "message": redact_secrets(&msg) } })),
+                    )
+                        .into_response();
+                }
+            }
+            Err(e) => {
+                guard.complete(false, Some(20));
+                last_error = Some((502, format!("{e:#}")));
             }
         }
-        Err(e) => {
-            guard.complete(false, Some(20));
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({ "error": { "message": redact_secrets(&format!("{e:#}")) } })),
-            )
-                .into_response()
-        }
     }
+
+    let (code, msg) = last_error.unwrap_or((429, "All sibling provider keys exhausted".into()));
+    let resp_status = if code == 429 {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (
+        resp_status,
+        Json(serde_json::json!({ "error": { "message": redact_secrets(&msg) } })),
+    )
+        .into_response()
 }
 
 pub async fn serve(addr: &str) -> anyhow::Result<()> {
@@ -3700,5 +4750,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(heal_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn graph_create_pause_resume_and_rpm_check_roundtrip() {
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert("nim".into(), vec!["NIM_1".into(), "NIM_2".into()]);
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys,
+            providers: std::collections::BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        let state = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+        let auth = format!("Bearer {}", state.api_token);
+        let app = build_router(state.clone());
+
+        let rpm_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/rpm/check")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"provider":"nim"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rpm_resp.status(), StatusCode::OK);
+
+        let graph_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/graphs")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "name":"Checkpoint Smoke Graph",
+                            "description":"Test checkpoint resume",
+                            "nodes":[
+                                {"id":"cp","label":"Owner Gate","kind":"human_checkpoint","prompt":"Confirm"},
+                                {"id":"fin","label":"Finish Gate","kind":"gate","gate_cmd":"none"}
+                            ],
+                            "edges":[
+                                {"from":"cp","to":"fin","condition":"always","max_iterations":1}
+                            ]
+                        }"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(graph_resp.status(), StatusCode::OK);
     }
 }

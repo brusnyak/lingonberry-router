@@ -79,6 +79,31 @@ public sealed class RouterClient
         Timeout = TimeSpan.FromSeconds(2)
     };
 
+    private static string? LoadBearerToken()
+    {
+        var envToken = Environment.GetEnvironmentVariable("LINGONBERRY_API_TOKEN")?.Trim();
+        if (!string.IsNullOrEmpty(envToken))
+        {
+            return envToken;
+        }
+        var lbHome = Environment.GetEnvironmentVariable("LINGONBERRY_HOME");
+        if (string.IsNullOrEmpty(lbHome))
+        {
+            var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            lbHome = System.IO.Path.Combine(userProfile, ".lingonberry");
+        }
+        var tokenPath = System.IO.Path.Combine(lbHome, "api.token");
+        if (System.IO.File.Exists(tokenPath))
+        {
+            var fileToken = System.IO.File.ReadAllText(tokenPath).Trim();
+            if (!string.IsNullOrEmpty(fileToken))
+            {
+                return fileToken;
+            }
+        }
+        return null;
+    }
+
     public async Task<SnapshotDto?> FetchSnapshotAsync()
     {
         try
@@ -96,8 +121,14 @@ public sealed class RouterClient
     {
         try
         {
-            using var content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json");
-            await _http.PostAsync(path, content);
+            using var req = new HttpRequestMessage(HttpMethod.Post, path);
+            var token = LoadBearerToken();
+            if (!string.IsNullOrEmpty(token))
+            {
+                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+            }
+            req.Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json");
+            await _http.SendAsync(req);
         }
         catch { }
     }

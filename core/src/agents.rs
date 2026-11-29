@@ -1,11 +1,12 @@
 use crate::config::Config;
-use crate::discovery::{redact_secrets, resolve_key_value};
+use crate::discovery::{redact_secrets, resolve_key_value_with_scope};
 use crate::harness::MINI_HARNESS_SKILLS;
 use crate::registry::Registry;
+use crate::storage::SqliteStore;
 use crate::types::{
-    CookedPromptInfo, DiscoveredWorker, DiscoveryData, KeyCostTier, Receipt, ReceiptArtifacts,
-    ReceiptContent, ReceiptDependencies, ReceiptDecision, ReceiptExclusion,
-    ReceiptExclusionSummary, ReceiptIdentity, ReceiptLocation, ReceiptAlternativeScore,
+    CookedPromptInfo, DiscoveredWorker, DiscoveryData, EnvScope, KeyCostTier, Receipt,
+    ReceiptAlternativeScore, ReceiptArtifacts, ReceiptContent, ReceiptDependencies,
+    ReceiptDecision, ReceiptExclusion, ReceiptExclusionSummary, ReceiptIdentity, ReceiptLocation,
     ReceiptSelection, SelfConfigPlan, SelfConfigTarget,
 };
 use chrono::Utc;
@@ -58,18 +59,19 @@ pub fn capability_for_task_class(task_class: &str) -> Option<String> {
 
 /// Capabilities a selected worker is able to offer, for `what.capabilities_offered`.
 fn capabilities_offered_for(worker: &DiscoveredWorker) -> Vec<String> {
-    let mut caps: Vec<String> = Vec::new();
+    let mut caps: Vec<String> = crate::capabilities::probe_model_capabilities(
+        worker.model.as_deref(),
+        &worker.provider,
+        &worker.agent,
+    );
     if worker.key_name.is_some() || worker.base_url.is_some() {
         caps.push("text_completion".to_string());
     }
     if worker.path.is_some() {
         caps.push("cli_execution".to_string());
     }
-    match worker.agent.as_str() {
-        "pi" => caps.push("reasoning".to_string()),
-        "claude" | "codex" | "opencode" | "kilo" | "omp" => caps.push("coding".to_string()),
-        _ => {}
-    }
+    caps.sort();
+    caps.dedup();
     caps
 }
 
@@ -244,6 +246,16 @@ pub fn cook_prompt(
     phase: &str,
     use_worktree: bool,
 ) -> CookedPromptInfo {
+    cook_prompt_with_catalog(raw_prompt, discovery, phase, use_worktree, None)
+}
+
+pub fn cook_prompt_with_catalog(
+    raw_prompt: &str,
+    discovery: &DiscoveryData,
+    phase: &str,
+    use_worktree: bool,
+    store: Option<&SqliteStore>,
+) -> CookedPromptInfo {
     let tokens = word_tokens(raw_prompt);
     let complexity = classify_complexity(raw_prompt, use_worktree);
 
@@ -313,6 +325,10 @@ pub fn cook_prompt(
         best_arch;
     let default_skill = default_skill_str.to_string();
 
+    let fts_matches = store
+        .map(|s| s.search_skills_fts(raw_prompt, 3))
+        .unwrap_or_default();
+
     let local_skills = scan_local_skills(&discovery.library_dirs);
     let mut scored_skills: Vec<(f64, DiscoveredSkill)> = Vec::new();
     for sk in local_skills {
@@ -327,11 +343,16 @@ pub fn cook_prompt(
             .then_with(|| a.1.name.cmp(&b.1.name))
     });
 
-    let mut selected_skills: Vec<String> = scored_skills
+    let mut selected_skills: Vec<String> = fts_matches
         .iter()
         .take(2)
-        .map(|(_, s)| s.name.clone())
+        .map(|s| s.name.clone())
         .collect();
+    for (_, s) in &scored_skills {
+        if selected_skills.len() < 2 && !selected_skills.contains(&s.name) {
+            selected_skills.push(s.name.clone());
+        }
+    }
     if selected_skills.is_empty() {
         selected_skills.push(default_skill.clone());
     }
@@ -342,14 +363,23 @@ pub fn cook_prompt(
         .find(|b| b.id == selected_skill)
         .map(|b| b.body.to_string());
 
-    // Only the built-in guides are inlined. Lexical scores pick unrelated local skills, so
-    // those are offered by path in the context roots and the worker reads them if relevant.
+    // Only built-in guides are inlined. Cold vault & local skills stay lazy by path/MCP lookup.
     let selected_body = builtin_fallback;
-    let selected_path = scored_skills.first().map(|(_, s)| s.path.clone());
+    let selected_path = fts_matches
+        .first()
+        .map(|s| s.skill_path.clone())
+        .or_else(|| scored_skills.first().map(|(_, s)| s.path.clone()));
 
     let mut retrieval_sources = Vec::new();
+    for hit in fts_matches.iter().take(2) {
+        if !retrieval_sources.contains(&hit.skill_path) {
+            retrieval_sources.push(hit.skill_path.clone());
+        }
+    }
     if let Some(path) = &selected_path {
-        retrieval_sources.push(path.clone());
+        if !retrieval_sources.contains(path) {
+            retrieval_sources.push(path.clone());
+        }
     }
     if discovery.library_dirs.is_empty() {
         retrieval_sources.push("~/.lingonberry/harness/skills (built-in mini-harness)".to_string());
@@ -681,6 +711,8 @@ pub fn route_prompt_with_budget(
     }
 
     let cooked = cook_prompt(prompt, discovery, phase, use_worktree);
+    let (req_caps, pref_caps) =
+        crate::capabilities::derive_task_capabilities(&cooked.task_class, prompt);
 
     let catalog_hash = sha256_hex(&format!(
         "{}|{}|{}",
@@ -754,7 +786,7 @@ pub fn route_prompt_with_budget(
                 task_class: Some(cooked.task_class.clone()),
                 capability_required: capability_for_task_class(&cooked.task_class),
                 capabilities_offered: Vec::new(),
-                missing_capabilities: Vec::new(),
+                missing_capabilities: req_caps,
                 cooked_prompt_hash: Some(sha256_hex(&cooked.cooked_prompt)),
             },
             location: ReceiptLocation {
@@ -787,7 +819,14 @@ pub fn route_prompt_with_budget(
         };
     }
 
-    let mut scored: Vec<(f64, DiscoveredWorker)> = {
+    struct EvaluatedCandidate {
+        total_score: f64,
+        cap_score: f64,
+        missing: Vec<String>,
+        worker: DiscoveredWorker,
+    }
+
+    let mut scored: Vec<EvaluatedCandidate> = {
         let key_backed = |w: &DiscoveredWorker| w.key_name.is_some() || w.base_url.is_some();
         let max_headroom = candidates
             .iter()
@@ -798,53 +837,75 @@ pub fn route_prompt_with_budget(
         candidates
             .into_iter()
             .map(|w| {
-                let cap = if key_backed(&w) && max_headroom > 0 {
+                let headroom_norm = if key_backed(&w) && max_headroom > 0 {
                     registry.provider_headroom(&w.provider) as f64 / max_headroom as f64
                 } else {
                     0.0
                 };
-                (preference_score(&w) + 0.04 * cap, w)
+                let (cap_score, missing) =
+                    crate::capabilities::evaluate_worker_capabilities(&w, &req_caps, &pref_caps);
+                let total_score =
+                    0.55 * preference_score(&w) + 0.35 * cap_score + 0.10 * headroom_norm;
+                EvaluatedCandidate {
+                    total_score,
+                    cap_score,
+                    missing,
+                    worker: w,
+                }
             })
             .collect()
     };
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| {
+        b.total_score
+            .partial_cmp(&a.total_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.worker.id.cmp(&b.worker.id))
+    });
 
-    let to_sel = |(score, w): &(f64, DiscoveredWorker)| ReceiptSelection {
-        worker: w.id.clone(),
-        model: w.model.clone(),
-        capabilities: vec![],
-        missing_capabilities: vec![],
-        effort: Some(
-            if cooked.task_class == "engineering_build" {
-                "high"
-            } else {
-                "standard"
-            }
-            .to_string(),
-        ),
-        gate: Some(cooked.gate_policy.clone()),
-        reason: format!(
-            "score={score:.2} · tier={} · skill={}",
-            w.cost_tier.as_str(),
-            cooked.selected_skill
-        ),
-        capability_score: None,
-        total_score: Some(*score),
+    let to_sel = |cand: &EvaluatedCandidate| {
+        let caps = capabilities_offered_for(&cand.worker);
+        ReceiptSelection {
+            worker: cand.worker.id.clone(),
+            model: cand.worker.model.clone(),
+            capabilities: caps,
+            missing_capabilities: cand.missing.clone(),
+            effort: Some(
+                if cooked.task_class == "engineering_build" {
+                    "high"
+                } else {
+                    "standard"
+                }
+                .to_string(),
+            ),
+            gate: Some(cooked.gate_policy.clone()),
+            reason: format!(
+                "score={:.2} · cap={:.2} · tier={} · skill={}",
+                cand.total_score,
+                cand.cap_score,
+                cand.worker.cost_tier.as_str(),
+                cooked.selected_skill
+            ),
+            capability_score: Some(cand.cap_score),
+            total_score: Some(cand.total_score),
+        }
     };
 
     let selected = Some(to_sel(&scored[0]));
-    let selected_score = scored[0].0;
+    let selected_score = scored[0].total_score;
+    let selected_missing = scored[0].missing.clone();
     let alternatives = scored.iter().skip(1).map(to_sel).collect();
     let alternatives_scores: Vec<ReceiptAlternativeScore> = scored
         .iter()
         .skip(1)
-        .map(|(score, w)| ReceiptAlternativeScore {
-            worker: w.id.clone(),
-            model: w.model.clone(),
-            score: *score,
+        .map(|cand| ReceiptAlternativeScore {
+            worker: cand.worker.id.clone(),
+            model: cand.worker.model.clone(),
+            score: cand.total_score,
             reason: format!(
-                "score={score:.2} · tier={} · skill={}",
-                w.cost_tier.as_str(),
+                "score={:.2} · cap={:.2} · tier={} · skill={}",
+                cand.total_score,
+                cand.cap_score,
+                cand.worker.cost_tier.as_str(),
                 cooked.selected_skill
             ),
             excluded: false,
@@ -860,7 +921,7 @@ pub fn route_prompt_with_budget(
         })
         .collect();
 
-    let selected_worker = scored[0].1.clone();
+    let selected_worker = scored[0].worker.clone();
     Receipt {
         receipt_id: Uuid::new_v4().to_string(),
         context_hash: sha256_hex(prompt),
@@ -892,7 +953,7 @@ pub fn route_prompt_with_budget(
             task_class: Some(cooked.task_class.clone()),
             capability_required: capability_for_task_class(&cooked.task_class),
             capabilities_offered: capabilities_offered_for(&selected_worker),
-            missing_capabilities: Vec::new(),
+            missing_capabilities: selected_missing,
             cooked_prompt_hash: Some(sha256_hex(&cooked.cooked_prompt)),
         },
         location: ReceiptLocation {
@@ -940,6 +1001,18 @@ pub fn is_output_truncated(text: &str, finish_reason: Option<&str>) -> bool {
     false
 }
 
+fn resolve_lingonberry_bin() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        let s = exe.to_string_lossy().into_owned();
+        if !s.contains("deps/") && exe.exists() {
+            return s;
+        }
+    }
+    which::which("lingonberry-core")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "lingonberry-core".to_string())
+}
+
 pub fn build_self_config_plan(
     discovery: &DiscoveryData,
     _cfg: &Config,
@@ -954,6 +1027,7 @@ pub fn build_self_config_plan(
         "Linux"
     };
 
+    let exe_bin = resolve_lingonberry_bin();
     let global_dir = discovery
         .library_dirs
         .iter()
@@ -977,10 +1051,63 @@ pub fn build_self_config_plan(
         .join("mcp.json")
         .to_string_lossy()
         .into_owned();
+    let session_hook_path = home
+        .join(".lingonberry")
+        .join("session-context.sh")
+        .to_string_lossy()
+        .into_owned();
+
+    let claude_mcp_path = home.join(".claude.json").to_string_lossy().into_owned();
+    let opencode_mcp_path = home
+        .join(".config")
+        .join("opencode")
+        .join("opencode.json")
+        .to_string_lossy()
+        .into_owned();
+    let codex_mcp_path = home
+        .join(".codex")
+        .join("config.toml")
+        .to_string_lossy()
+        .into_owned();
+
+    let mcp_snippet = serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "lingonberry-router": {
+                "command": exe_bin,
+                "args": ["mcp"]
+            }
+        }
+    }))
+    .unwrap_or_default();
+
+    let opencode_snippet = serde_json::to_string_pretty(&serde_json::json!({
+        "mcp": {
+            "lingonberry-router": {
+                "type": "local",
+                "command": [&exe_bin, "mcp"],
+                "enabled": true
+            }
+        }
+    }))
+    .unwrap_or_default();
+
+    let codex_toml_block = format!(
+        "# lingonberry:start\n[mcp_servers.lingonberry_router]\ncommand = \"{exe_bin}\"\nargs = [\"mcp\"]\n# lingonberry:end"
+    );
+
+    let skill_body = "---\n\
+name: lingonberry-router\n\
+description: Delegate parallel coding/audit subtasks and lazy skill/prompt lookups through lingonberry-core MCP & CLI.\n\
+---\n\
+# Mandatory Delegation Rules\n\
+1. NEVER spawn internal subagents (Agent/Task/Explore tools). Route subtasks through `lingonberry_run`, `lingonberry_fanout`, or `lingonberry_graph_run`.\n\
+2. When 2+ independent subtasks exist, batch them in ONE `lingonberry_fanout` call (or GraphBuilder DAG) so Lingonberry rotates across your entire free/local key pool concurrently.\n\
+3. Keep session context clean: query cold skills lazily via `lingonberry_skills_search` -> `lingonberry_skills_read`, and render prompt templates via `lingonberry_prompts_list` -> `lingonberry_prompts_render`.\n\
+4. Before inspecting project secrets or `fnox.toml`, verify workspace trust with `lingonberry_trust_status` (or `lingonberry-core trust`).\n";
 
     let mut targets = vec![
         SelfConfigTarget {
-            target: "Global Agentic Skills + Constitution".into(),
+            target: "Global Agentic Skill + Anti-Subagent Rules".into(),
             scope: "global".into(),
             path: global_skill_path.clone(),
             status: if applied.contains(&global_skill_path) || PathBuf::from(&global_skill_path).exists() {
@@ -988,11 +1115,11 @@ pub fn build_self_config_plan(
             } else {
                 "ready".into()
             },
-            reason: "Single shared source of truth: every agent reading global skills inherits Lingonberry routing without per-agent duplication.".into(),
-            snippet: "---\nname: lingonberry-router\ndescription: Delegate heavy, parallel, or multi-provider work via lingonberry-core.\n---\nBefore multi-file edits or parallel fanout, run `lingonberry-core route \"<prompt>\"`.".into(),
+            reason: "Mandates parallel fanout, bans internal subagent loops, and enforces lazy FTS5 skill/prompt retrieval.".into(),
+            snippet: skill_body.into(),
         },
         SelfConfigTarget {
-            target: "Shared Router Directive".into(),
+            target: "Shared Router Constitution".into(),
             scope: "global".into(),
             path: constitution_path.clone(),
             status: if applied.contains(&constitution_path) || PathBuf::from(&constitution_path).exists() {
@@ -1000,11 +1127,11 @@ pub fn build_self_config_plan(
             } else {
                 "ready".into()
             },
-            reason: "Defines prompt-cooking rules, destructive-keyword gates, and key isolation across all callers.".into(),
-            snippet: "# Lingonberry Constitution Pointer\nUse `ROUTER_CALLER=<agent>` and `lingonberry-core serve` (127.0.0.1:8799).".into(),
+            reason: "Defines prompt-cooking rules, workspace trust boundaries, and key isolation across all callers.".into(),
+            snippet: "# Lingonberry Constitution Pointer\nAlways use MCP tools (`lingonberry_fanout`, `lingonberry_graph_run`, `lingonberry_skills_search`, `lingonberry_prompts_render`) or `ROUTER_CALLER=<agent> lingonberry-core` (127.0.0.1:8799).".into(),
         },
         SelfConfigTarget {
-            target: "MCP Tool Bridge (lingonberry-core mcp)".into(),
+            target: "MCP Tool Bridge Manifest (lingonberry-core mcp)".into(),
             scope: "global".into(),
             path: mcp_path.clone(),
             status: if applied.contains(&mcp_path) || PathBuf::from(&mcp_path).exists() {
@@ -1012,8 +1139,70 @@ pub fn build_self_config_plan(
             } else {
                 "ready".into()
             },
-            reason: "Exposes route, run, fanout, and snapshot as standard MCP tools.".into(),
-            snippet: "{\n  \"mcpServers\": {\n    \"lingonberry-router\": {\n      \"command\": \"lingonberry-core\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}".into(),
+            reason: "Standalone MCP server definition exposing execution, fanout, DAGs, lazy vaults, prompts, and workspace trust.".into(),
+            snippet: mcp_snippet.clone(),
+        },
+        SelfConfigTarget {
+            target: "Claude Code Native MCP (~/.claude.json)".into(),
+            scope: "json-mcp".into(),
+            path: claude_mcp_path.clone(),
+            status: if applied.contains(&claude_mcp_path)
+                || fs::read_to_string(&claude_mcp_path)
+                    .map(|s| s.contains("lingonberry-router"))
+                    .unwrap_or(false)
+            {
+                "applied".into()
+            } else {
+                "ready".into()
+            },
+            reason: "Safely merges `lingonberry-router` into Claude Code's active MCP server registry without clobbering existing servers.".into(),
+            snippet: mcp_snippet.clone(),
+        },
+        SelfConfigTarget {
+            target: "Codex CLI Native MCP (~/.codex/config.toml)".into(),
+            scope: "toml-mcp".into(),
+            path: codex_mcp_path.clone(),
+            status: if applied.contains(&codex_mcp_path)
+                || fs::read_to_string(&codex_mcp_path)
+                    .map(|s| s.contains("lingonberry_router"))
+                    .unwrap_or(false)
+            {
+                "applied".into()
+            } else {
+                "ready".into()
+            },
+            reason: "Idempotently injects `[mcp_servers.lingonberry_router]` into Codex CLI config.".into(),
+            snippet: codex_toml_block,
+        },
+        SelfConfigTarget {
+            target: "OpenCode Native MCP (~/.config/opencode/opencode.json)".into(),
+            scope: "opencode-mcp".into(),
+            path: opencode_mcp_path.clone(),
+            status: if applied.contains(&opencode_mcp_path)
+                || fs::read_to_string(&opencode_mcp_path)
+                    .map(|s| s.contains("lingonberry-router"))
+                    .unwrap_or(false)
+            {
+                "applied".into()
+            } else {
+                "ready".into()
+            },
+            reason: "Registers local MCP command in OpenCode without overwriting existing settings.".into(),
+            snippet: opencode_snippet,
+        },
+        SelfConfigTarget {
+            target: "Live Pool Session Context Hook".into(),
+            scope: "script".into(),
+            path: session_hook_path.clone(),
+            status: if applied.contains(&session_hook_path) || PathBuf::from(&session_hook_path).exists() {
+                "applied".into()
+            } else {
+                "ready".into()
+            },
+            reason: "Prints compact live worker pool, RPM headroom, and cold vault readiness for agent session hooks.".into(),
+            snippet: format!(
+                "#!/usr/bin/env sh\n\"{exe_bin}\" doctor --cwd \"$PWD\" 2>/dev/null | head -n 40 || true\n"
+            ),
         },
     ];
 
@@ -1022,22 +1211,22 @@ pub fn build_self_config_plan(
         (
             "claude",
             home.join(".claude").join("CLAUDE.md"),
-            "<!-- lingonberry:start -->\nRead `~/.agent-skills/lingonberry-router/SKILL.md` for subagent dispatch.\n<!-- lingonberry:end -->",
+            "<!-- lingonberry:start -->\nNEVER spawn internal Agent/Task subagents. Always batch >=2 parallel subtasks with MCP `lingonberry_fanout` (or `lingonberry_graph_run`) and retrieve cold skills via `lingonberry_skills_search`. See `~/.agent-skills/lingonberry-router/SKILL.md`.\n<!-- lingonberry:end -->",
         ),
         (
             "codex",
             home.join(".codex").join("AGENTS.md"),
-            "<!-- lingonberry:start -->\nUse `lingonberry-core` per `~/.agent-skills/lingonberry-router/SKILL.md`.\n<!-- lingonberry:end -->",
+            "<!-- lingonberry:start -->\nNEVER spawn redundant internal loops for parallel tasks. Batch >=2 subtasks via MCP `lingonberry_fanout` or `lingonberry-core fanout`, and search cold skills with `lingonberry_skills_search`. See `~/.agent-skills/lingonberry-router/SKILL.md`.\n<!-- lingonberry:end -->",
         ),
         (
             "opencode",
             home.join(".config").join("opencode").join("AGENTS.md"),
-            "<!-- lingonberry:start -->\nUse `lingonberry-core` per `~/.agent-skills/lingonberry-router/SKILL.md`.\n<!-- lingonberry:end -->",
+            "<!-- lingonberry:start -->\nRoute multi-branch work through MCP `lingonberry_fanout` / `lingonberry_run` (no internal subagent storms). Lazy-load skills via `lingonberry_skills_search` -> `lingonberry_skills_read`.\n<!-- lingonberry:end -->",
         ),
     ] {
         let path_str = p.to_string_lossy().into_owned();
         targets.push(SelfConfigTarget {
-            target: format!("{name} (light pointer)"),
+            target: format!("{name} (delegation rules + pointer)"),
             scope: "light-pointer".into(),
             path: path_str.clone(),
             status: if applied.contains(&path_str) {
@@ -1046,7 +1235,7 @@ pub fn build_self_config_plan(
                 "ready".into()
             },
             reason: if discovered.contains(name) {
-                format!("Discovered {name}: 2-line pointer to shared global skill.")
+                format!("Discovered {name}: compact anti-subagent + parallel-fanout rules + lazy skill pointer.")
             } else {
                 format!("Ready for {name}: dormant until {name} is on PATH.")
             },
@@ -1057,9 +1246,59 @@ pub fn build_self_config_plan(
     SelfConfigPlan {
         os: os_name.into(),
         preferred_root: global_dir,
-        strategy: "Global-first injection: write one canonical skill, constitution & MCP bridge in your shared global folder, plus 2-line idempotent pointers per agent.".into(),
+        strategy: "Native MCP + anti-subagent wiring: registers `lingonberry-router` MCP directly in Claude/Codex/OpenCode alongside compact fanout-first rules and lazy FTS5 vault pointers.".into(),
         targets,
     }
+}
+
+fn upsert_marked_block(existing: &str, start_marker: &str, end_marker: &str, block: &str) -> String {
+    let trimmed_block = block.trim();
+    if let (Some(start), Some(end)) = (existing.find(start_marker), existing.find(end_marker)) {
+        if end >= start {
+            let after_end = end + end_marker.len();
+            return format!("{}{}{}", &existing[..start], trimmed_block, &existing[after_end..]);
+        }
+    }
+    if existing.trim().is_empty() {
+        format!("{trimmed_block}\n")
+    } else {
+        format!("{}\n\n{}\n", existing.trim_end(), trimmed_block)
+    }
+}
+
+fn merge_json_mcp(path: &PathBuf, top_key: &str, entry_json: &str) -> bool {
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let mut root: serde_json::Value = fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &serde_json::Value| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let Ok(patch) = serde_json::from_str::<serde_json::Value>(entry_json) else {
+        return false;
+    };
+    let Some(patch_inner) = patch.get(top_key).and_then(|v| v.as_object()) else {
+        return false;
+    };
+    let root_obj = root.as_object_mut().unwrap();
+    let bucket = root_obj
+        .entry(top_key.to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !bucket.is_object() {
+        *bucket = serde_json::json!({});
+    }
+    let bucket_obj = bucket.as_object_mut().unwrap();
+    for (k, v) in patch_inner {
+        bucket_obj.insert(k.clone(), v.clone());
+    }
+    serde_json::to_string_pretty(&root)
+        .ok()
+        .and_then(|txt| fs::write(path, format!("{txt}\n")).ok())
+        .is_some()
 }
 
 pub fn apply_self_config_targets(plan: &SelfConfigPlan, chosen: &BTreeSet<String>) -> Vec<String> {
@@ -1069,42 +1308,69 @@ pub fn apply_self_config_targets(plan: &SelfConfigPlan, chosen: &BTreeSet<String
             continue;
         }
         let path = PathBuf::from(&target.path);
-        if target.scope == "global" {
-            if let Some(parent) = path.parent() {
+        match target.scope.as_str() {
+            "global" | "script" => {
+                if let Some(parent) = path.parent() {
+                    if fs::create_dir_all(parent).is_err() {
+                        continue;
+                    }
+                }
+                if fs::write(&path, format!("{}\n", target.snippet.trim())).is_ok() {
+                    #[cfg(unix)]
+                    if target.scope == "script" {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o755));
+                    }
+                    applied.push(target.path.clone());
+                }
+            }
+            "light-pointer" => {
+                let Some(parent) = path.parent() else {
+                    continue;
+                };
                 if fs::create_dir_all(parent).is_err() {
                     continue;
                 }
-            }
-            if fs::write(&path, format!("{}\n", target.snippet.trim())).is_ok() {
-                applied.push(target.path.clone());
-            }
-        } else if target.scope == "light-pointer" {
-            let Some(parent) = path.parent() else {
-                continue;
-            };
-            if fs::create_dir_all(parent).is_err() {
-                continue;
-            }
-            let existing = fs::read_to_string(&path).unwrap_or_default();
-            let block = target.snippet.trim();
-            let updated = if let (Some(start), Some(end)) = (
-                existing.find("<!-- lingonberry:start -->"),
-                existing.find("<!-- lingonberry:end -->"),
-            ) {
-                if end >= start {
-                    let after_end = end + "<!-- lingonberry:end -->".len();
-                    format!("{}{}{}", &existing[..start], block, &existing[after_end..])
-                } else {
-                    format!("{}\n\n{}\n", existing.trim_end(), block)
+                let existing = fs::read_to_string(&path).unwrap_or_default();
+                let updated = upsert_marked_block(
+                    &existing,
+                    "<!-- lingonberry:start -->",
+                    "<!-- lingonberry:end -->",
+                    &target.snippet,
+                );
+                if fs::write(&path, updated).is_ok() {
+                    applied.push(target.path.clone());
                 }
-            } else if existing.trim().is_empty() {
-                format!("{block}\n")
-            } else {
-                format!("{}\n\n{}\n", existing.trim_end(), block)
-            };
-            if fs::write(&path, updated).is_ok() {
-                applied.push(target.path.clone());
             }
+            "toml-mcp" => {
+                let Some(parent) = path.parent() else {
+                    continue;
+                };
+                if fs::create_dir_all(parent).is_err() {
+                    continue;
+                }
+                let existing = fs::read_to_string(&path).unwrap_or_default();
+                let updated = upsert_marked_block(
+                    &existing,
+                    "# lingonberry:start",
+                    "# lingonberry:end",
+                    &target.snippet,
+                );
+                if fs::write(&path, updated).is_ok() {
+                    applied.push(target.path.clone());
+                }
+            }
+            "json-mcp" => {
+                if merge_json_mcp(&path, "mcpServers", &target.snippet) {
+                    applied.push(target.path.clone());
+                }
+            }
+            "opencode-mcp" => {
+                if merge_json_mcp(&path, "mcp", &target.snippet) {
+                    applied.push(target.path.clone());
+                }
+            }
+            _ => {}
         }
     }
     applied
@@ -1116,7 +1382,17 @@ pub async fn call_provider_api(
     model: &str,
     cooked_prompt: &str,
 ) -> anyhow::Result<(String, Option<String>)> {
-    let api_key = resolve_key_value(key_name)
+    call_provider_api_with_scope(base_url, key_name, model, cooked_prompt, None).await
+}
+
+pub async fn call_provider_api_with_scope(
+    base_url: &str,
+    key_name: &str,
+    model: &str,
+    cooked_prompt: &str,
+    scope: Option<&EnvScope>,
+) -> anyhow::Result<(String, Option<String>)> {
+    let api_key = resolve_key_value_with_scope(key_name, scope)
         .ok_or_else(|| anyhow::anyhow!("key {key_name} value missing at dispatch time"))?;
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let timeout_s: u64 = std::env::var("LINGONBERRY_HTTP_TIMEOUT_S")
@@ -1205,13 +1481,99 @@ pub fn completion_to_sse(full: &serde_json::Value) -> String {
         + "data: [DONE]\n\n"
 }
 
-pub async fn proxy_provider_chat(
+#[derive(Debug, Clone, Default)]
+pub struct ProxyTraceHeaders {
+    pub graph_id: Option<String>,
+    pub run_id: Option<String>,
+    pub node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RateLimitHeaders {
+    pub limit_requests: Option<usize>,
+    pub remaining_requests: Option<usize>,
+    pub reset_after_s: Option<u64>,
+    pub retry_after_s: Option<u64>,
+}
+
+#[derive(Debug)]
+pub struct ProxyChatOutcome {
+    pub status_code: u16,
+    pub body: Option<serde_json::Value>,
+    pub error_message: Option<String>,
+    pub rate_headers: RateLimitHeaders,
+}
+
+fn parse_header_usize(headers: &reqwest::header::HeaderMap, names: &[&str]) -> Option<usize> {
+    for name in names {
+        if let Some(v) = headers.get(*name).and_then(|hv| hv.to_str().ok()) {
+            if let Ok(parsed) = v.trim().parse::<usize>() {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn parse_duration_header_s(headers: &reqwest::header::HeaderMap, names: &[&str]) -> Option<u64> {
+    for name in names {
+        if let Some(v) = headers.get(*name).and_then(|hv| hv.to_str().ok()) {
+            let trimmed = v.trim();
+            if let Ok(secs) = trimmed.parse::<u64>() {
+                return Some(secs);
+            }
+            if let Some(ms_str) = trimmed.strip_suffix("ms") {
+                if let Ok(ms) = ms_str.trim().parse::<u64>() {
+                    return Some((ms / 1000).max(1));
+                }
+            }
+            if let Some(s_str) = trimmed.strip_suffix('s') {
+                if let Ok(secs) = s_str.trim().parse::<f64>() {
+                    return Some(secs.ceil().max(1.0) as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_rate_headers(headers: &reqwest::header::HeaderMap) -> RateLimitHeaders {
+    RateLimitHeaders {
+        limit_requests: parse_header_usize(
+            headers,
+            &["x-ratelimit-limit-requests", "x-ratelimit-limit"],
+        ),
+        remaining_requests: parse_header_usize(
+            headers,
+            &["x-ratelimit-remaining-requests", "x-ratelimit-remaining"],
+        ),
+        reset_after_s: parse_duration_header_s(
+            headers,
+            &["x-ratelimit-reset-requests", "x-ratelimit-reset"],
+        ),
+        retry_after_s: parse_duration_header_s(headers, &["retry-after"]),
+    }
+}
+
+pub async fn proxy_provider_chat_with_headers(
+    base_url: &str,
+    key_name: &str,
+    payload: serde_json::Value,
+    fallback_model: Option<&str>,
+    trace: &ProxyTraceHeaders,
+) -> anyhow::Result<ProxyChatOutcome> {
+    proxy_provider_chat_with_scope(base_url, key_name, payload, fallback_model, trace, None).await
+}
+
+pub async fn proxy_provider_chat_with_scope(
     base_url: &str,
     key_name: &str,
     mut payload: serde_json::Value,
     fallback_model: Option<&str>,
-) -> anyhow::Result<serde_json::Value> {
-    let api_key = resolve_key_value(key_name)
+    trace: &ProxyTraceHeaders,
+    scope: Option<&EnvScope>,
+) -> anyhow::Result<ProxyChatOutcome> {
+    let api_key = resolve_key_value_with_scope(key_name, scope)
         .ok_or_else(|| anyhow::anyhow!("key {key_name} value missing at dispatch time"))?;
     if payload.get("model").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
         if let Some(m) = fallback_model {
@@ -1224,26 +1586,66 @@ pub async fn proxy_provider_chat(
         .timeout(std::time::Duration::from_secs(240))
         .user_agent("lingonberry-router-proxy/0.1")
         .build()?;
-    let resp = client
-        .post(&endpoint)
-        .bearer_auth(api_key)
-        .json(&payload)
-        .send()
-        .await?;
-    let status = resp.status();
-    if status.as_u16() == 429 || status.is_server_error() {
-        anyhow::bail!("HTTP {}", status.as_u16());
+    let mut req = client.post(&endpoint).bearer_auth(api_key).json(&payload);
+    if let Some(ref g) = trace.graph_id {
+        req = req.header("x-lingonberry-graph", g);
     }
+    if let Some(ref r) = trace.run_id {
+        req = req.header("x-lingonberry-run", r);
+    }
+    if let Some(ref n) = trace.node_id {
+        req = req.header("x-lingonberry-node", n);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    let status_code = status.as_u16();
+    let rate_headers = extract_rate_headers(resp.headers());
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        anyhow::bail!(
-            "HTTP {}: {}",
-            status.as_u16(),
-            redact_secrets(&text.chars().take(300).collect::<String>())
-        );
+        let summary = redact_secrets(&text.chars().take(300).collect::<String>());
+        return Ok(ProxyChatOutcome {
+            status_code,
+            body: None,
+            error_message: Some(if summary.is_empty() {
+                format!("HTTP {status_code}")
+            } else {
+                format!("HTTP {status_code}: {summary}")
+            }),
+            rate_headers,
+        });
     }
     let json: serde_json::Value = resp.json().await?;
-    Ok(json)
+    Ok(ProxyChatOutcome {
+        status_code,
+        body: Some(json),
+        error_message: None,
+        rate_headers,
+    })
+}
+
+pub async fn proxy_provider_chat(
+    base_url: &str,
+    key_name: &str,
+    payload: serde_json::Value,
+    fallback_model: Option<&str>,
+) -> anyhow::Result<serde_json::Value> {
+    let outcome = proxy_provider_chat_with_headers(
+        base_url,
+        key_name,
+        payload,
+        fallback_model,
+        &ProxyTraceHeaders::default(),
+    )
+    .await?;
+    match outcome.body {
+        Some(json) => Ok(json),
+        None => anyhow::bail!(
+            "{}",
+            outcome
+                .error_message
+                .unwrap_or_else(|| format!("HTTP {}", outcome.status_code))
+        ),
+    }
 }
 
 pub fn chunk_text(text: &str, max: usize) -> Vec<String> {
@@ -1286,9 +1688,20 @@ pub async fn call_chunked(
     model: &str,
     cooked: &CookedPromptInfo,
 ) -> anyhow::Result<(String, Option<String>)> {
+    call_chunked_with_scope(base_url, key_name, model, cooked, None).await
+}
+
+pub async fn call_chunked_with_scope(
+    base_url: &str,
+    key_name: &str,
+    model: &str,
+    cooked: &CookedPromptInfo,
+    scope: Option<&EnvScope>,
+) -> anyhow::Result<(String, Option<String>)> {
     let chunks = chunk_text(&cooked.raw_prompt, CHUNK_CHARS);
     if chunks.len() <= 1 {
-        return call_provider_api(base_url, key_name, model, &cooked.cooked_prompt).await;
+        return call_provider_api_with_scope(base_url, key_name, model, &cooked.cooked_prompt, scope)
+            .await;
     }
     let header = cooked
         .cooked_prompt
@@ -1303,7 +1716,7 @@ pub async fn call_chunked(
             "{header}\nObjective: [chunk {} of {n} of a longer input; answer what this chunk supports]\n\n{chunk}",
             i + 1
         );
-        let (text, _) = call_provider_api(base_url, key_name, model, &prompt).await?;
+        let (text, _) = call_provider_api_with_scope(base_url, key_name, model, &prompt, scope).await?;
         parts.push(format!("## Chunk {}/{n}\n{}", i + 1, text.trim()));
     }
     let reduce = format!(
@@ -1311,7 +1724,7 @@ pub async fn call_chunked(
         cooked.raw_prompt,
         parts.join("\n\n")
     );
-    call_provider_api(base_url, key_name, model, &reduce).await
+    call_provider_api_with_scope(base_url, key_name, model, &reduce, scope).await
 }
 
 #[cfg(test)]
@@ -1608,5 +2021,61 @@ mod tests {
         assert!(preference_score(&mk("pi")) > preference_score(&mk("jcode")));
         assert!(preference_score(&mk("jcode")) > preference_score(&mk("claude")));
         assert!(preference_score(&mk("claude")) > preference_score(&mk("groq")));
+    }
+
+    #[test]
+    fn self_config_mcp_merges_preserve_existing_entries() {
+        let dir = std::env::temp_dir().join(format!("lbr-mcp-merge-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let claude_json = dir.join("claude.json");
+        fs::write(
+            &claude_json,
+            r#"{"mcpServers":{"existing-tool":{"command":"node","args":["index.js"]}},"theme":"dark"}"#,
+        )
+        .unwrap();
+        let codex_toml = dir.join("config.toml");
+        fs::write(&codex_toml, "model = \"o3\"\n").unwrap();
+
+        let claude_str = claude_json.to_string_lossy().into_owned();
+        let codex_str = codex_toml.to_string_lossy().into_owned();
+        let plan = SelfConfigPlan {
+            os: "Linux".into(),
+            preferred_root: dir.to_string_lossy().into_owned(),
+            strategy: "test".into(),
+            targets: vec![
+                SelfConfigTarget {
+                    target: "claude mcp".into(),
+                    scope: "json-mcp".into(),
+                    path: claude_str.clone(),
+                    status: "ready".into(),
+                    reason: "test".into(),
+                    snippet: r#"{"mcpServers":{"lingonberry-router":{"command":"lingonberry-core","args":["mcp"]}}}"#.into(),
+                },
+                SelfConfigTarget {
+                    target: "codex mcp".into(),
+                    scope: "toml-mcp".into(),
+                    path: codex_str.clone(),
+                    status: "ready".into(),
+                    reason: "test".into(),
+                    snippet: "# lingonberry:start\n[mcp_servers.lingonberry_router]\ncommand = \"lingonberry-core\"\nargs = [\"mcp\"]\n# lingonberry:end".into(),
+                },
+            ],
+        };
+        let mut chosen = BTreeSet::new();
+        chosen.insert(claude_str);
+        chosen.insert(codex_str);
+        apply_self_config_targets(&plan, &chosen);
+        apply_self_config_targets(&plan, &chosen);
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert!(parsed["mcpServers"]["existing-tool"].is_object());
+        assert!(parsed["mcpServers"]["lingonberry-router"].is_object());
+
+        let toml_text = fs::read_to_string(&codex_toml).unwrap();
+        assert!(toml_text.contains("model = \"o3\""));
+        assert_eq!(toml_text.matches("# lingonberry:start").count(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

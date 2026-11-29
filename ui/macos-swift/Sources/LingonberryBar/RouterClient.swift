@@ -326,6 +326,82 @@ actor RouterClient {
         let data = try await perform(method: "POST", path: "/api/specs/\(encodeSegment(id))/run", timeout: 30)
         return try JSONDecoder().decode(SpecActionResponse.self, from: data)
     }
+
+    // MARK: - GraphBuilder & Preflight RPM
+
+    func runGraph(id: String) async throws -> GraphActionResponse {
+        let data = try await perform(method: "POST", path: "/api/graphs/\(encodeSegment(id))/run", timeout: 30)
+        return try JSONDecoder().decode(GraphActionResponse.self, from: data)
+    }
+
+    func resumeGraph(graphId: String, executionId: String?, action: String = "approve", note: String? = nil) async throws -> GraphActionResponse {
+        var body: [String: Any] = ["action": action]
+        if let executionId = executionId { body["execution_id"] = executionId }
+        if let note = note { body["note"] = note }
+        let data = try await perform(method: "POST", path: "/api/graphs/\(encodeSegment(graphId))/resume", body: body, timeout: 20)
+        return try JSONDecoder().decode(GraphActionResponse.self, from: data)
+    }
+
+    func checkRpmHeadroom(provider: String? = nil) async throws -> RpmCheckResult {
+        var body: [String: Any] = [:]
+        if let provider = provider { body["provider"] = provider }
+        let data = try await perform(method: "POST", path: "/api/rpm/check", body: body)
+        return try JSONDecoder().decode(RpmCheckResult.self, from: data)
+    }
+
+    // MARK: - Doctor, Skills Library, Prompts, Workspace Trust & Hygiene
+
+    func doctor(strict: Bool = false, cwd: String? = nil) async throws -> DoctorResponse {
+        var components = URLComponents()
+        components.path = "/api/doctor"
+        var items: [URLQueryItem] = []
+        if strict { items.append(URLQueryItem(name: "strict", value: "1")) }
+        if let cwd = cwd, !cwd.isEmpty { items.append(URLQueryItem(name: "cwd", value: cwd)) }
+        if !items.isEmpty { components.queryItems = items }
+        let path = components.string ?? "/api/doctor"
+        let data = try await perform(method: "GET", path: path)
+        return try JSONDecoder().decode(DoctorResponse.self, from: data)
+    }
+
+    func searchSkills(query: String, limit: Int = 15) async throws -> SkillsSearchResponse {
+        var components = URLComponents()
+        components.path = "/api/skills/search"
+        components.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "limit", value: String(limit)),
+        ]
+        let path = components.string ?? "/api/skills/search"
+        let data = try await perform(method: "GET", path: path)
+        return try JSONDecoder().decode(SkillsSearchResponse.self, from: data)
+    }
+
+    func listPrompts(category: String? = nil) async throws -> PromptsListResponse {
+        var components = URLComponents()
+        components.path = "/api/prompts"
+        if let category = category, !category.isEmpty {
+            components.queryItems = [URLQueryItem(name: "category", value: category)]
+        }
+        let path = components.string ?? "/api/prompts"
+        let data = try await perform(method: "GET", path: path)
+        return try JSONDecoder().decode(PromptsListResponse.self, from: data)
+    }
+
+    func trustWorkspace(path: String, profiles: [String] = []) async throws -> Data {
+        let body: [String: Any] = ["path": path, "profiles": profiles]
+        return try await perform(method: "POST", path: "/api/workspaces/trust", body: body)
+    }
+
+    func runHygiene(vacuum: Bool = false) async throws -> HygieneReport {
+        let body: [String: Any] = ["vacuum": vacuum, "dedup_memory": true]
+        let data = try await perform(method: "POST", path: "/api/hygiene/run", body: body)
+        let wrapper = try JSONDecoder().decode(HygieneResponsePayload.self, from: data)
+        return wrapper.report
+    }
+}
+
+private struct HygieneResponsePayload: Codable {
+    let ok: Bool?
+    let report: HygieneReport
 }
 
 private struct ActionSnapshotResponsePayload: Codable {

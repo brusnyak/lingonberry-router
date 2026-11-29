@@ -107,63 +107,75 @@ func main() {
         print("✓ Pi-rust dir created at \(piAgentDir.path)")
     }
 
+    func ensureApiToken() -> String {
+        let tokenPath = lingonberryHome.appendingPathComponent("api.token")
+        if let raw = try? String(contentsOf: tokenPath, encoding: .utf8) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        try? FileManager.default.createDirectory(at: lingonberryHome, withIntermediateDirectories: true)
+        let generated = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        try? generated.write(to: tokenPath, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenPath.path)
+        return generated
+    }
+
     func configurePiRust() {
         try? FileManager.default.createDirectory(at: piAgentDir, withIntermediateDirectories: true)
 
-        let nimKey = envValue("NIM_1") ?? ""
-        let googleKey = envValue("GOOGLE_STUDIO_API") ?? ""
-        let groqKey = envValue("GROQ_API_KEY") ?? ""
-        let openrouterKey = envValue("OPENROUTER_API_KEY") ?? ""
+        let port = loadConfig()?.port ?? 8799
+        let token = ensureApiToken()
+        let proxyBaseUrl = "http://127.0.0.1:\(port)/v1"
 
-        var auth: [String: Any] = [:]
-        if !nimKey.isEmpty { auth["nvidia"] = ["type": "api_key", "key": nimKey] }
-        if !googleKey.isEmpty { auth["google"] = ["type": "api_key", "key": googleKey] }
-        if !groqKey.isEmpty { auth["groq"] = ["type": "api_key", "key": groqKey] }
-        if !openrouterKey.isEmpty { auth["openrouter"] = ["type": "api_key", "key": openrouterKey] }
+        // Never persist upstream API keys into plaintext auth.json. Use loopback proxy token only.
+        let auth: [String: Any] = [
+            "nim": ["type": "api_key", "key": token],
+            "google": ["type": "api_key", "key": token],
+            "groq": ["type": "api_key", "key": token],
+            "openrouter": ["type": "api_key", "key": token]
+        ]
 
         if let authData = try? JSONSerialization.data(withJSONObject: auth, options: [.prettyPrinted, .sortedKeys]) {
             try? authData.write(to: piAuthPath)
-            print("✓ Wrote \(piAuthPath.path) with \(auth.count) providers")
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: piAuthPath.path)
+            print("✓ Wrote proxy-backed \(piAuthPath.path) (no plaintext upstream keys stored)")
         }
 
-        var providers: [String: Any] = [:]
-        if !nimKey.isEmpty {
-            providers["nvidia"] = [
-                "baseUrl": "https://integrate.api.nvidia.com/v1",
+        let providers: [String: Any] = [
+            "nim": [
+                "baseUrl": proxyBaseUrl,
                 "api": "openai-completions",
-                "apiKey": nimKey,
+                "apiKey": token,
                 "models": [["id": "nvidia/nemotron-3.5-super-vl-120b-a12b", "name": "Nemotron 3.5 Super VL 120B"]]
-            ]
-        }
-        if !googleKey.isEmpty {
-            providers["google"] = [
-                "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+            ],
+            "google": [
+                "baseUrl": proxyBaseUrl,
                 "api": "openai-completions",
-                "apiKey": googleKey,
+                "apiKey": token,
                 "models": [["id": "gemini-2.5-flash", "name": "Gemini 2.5 Flash"]]
-            ]
-        }
-        if !groqKey.isEmpty {
-            providers["groq"] = [
-                "baseUrl": "https://api.groq.com/openai/v1",
+            ],
+            "groq": [
+                "baseUrl": proxyBaseUrl,
                 "api": "openai-completions",
-                "apiKey": groqKey,
-                "models": [["id": "llama-3.1-8b-instant", "name": "Llama 3.1 8B Instant"]]
-            ]
-        }
-        if !openrouterKey.isEmpty {
-            providers["openrouter"] = [
-                "baseUrl": "https://openrouter.ai/api/v1",
+                "apiKey": token,
+                "models": [["id": "llama-3.3-70b-versatile", "name": "Llama 3.3 70B Versatile"]]
+            ],
+            "openrouter": [
+                "baseUrl": proxyBaseUrl,
                 "api": "openai-completions",
-                "apiKey": openrouterKey,
+                "apiKey": token,
                 "models": [["id": "openrouter/auto", "name": "OpenRouter Auto"]]
             ]
-        }
+        ]
 
         let models: [String: Any] = ["providers": providers]
         if let modelsData = try? JSONSerialization.data(withJSONObject: models, options: [.prettyPrinted, .sortedKeys]) {
             try? modelsData.write(to: piModelsPath)
-            print("✓ Wrote \(piModelsPath.path) with \(providers.count) providers")
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: piModelsPath.path)
+            print("✓ Wrote loopback-proxied \(piModelsPath.path) pointing at \(proxyBaseUrl)")
         }
     }
 

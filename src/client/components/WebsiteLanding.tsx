@@ -21,7 +21,7 @@ interface WebsiteLandingProps {
   onOpenTelemetryModal: () => void;
   onOpenArchModal: () => void;
   onOpenDownloadModal: (os?: 'macos' | 'linux' | 'windows') => void;
-  onNavigateTab: (tab: 'overview' | 'menubar' | 'swarm' | 'specs' | 'docs') => void;
+  onNavigateTab: (tab: 'overview' | 'setup' | 'menubar' | 'swarm' | 'specs' | 'docs') => void;
   onRefresh: () => Promise<void> | void;
   onRoute: (params: { prompt: string; caller: string; worktree: boolean }) => Promise<void> | void;
   onRun: (params: {
@@ -42,6 +42,12 @@ interface WebsiteLandingProps {
   onToggleJob: (name: string) => Promise<void> | void;
   onRunJob: (name: string) => Promise<void> | void;
   onHealJob: (name: string) => Promise<void> | void;
+  onResumeGraph?: (
+    graphId: string,
+    executionId: string,
+    action: 'approve' | 'reject',
+    note?: string
+  ) => Promise<void> | void;
 }
 
 const MATRIX_ROWS: Array<{
@@ -156,6 +162,7 @@ export const WebsiteLanding: React.FC<WebsiteLandingProps> = ({
   onToggleJob,
   onRunJob,
   onHealJob,
+  onResumeGraph,
 }) => {
   const [matrixFilter, setMatrixFilter] = useState<MatrixPlatform>('all');
   const [brainPrompt, setBrainPrompt] = useState(
@@ -381,6 +388,89 @@ export const WebsiteLanding: React.FC<WebsiteLandingProps> = ({
         </div>
       </section>
 
+      {/* GUIDED 3-STEP ONBOARDING STRIP */}
+      <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] overflow-hidden">
+        <div className="px-6 py-4 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-mono font-semibold text-zinc-950 dark:text-white">
+            Quick Start · Getting Running in 3 Steps
+          </div>
+          <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 tabular-nums">
+            {state.discovery.agents.length} agents discovered · {state.snapshot.workers.length} pool slots · {(state.snapshot.graphs ?? []).length} DAGs ready
+          </span>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-zinc-200 dark:divide-zinc-800">
+          <div className="p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-mono text-indigo-600 dark:text-indigo-400 font-semibold">
+                01. Core &amp; Sandbox Ready
+              </div>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                Install <code className="font-mono text-[11px]">lingonberry-core</code> + Seatbelt SBPL
+                worktree isolation on loopback <span className="font-mono">127.0.0.1:8799</span>.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenDownloadModal('macos')}
+              className="self-start text-xs font-mono font-semibold text-zinc-950 dark:text-white hover:text-indigo-600 dark:hover:text-indigo-400 inline-flex items-center gap-1 whitespace-nowrap"
+            >
+              <span>Install macOS Build</span>
+              <ArrowRight className="w-3 h-3" />
+            </button>
+          </div>
+
+          <div className="p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400 font-semibold">
+                02. Key Pool &amp; RPM Guard
+              </div>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                Inspect LRU key rotation, 60s sliding RPM headroom, and adaptive{' '}
+                <code className="font-mono text-[11px]">Retry-After</code> sibling failover.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onNavigateTab('swarm')}
+              className="self-start text-xs font-mono font-semibold text-zinc-950 dark:text-white hover:text-indigo-600 dark:hover:text-indigo-400 inline-flex items-center gap-1 whitespace-nowrap"
+            >
+              <span>Inspect Keys &amp; Graphs</span>
+              <ArrowRight className="w-3 h-3" />
+            </button>
+          </div>
+
+          <div className="p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 font-semibold">
+                03. Graph &amp; Menu Bar Dispatch
+              </div>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                Switch between Compact Idle/Active and Classic popovers, or sign SHA-256 Kiro specs
+                for overnight runs.
+              </p>
+            </div>
+            <div className="flex items-center gap-4 text-xs font-mono font-semibold">
+              <button
+                type="button"
+                onClick={() => onNavigateTab('menubar')}
+                className="text-zinc-950 dark:text-white hover:text-indigo-600 dark:hover:text-indigo-400 inline-flex items-center gap-1 whitespace-nowrap"
+              >
+                <span>Menu Bar</span>
+                <ArrowRight className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('specs')}
+                className="text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white inline-flex items-center gap-1 whitespace-nowrap"
+              >
+                <span>Kiro Specs</span>
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* 4-COLUMN LIVE STATUS STRIP */}
       <section className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-zinc-200 dark:divide-zinc-800 font-mono tabular-nums">
         <div className="p-5">
@@ -466,6 +556,7 @@ export const WebsiteLanding: React.FC<WebsiteLandingProps> = ({
           onToggleJob={onToggleJob}
           onRunJob={onRunJob}
           onHealJob={onHealJob}
+          onResumeGraph={onResumeGraph}
         />
 
         {/* Side-by-Side Idle & Active Visual Mockups */}

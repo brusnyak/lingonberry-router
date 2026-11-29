@@ -146,13 +146,35 @@ fn fetch_snapshot() -> Option<Snapshot> {
         .ok()
 }
 
+fn load_bearer_token() -> Option<String> {
+    if let Ok(tok) = std::env::var("LINGONBERRY_API_TOKEN") {
+        let t = tok.trim().to_string();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    let home = std::env::var_os("LINGONBERRY_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".lingonberry"))
+        })?;
+    std::fs::read_to_string(home.join("api.token"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn post_action(path: String) {
     std::thread::spawn(move || {
         if let Ok(client) = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(2))
             .build()
         {
-            let _ = client.post(format!("{BASE_URL}{path}")).send();
+            let mut req = client.post(format!("{BASE_URL}{path}"));
+            if let Some(tok) = load_bearer_token() {
+                req = req.bearer_auth(tok);
+            }
+            let _ = req.send();
         }
     });
 }

@@ -15,5 +15,10 @@ let package = Package(
             exclude: ["Info.plist"],
             resources: [.copy("Resources")]
         ),
+        .testTarget(
+            name: "LingonberryBarTests",
+            dependencies: ["LingonberryBar"],
+            path: "Tests/LingonberryBarTests"
+        ),
     ]
 )

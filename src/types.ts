@@ -110,6 +110,9 @@ export interface WorkerStatus {
   cost_tier?: string | null;
   source?: string | null;
   fail_count?: number;
+  last_used_at?: number;
+  observed_rpm_limit?: number | null;
+  observed_rpm_remaining?: number | null;
 }
 
 export interface LiveWorker {
@@ -215,6 +218,8 @@ export interface TelemetryPoint {
 }
 
 export interface ReadinessReport {
+  daemon_ok?: boolean;
+  dispatch_ready?: boolean;
   pi_installed: boolean;
   pi_path: string | null;
   mini_harness_ready: boolean;
@@ -222,6 +227,10 @@ export interface ReadinessReport {
   free_keys_count: number;
   paid_keys_count: number;
   external_skills_count: number;
+  indexed_cold_skills_count?: number;
+  prompt_templates_count?: number;
+  trusted_workspaces_count?: number;
+  mcp_configured_agents?: string[];
   mode: string;
   recommendations: string[];
 }
@@ -362,6 +371,127 @@ export interface Snapshot {
   swarm?: SwarmSummary;
   gateway?: GatewayMemorySummary;
   specs?: KiroSpecManifest[];
+  graphs?: GraphSpec[];
+  graph_executions?: GraphExecutionState[];
+  dispatch_events?: DispatchEvent[];
+  trusted_workspaces?: TrustedWorkspace[];
+  indexed_skills_count?: number;
+  prompt_templates_count?: number;
+}
+
+export interface DispatchEvent {
+  event_id: string;
+  ts: number;
+  caller: string;
+  router: string;
+  worker: string;
+  key_name?: string | null;
+  provider?: string | null;
+  graph_id?: string | null;
+  run_id?: string | null;
+  node_id?: string | null;
+  status: string;
+  sandbox_tier?: string | null;
+}
+
+export interface KeyRpmMetric {
+  key_name: string;
+  provider: string;
+  rpm_limit: number;
+  rpm_used: number;
+  headroom: number;
+  inflight: number;
+  cooling_remaining_s: number;
+  last_used_at: number;
+  observed_rpm_limit?: number | null;
+  observed_rpm_remaining?: number | null;
+}
+
+export interface RpmCheckResult {
+  allowed: boolean;
+  provider: string;
+  rpm_limit: number;
+  rpm_used: number;
+  headroom: number;
+  cooling_keys: number;
+  recommended_key?: string | null;
+  recommended_wait_s: number;
+  keys: KeyRpmMetric[];
+}
+
+export type GraphNodeKind = 'agent' | 'gate' | 'human_checkpoint' | 'nested_graph';
+
+export interface GraphNode {
+  id: string;
+  label: string;
+  kind: GraphNodeKind;
+  prompt?: string | null;
+  worker_id?: string | null;
+  gate_cmd?: string | null;
+  nested_graph_id?: string | null;
+  sandbox_tier?: string | null;
+  x: number;
+  y: number;
+}
+
+export type EdgeCondition = 'always' | 'gate_passed' | 'output_contains' | 'on_failure_retry';
+
+export interface GraphEdge {
+  from: string;
+  to: string;
+  condition: EdgeCondition;
+  match_pattern?: string | null;
+  max_iterations: number;
+}
+
+export interface GraphSpec {
+  id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  sha256_digest: string;
+  max_global_iterations: number;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+export type GraphExecutionStatus =
+  | 'pending'
+  | 'running'
+  | 'waiting_human'
+  | 'completed'
+  | 'failed';
+
+export interface HumanCheckpointPrompt {
+  node_id: string;
+  label: string;
+  message: string;
+  created_at: string;
+}
+
+export interface GraphNodeResult {
+  node_id: string;
+  status: string;
+  run_id?: string | null;
+  output?: string | null;
+  gate_passed?: boolean | null;
+  attempts: number;
+}
+
+export interface GraphExecutionState {
+  execution_id: string;
+  graph_id: string;
+  graph_name: string;
+  status: GraphExecutionStatus;
+  created_at: string;
+  updated_at: string;
+  current_wave: number;
+  active_node_ids: string[];
+  completed_node_ids: string[];
+  node_results: Record<string, GraphNodeResult>;
+  edge_retry_counts: Record<string, number>;
+  waiting_checkpoint?: HumanCheckpointPrompt | null;
+  error?: string | null;
 }
 
 export interface ReceiptSelection {
@@ -430,7 +560,7 @@ export interface DiscoveryData {
 
 export interface SelfConfigTarget {
   target: string;
-  scope: 'global' | 'light-pointer';
+  scope: 'global' | 'light-pointer' | 'native-mcp' | 'session-hook';
   path: string;
   status: 'ready' | 'applied' | 'skipped';
   reason: string;
@@ -450,3 +580,89 @@ export interface CapabilitiesInfo {
   rust_core_present: boolean;
   runtime: 'node-preview' | 'rust-core' | 'static-sandbox';
 }
+
+export interface TrustedWorkspace {
+  path: string;
+  project_hash: string;
+  config_sha256: string;
+  profiles: string[];
+  trusted_at: string;
+  status?: 'trusted' | 'digest_changed' | 'untrusted';
+}
+
+export interface WorkspaceTrustCheck {
+  trusted: boolean;
+  reason: string;
+  project_hash: string;
+  config_sha256?: string | null;
+  profiles: string[];
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  daemon_ok: boolean;
+  dispatch_ready: boolean;
+  token_ok: boolean;
+  needs_keys: boolean;
+  port: number;
+  agents: number;
+  keys: number;
+  workers: number;
+  readiness: ReadinessReport;
+  workspace_trust?: WorkspaceTrustCheck | null;
+}
+
+export interface SkillIndexEntry {
+  id: string;
+  name: string;
+  description: string;
+  vault_root: string;
+  path: string;
+  source: string;
+  tags: string[];
+  byte_len: number;
+  token_estimate: number;
+  sha256: string;
+}
+
+export interface SkillDocument {
+  id: string;
+  name: string;
+  description: string;
+  source: string;
+  path: string;
+  body: string;
+  truncated: boolean;
+  total_bytes: number;
+}
+
+export interface PromptTemplate {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+  variables: string[];
+  template: string;
+  recommended_gate: string;
+  capabilities: string[];
+  source: string;
+}
+
+export interface RenderedPrompt {
+  template_id: string;
+  title: string;
+  rendered_prompt: string;
+  recommended_gate: string;
+  capabilities: string[];
+  missing_variables: string[];
+}
+
+export interface HygieneReport {
+  pruned_runs: number;
+  pruned_receipts: number;
+  pruned_worktrees: number;
+  deduped_memory_lines: number;
+  vacuumed: boolean;
+  ran_at: string;
+}
+

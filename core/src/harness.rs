@@ -75,9 +75,56 @@ pub fn infer_cost_tier(provider: &str, _slot: Option<&str>) -> KeyCostTier {
     }
 }
 
+pub fn detect_mcp_configured_agents() -> Vec<String> {
+    let mut configured = Vec::new();
+    let Some(home) = dirs::home_dir() else {
+        return configured;
+    };
+    let checks: &[(&str, PathBuf, &[&str])] = &[
+        ("claude", home.join(".claude.json"), &["lingonberry-router", "lingonberry_router"]),
+        ("codex", home.join(".codex").join("config.toml"), &["lingonberry_router", "lingonberry-router"]),
+        ("opencode", home.join(".config").join("opencode").join("opencode.json"), &["lingonberry-router", "lingonberry_router"]),
+    ];
+    for (name, path, markers) in checks {
+        if let Ok(content) = fs::read_to_string(path) {
+            if markers.iter().any(|m| content.contains(m)) {
+                configured.push((*name).to_string());
+            }
+        }
+    }
+    configured
+}
+
 pub fn build_readiness_report(
     disc: &DiscoveryData,
     key_tiers: &std::collections::BTreeMap<String, String>,
+) -> ReadinessReport {
+    build_readiness_report_inner(disc, key_tiers, 0, 0, 0)
+}
+
+pub fn build_readiness_report_with_store(
+    disc: &DiscoveryData,
+    cfg: &crate::config::Config,
+    store: &crate::storage::SqliteStore,
+) -> ReadinessReport {
+    let indexed_skills = store.count_skills();
+    let trusted_workspaces = store.list_trusted_workspaces().len();
+    let prompt_templates = crate::library::list_prompts(cfg, None, None, None).len();
+    build_readiness_report_inner(
+        disc,
+        &cfg.key_tiers,
+        indexed_skills,
+        prompt_templates,
+        trusted_workspaces,
+    )
+}
+
+fn build_readiness_report_inner(
+    disc: &DiscoveryData,
+    key_tiers: &std::collections::BTreeMap<String, String>,
+    indexed_cold_skills_count: usize,
+    prompt_templates_count: usize,
+    trusted_workspaces_count: usize,
 ) -> ReadinessReport {
     let pi_agent = disc
         .agents
@@ -109,34 +156,50 @@ pub fn build_readiness_report(
         }
     }
 
-    let external_skills_count = disc.library_dirs.len();
+    let external_skills_count = indexed_cold_skills_count.max(disc.library_dirs.len());
+    let mcp_configured_agents = detect_mcp_configured_agents();
+    let has_cli_worker = disc
+        .agents
+        .iter()
+        .any(|a| a.id != "pi" && a.path.is_some());
+    let daemon_ok = crate::config::api_token_path().exists() && mini_harness_ready;
+    let dispatch_ready = free_keys_count > 0 || has_cli_worker;
+
     let mut recommendations = Vec::new();
+    if !dispatch_ready {
+        recommendations.push(
+            "No dispatchable free-tier/local keys or local CLI agents found; add a key (NIM/Google/Groq) or install a CLI agent.".into(),
+        );
+    }
     if !pi_installed {
         recommendations.push(
-            "Install `pi` (pi-rust) for fast, low-cost local tool execution instead of single-turn API calls.".into(),
+            "Install `pi` (pi-rust) for fast, low-cost local tool execution via Lingonberry's authenticated proxy.".into(),
         );
     }
-    if external_skills_count == 0 {
+    if mcp_configured_agents.is_empty() {
         recommendations.push(
-            "No external ~/.agent-skills found; Lingonberry's built-in mini-harness is active.".into(),
+            "Run `lingonberry-core self-config --apply` to register native MCP tools and parallel fanout rules in Claude, Codex, and OpenCode.".into(),
         );
     }
-    if free_keys_count == 0 && paid_keys_count == 0 && disc.agents.is_empty() {
+    if indexed_cold_skills_count <= MINI_HARNESS_SKILLS.len() && disc.library_dirs.len() <= 1 {
         recommendations.push(
-            "Add a free-tier key (NVIDIA NIM, Google AI Studio, Groq) or install a CLI agent in Setup.".into(),
+            "No external skill vaults registered; built-in mini-harness is active. Add cold folders via `skill_vault_paths` for zero-bloat FTS5 search.".into(),
         );
-    } else if free_keys_count == 0 && paid_keys_count > 0 {
+    }
+    if free_keys_count == 0 && paid_keys_count > 0 {
         recommendations.push(
-            "Only metered paid keys detected; unapproved runs and Overnight Mode stay paused until approved.".into(),
+            "Only metered paid keys detected; runs require explicit `--approve` until a free-tier/local key is added.".into(),
         );
     }
 
-    let mode = if pi_installed && (free_keys_count > 0 || paid_keys_count > 0) {
-        if external_skills_count > 0 {
+    let mode = if dispatch_ready && (pi_installed || !mcp_configured_agents.is_empty()) {
+        if external_skills_count > MINI_HARNESS_SKILLS.len() {
             "full".to_string()
         } else {
             "mini_harness".to_string()
         }
+    } else if dispatch_ready {
+        "mini_harness".to_string()
     } else {
         "bare_minimum".to_string()
     };
@@ -151,6 +214,12 @@ pub fn build_readiness_report(
         external_skills_count,
         mode,
         recommendations,
+        daemon_ok,
+        dispatch_ready,
+        indexed_cold_skills_count,
+        prompt_templates_count,
+        trusted_workspaces_count,
+        mcp_configured_agents,
     }
 }
 

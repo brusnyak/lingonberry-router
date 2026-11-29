@@ -1,23 +1,80 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use lingonberry_core::agents::{apply_self_config_targets, build_self_config_plan, route_prompt};
-use lingonberry_core::config::{
-    api_token_path, ensure_api_token, load_config, validate_config, write_default_config,
+use lingonberry_core::agents::{
+    apply_self_config_targets, build_self_config_plan, route_prompt_with_budget,
 };
-use lingonberry_core::discovery::{configure_pi_rust, recommended_pi_install_cmd, scan_discovery};
-use lingonberry_core::harness::{build_readiness_report, ensure_mini_harness};
+use lingonberry_core::config::{
+    api_token_path, ensure_api_token, load_config, save_config, validate_config,
+    write_default_config,
+};
+use lingonberry_core::discovery::{
+    configure_pi_rust, recommended_pi_install_cmd, scan_discovery, scan_discovery_with_scope,
+};
+use lingonberry_core::env_scope::{check_workspace_trust, resolve_env_scope, trust_workspace_dir};
+use lingonberry_core::harness::{build_readiness_report_with_store, ensure_mini_harness};
+use lingonberry_core::hygiene::run_hygiene;
+use lingonberry_core::library::{
+    index_skill_catalog, list_prompts, read_cold_skill, render_prompt_template,
+};
+use lingonberry_core::mcp::run_mcp_stdio;
 use lingonberry_core::registry::Registry;
-use lingonberry_core::server::{build_router, dispatch_run_async, serve, AppState, DispatchOptions};
+use lingonberry_core::server::{
+    build_router, dispatch_fanout_batch, dispatch_run_async, serve, AppState, DispatchOptions,
+    FanoutRequest,
+};
 use lingonberry_core::storage::SqliteStore;
 use lingonberry_core::types::RunState;
-use std::collections::BTreeSet;
-use std::io::{self, BufRead, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "lingonberry-core", version, about = "Lingonberry AI Agent Router")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Subcommand)]
+enum SkillsSubcommand {
+    /// Index cold skill vaults and mini-harness into SQLite FTS5 (metadata only)
+    Index {
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+    /// Lazy FTS5 search over indexed cold skills without loading bodies
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Load one cold skill's body on demand
+    Read {
+        skill: String,
+        #[arg(long, default_value_t = 12000)]
+        max_bytes: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum PromptsSubcommand {
+    /// List curated and custom prompt templates
+    List {
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+    /// Render a prompt template with key=value variables
+    Render {
+        id: String,
+        #[arg(long = "var")]
+        vars: Vec<String>,
+        #[arg(long)]
+        cwd: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -28,11 +85,26 @@ enum Commands {
         force: bool,
         #[arg(long)]
         yes: bool,
+        /// Interactive setup wizard (cold skill vaults, workspace trust, native MCP wiring)
+        #[arg(long)]
+        wizard: bool,
     },
     /// Read-only health & readiness check printed as JSON
-    Doctor,
-    /// Print discovered agents, key names, providers, and library dirs
-    Discover,
+    Doctor {
+        /// Fail with exit 1 unless keys or local CLI workers are also ready to dispatch
+        #[arg(long)]
+        strict: bool,
+        /// Optional project workspace directory to inspect trust & scoped fnox readiness
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+    /// Print discovered agents, key slot names (never values), providers, and library dirs
+    Discover {
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
+    },
     /// Compute routing receipt without executing any model
     Route {
         prompt: String,
@@ -42,6 +114,10 @@ enum Commands {
         caller: Option<String>,
         #[arg(long)]
         worktree: bool,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
     },
     /// Dispatch one task through the router
     Run {
@@ -72,8 +148,14 @@ enum Commands {
         /// Sandbox tier override (seatbelt | docker | worktree_only)
         #[arg(long)]
         sandbox: Option<String>,
+        /// Workspace path for scoped git/fnox/skill resolution
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Scoped fnox profiles (comma or repeated `-P` style)
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
     },
-    /// Dispatch multiple prompts in parallel across workers
+    /// Dispatch multiple prompts in parallel across pooled keys/workers
     Fanout {
         prompts: Vec<String>,
         /// Model id for pi workers
@@ -82,22 +164,61 @@ enum Commands {
         #[arg(long, env = "ROUTER_CALLER")]
         caller: Option<String>,
         #[arg(long)]
+        gate: Option<String>,
+        #[arg(long)]
         worktree: bool,
         #[arg(long)]
         approve: bool,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
     },
-    /// Preview or apply global-first self-configuration pointers
+    /// Preview or apply native MCP wiring + anti-subagent rules across Claude, Codex, OpenCode
     SelfConfig {
         #[arg(long)]
         apply: bool,
+    },
+    /// Cryptographically trust or inspect a project workspace for scoped fnox/.env isolation
+    Trust {
+        path: Option<String>,
+        #[arg(long = "profile")]
+        profiles: Vec<String>,
+        #[arg(long)]
+        revoke: bool,
+        #[arg(long)]
+        status: bool,
+    },
+    /// Search and lazily inspect cold/uninstalled skill vaults without context bloat
+    Skills {
+        #[command(subcommand)]
+        action: SkillsSubcommand,
+    },
+    /// List and render structured prompt templates
+    Prompts {
+        #[command(subcommand)]
+        action: PromptsSubcommand,
+    },
+    /// Enforce DB retention, worktree pruning, and memory deduplication hygiene
+    Hygiene {
+        #[arg(long)]
+        vacuum: bool,
     },
     /// Start the loopback HTTP server
     Serve {
         #[arg(default_value = "127.0.0.1:8799")]
         addr: String,
     },
-    /// Run stdio JSON-RPC MCP tool server (route, discover, snapshot, self_config)
+    /// Run stdio JSON-RPC 2.0 MCP tool server (14 execution, DAG, vault, prompt, and trust tools)
     Mcp,
+}
+
+fn prompt_line(label: &str) -> String {
+    print!("{label}");
+    let _ = io::stdout().flush();
+    let mut buf = String::new();
+    let _ = io::stdin().read_line(&mut buf);
+    buf.trim().to_string()
 }
 
 #[tokio::main]
@@ -105,17 +226,66 @@ async fn main() -> Result<()> {
     lingonberry_core::discovery::ensure_tool_path();
     let cli = Cli::parse();
     match cli.command {
-        Commands::Init { force, yes } => {
+        Commands::Init { force, yes, wizard } => {
             let cfg_path = write_default_config(force)?;
             let _ = ensure_api_token()?;
             let _ = ensure_mini_harness();
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            let mut cfg = load_config()?;
+
+            if wizard {
+                let vaults_raw = prompt_line(
+                    "Cold skill vault folder paths (comma-separated, leave blank to skip): ",
+                );
+                if !vaults_raw.is_empty() {
+                    cfg.skill_vault_paths = vaults_raw
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let _ = save_config(&cfg);
+                }
+
+                let cur_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let trust_ans = prompt_line(&format!(
+                    "Trust workspace {} for scoped fnox/.env/skills? [y/N]: ",
+                    cur_dir.display()
+                ));
+                if matches!(trust_ans.to_ascii_lowercase().as_str(), "y" | "yes") {
+                    let prof_raw = prompt_line("Optional fnox profiles for this workspace (comma-separated): ");
+                    let profiles: Vec<String> = prof_raw
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let _ = trust_workspace_dir(&cur_dir, profiles, &store);
+                }
+            }
+
             let disc = scan_discovery();
-            let cfg = load_config()?;
-            let plan = build_self_config_plan(&disc, &cfg, &BTreeSet::new());
+            let _ = index_skill_catalog(&cfg, &disc, None, &store);
+            let mut applied = BTreeSet::new();
+            let plan = build_self_config_plan(&disc, &cfg, &applied);
+            if wizard || yes {
+                let apply_ans = if yes {
+                    "y".to_string()
+                } else {
+                    prompt_line(
+                        "Wire native MCP tools + anti-subagent rules into Claude/Codex/OpenCode now? [Y/n]: ",
+                    )
+                };
+                if apply_ans.is_empty() || matches!(apply_ans.to_ascii_lowercase().as_str(), "y" | "yes") {
+                    let all_paths: BTreeSet<String> = plan.targets.iter().map(|t| t.path.clone()).collect();
+                    for p in apply_self_config_targets(&plan, &all_paths) {
+                        applied.insert(p);
+                    }
+                }
+            }
+
             if let Some(home) = dirs::home_dir() {
                 let _ = configure_pi_rust(&home, &disc);
             }
-            let readiness = build_readiness_report(&disc, &cfg.key_tiers);
+            let readiness = build_readiness_report_with_store(&disc, &cfg, &store);
             let mut pi_install_note: Option<String> = None;
             if !readiness.pi_installed {
                 if let Some((prog, args)) = recommended_pi_install_cmd() {
@@ -134,6 +304,7 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            let refreshed_plan = build_self_config_plan(&disc, &cfg, &applied);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -141,24 +312,37 @@ async fn main() -> Result<()> {
                     "config_path": cfg_path,
                     "readiness": readiness,
                     "pi_install": pi_install_note,
-                    "self_config": plan
+                    "self_config": refreshed_plan
                 }))?
             );
         }
-        Commands::Doctor => {
+        Commands::Doctor { strict, cwd } => {
             let cfg = load_config()?;
             validate_config(&cfg)?;
-            let disc = scan_discovery();
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            let cwd_path = cwd.as_deref().map(PathBuf::from);
+            let scope = resolve_env_scope(cwd_path.as_deref(), &[], None, &[], &cfg, &store);
+            let disc = if scope.trusted && cwd_path.is_some() {
+                scan_discovery_with_scope(Some(&scope))
+            } else {
+                scan_discovery()
+            };
+            let _ = index_skill_catalog(&cfg, &disc, cwd_path.as_deref(), &store);
             let reg = Registry::new(&disc, &cfg);
             let workers = reg.list_workers();
-            let readiness = build_readiness_report(&disc, &cfg.key_tiers);
+            let readiness = build_readiness_report_with_store(&disc, &cfg, &store);
             let token_ok = api_token_path().exists();
-            let ok = token_ok && readiness.mini_harness_ready;
+            let trust = cwd_path
+                .as_deref()
+                .map(|p| check_workspace_trust(p, &store));
+            let ok = readiness.daemon_ok && (!strict || readiness.dispatch_ready);
             let needs_keys = workers.is_empty();
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "ok": ok,
+                    "daemon_ok": readiness.daemon_ok,
+                    "dispatch_ready": readiness.dispatch_ready,
                     "token_ok": token_ok,
                     "needs_keys": needs_keys,
                     "port": cfg.port,
@@ -166,19 +350,28 @@ async fn main() -> Result<()> {
                     "keys": disc.keys.values().map(Vec::len).sum::<usize>(),
                     "workers": workers.len(),
                     "readiness": readiness,
+                    "workspace_trust": trust,
                 }))?
             );
             if !ok {
                 std::process::exit(1);
             }
         }
-        Commands::Discover => {
+        Commands::Discover { cwd, profiles } => {
             let cfg = load_config()?;
-            let disc = scan_discovery();
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            let cwd_path = cwd.as_deref().map(PathBuf::from);
+            let scope = resolve_env_scope(cwd_path.as_deref(), &profiles, None, &[], &cfg, &store);
+            let disc = if cwd_path.is_some() || !profiles.is_empty() {
+                scan_discovery_with_scope(Some(&scope))
+            } else {
+                scan_discovery()
+            };
             let reg = Registry::new(&disc, &cfg);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
+                    "scope": scope,
                     "discovery": disc,
                     "workers": reg.list_workers()
                 }))?
@@ -189,11 +382,30 @@ async fn main() -> Result<()> {
             phase,
             caller,
             worktree,
+            cwd,
+            profiles,
         } => {
             let cfg = load_config()?;
-            let disc = scan_discovery();
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            let cwd_path = cwd.as_deref().map(PathBuf::from);
+            let scope = resolve_env_scope(cwd_path.as_deref(), &profiles, None, &[], &cfg, &store);
+            let disc = if scope.trusted && (cwd_path.is_some() || !profiles.is_empty()) {
+                scan_discovery_with_scope(Some(&scope))
+            } else {
+                scan_discovery()
+            };
             let reg = Registry::new(&disc, &cfg);
-            let receipt = route_prompt(&prompt, &phase, caller.as_deref(), &disc, &reg, worktree);
+            let allow_paid = !cfg.paid_keys_require_approval;
+            let receipt = route_prompt_with_budget(
+                &prompt,
+                &phase,
+                caller.as_deref(),
+                &disc,
+                &reg,
+                worktree,
+                true,
+                allow_paid,
+            );
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
         Commands::Run {
@@ -208,13 +420,21 @@ async fn main() -> Result<()> {
             spec,
             sandbox,
             model,
+            cwd,
+            profiles,
         } => {
             if let Some(m) = model {
                 std::env::set_var("ROUTER_MODEL", m);
             }
             let cfg = load_config()?;
-            let disc = scan_discovery();
             let store = SqliteStore::open_default()?;
+            let cwd_path = cwd.as_deref().map(PathBuf::from);
+            let scope = resolve_env_scope(cwd_path.as_deref(), &profiles, None, &[], &cfg, &store);
+            let disc = if scope.trusted && (cwd_path.is_some() || !profiles.is_empty()) {
+                scan_discovery_with_scope(Some(&scope))
+            } else {
+                scan_discovery()
+            };
             let state = AppState::new(cfg, disc, store);
             let _ = build_router(state.clone());
             let run = dispatch_run_async(
@@ -236,6 +456,9 @@ async fn main() -> Result<()> {
                     sandbox_tier: sandbox,
                     spec_id: spec,
                     parent_run_id: None,
+                    cwd,
+                    fnox_profiles: profiles,
+                    ..Default::default()
                 },
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
@@ -274,46 +497,42 @@ async fn main() -> Result<()> {
             model,
             prompts,
             caller,
+            gate,
             worktree,
             approve,
+            cwd,
+            profiles,
         } => {
-            if let Some(m) = model {
+            if let Some(ref m) = model {
                 std::env::set_var("ROUTER_MODEL", m);
             }
             let cfg = load_config()?;
-            let disc = scan_discovery();
             let store = SqliteStore::open_default()?;
+            let cwd_path = cwd.as_deref().map(PathBuf::from);
+            let scope = resolve_env_scope(cwd_path.as_deref(), &profiles, None, &[], &cfg, &store);
+            let disc = if scope.trusted && (cwd_path.is_some() || !profiles.is_empty()) {
+                scan_discovery_with_scope(Some(&scope))
+            } else {
+                scan_discovery()
+            };
             let state = AppState::new(cfg, disc, store);
-            let workers = state.registry.list_workers();
-            let group = format!("fan-{}", &uuid::Uuid::new_v4().to_string()[..6]);
-            let mut ids = Vec::new();
-            for (idx, p) in prompts.into_iter().enumerate() {
-                // With --model every prompt goes to the NIM pool; otherwise rotate across workers.
-                let w_id = if std::env::var("ROUTER_MODEL").is_ok() {
-                    Some("pi:nim".to_string())
-                } else {
-                    workers.get(idx % workers.len().max(1)).map(|w| w.id.clone())
-                };
-                let r = dispatch_run_async(
-                    state.clone(),
-                    DispatchOptions {
-                        prompt: p,
-                        caller: caller.clone(),
-                        worker_id: w_id,
-                        phase: "fanout".into(),
-                        use_worktree: worktree,
-                        simulate_fault: None,
-                        live_api: false,
-                        fanout_group: Some(group.clone()),
-                        allow_keys: true,
-                        allow_paid: approve,
-                        gate_cmd: None,
-                        read_only: false,
-                        ..Default::default()
-                    },
-                );
-                ids.push(r.id);
-            }
+            let (_group, dispatched) = dispatch_fanout_batch(
+                state.clone(),
+                FanoutRequest {
+                    prompts,
+                    caller,
+                    model,
+                    gate,
+                    worktree,
+                    allow_keys: true,
+                    allow_paid: approve,
+                    live_api: Some(true),
+                    parent_run_id: None,
+                    cwd,
+                    fnox_profiles: profiles,
+                },
+            );
+            let ids: Vec<String> = dispatched.into_iter().map(|r| r.id).collect();
             while ids.iter().any(|id| {
                 state
                     .store
@@ -340,107 +559,149 @@ async fn main() -> Result<()> {
             let refreshed = build_self_config_plan(&disc, &cfg, &applied);
             println!("{}", serde_json::to_string_pretty(&refreshed)?);
         }
+        Commands::Trust {
+            path,
+            profiles,
+            revoke,
+            status,
+        } => {
+            let store = SqliteStore::open_default()?;
+            let target = path
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            if revoke {
+                let canonical = lingonberry_core::env_scope::canonical_workspace_path(&target);
+                let ok = store.remove_trusted_workspace(&canonical.to_string_lossy());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": ok,
+                        "revoked": canonical,
+                        "trusted_workspaces": store.list_trusted_workspaces(),
+                    }))?
+                );
+            } else if status {
+                let st = check_workspace_trust(&target, &store);
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                let ws = trust_workspace_dir(&target, profiles, &store)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "workspace": ws,
+                    }))?
+                );
+            }
+        }
+        Commands::Skills { action } => {
+            let cfg = load_config()?;
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            let disc = scan_discovery();
+            match action {
+                SkillsSubcommand::Index { cwd } => {
+                    let cwd_path = cwd
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .filter(|p| check_workspace_trust(p, &store).trusted);
+                    let entries = index_skill_catalog(&cfg, &disc, cwd_path.as_deref(), &store);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "indexed": entries.len(),
+                            "entries": entries,
+                        }))?
+                    );
+                }
+                SkillsSubcommand::Search { query, limit } => {
+                    if store.count_skills() == 0 {
+                        let _ = index_skill_catalog(&cfg, &disc, None, &store);
+                    }
+                    let hits = store.search_skills_fts(&query, limit);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "query": query,
+                            "total_indexed": store.count_skills(),
+                            "results": hits,
+                        }))?
+                    );
+                }
+                SkillsSubcommand::Read { skill, max_bytes } => {
+                    if store.count_skills() == 0 {
+                        let _ = index_skill_catalog(&cfg, &disc, None, &store);
+                    }
+                    match read_cold_skill(&store, &skill, max_bytes) {
+                        Some(doc) => println!("{}", serde_json::to_string_pretty(&doc)?),
+                        None => {
+                            eprintln!("skill '{skill}' not found");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Prompts { action } => {
+            let cfg = load_config()?;
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            match action {
+                PromptsSubcommand::List {
+                    category,
+                    query,
+                    cwd,
+                } => {
+                    let cwd_path = cwd
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .filter(|p| check_workspace_trust(p, &store).trusted);
+                    let list = list_prompts(&cfg, cwd_path.as_deref(), category.as_deref(), query.as_deref());
+                    println!("{}", serde_json::to_string_pretty(&list)?);
+                }
+                PromptsSubcommand::Render { id, vars, cwd } => {
+                    let cwd_path = cwd
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .filter(|p| check_workspace_trust(p, &store).trusted);
+                    let mut map = BTreeMap::new();
+                    for item in vars {
+                        if let Some((k, v)) = item.split_once('=') {
+                            map.insert(k.trim().to_string(), v.to_string());
+                        }
+                    }
+                    match render_prompt_template(&id, &map, &cfg, cwd_path.as_deref()) {
+                        Some(rendered) => println!("{}", serde_json::to_string_pretty(&rendered)?),
+                        None => {
+                            eprintln!("prompt template '{id}' not found");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Hygiene { vacuum } => {
+            let cfg = load_config()?;
+            let store = SqliteStore::open_default()?;
+            let report = run_hygiene(
+                &store,
+                cfg.hygiene_retention_days,
+                cfg.hygiene_worktree_days,
+                true,
+                vacuum,
+            );
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Commands::Serve { addr } => {
             serve(&addr).await?;
         }
         Commands::Mcp => {
-            let stdin = io::stdin();
-            let mut stdout = io::stdout();
-            for line in stdin.lock().lines().map_while(Result::ok) {
-                let Ok(req) = serde_json::from_str::<serde_json::Value>(&line) else {
-                    continue;
-                };
-                let Some(id) = req.get("id").cloned() else {
-                    continue;
-                };
-                let method = req["method"].as_str().unwrap_or("");
-                let result = match method {
-                    "initialize" => serde_json::json!({
-                        "protocolVersion": "2024-11-05",
-                        "serverInfo": { "name": "lingonberry-core", "version": env!("CARGO_PKG_VERSION") },
-                        "capabilities": { "tools": {} }
-                    }),
-                    "tools/list" => serde_json::json!({
-                        "tools": [
-                            {
-                                "name": "lingonberry_route",
-                                "description": "Cook raw prompt with global/mini-harness skills and compute a constraint-checked routing receipt",
-                                "inputSchema": {
-                                    "type": "object",
-                                    "properties": {
-                                        "prompt": { "type": "string" },
-                                        "phase": { "type": "string" },
-                                        "caller": { "type": "string" },
-                                        "worktree": { "type": "boolean" }
-                                    },
-                                    "required": ["prompt"]
-                                }
-                            },
-                            {
-                                "name": "lingonberry_discover",
-                                "description": "List discovered CLI agents, provider key names (never values), and skill directories",
-                                "inputSchema": { "type": "object", "properties": {} }
-                            },
-                            {
-                                "name": "lingonberry_snapshot",
-                                "description": "Return current router snapshot: live workers, keys, host cron jobs, readiness, and sessions",
-                                "inputSchema": { "type": "object", "properties": {} }
-                            },
-                            {
-                                "name": "lingonberry_self_config",
-                                "description": "Inspect global-first skill, constitution, and MCP configuration targets",
-                                "inputSchema": { "type": "object", "properties": {} }
-                            }
-                        ]
-                    }),
-                    "tools/call" => {
-                        let tool_name = req["params"]["name"].as_str().unwrap_or("");
-                        let args = &req["params"]["arguments"];
-                        let cfg = load_config().unwrap_or_default();
-                        let disc = scan_discovery();
-                        let reg = Registry::new(&disc, &cfg);
-                        let payload = match tool_name {
-                            "lingonberry_route" => {
-                                let prompt = args["prompt"].as_str().unwrap_or("health check");
-                                let phase = args["phase"].as_str().unwrap_or("plan");
-                                let caller = args["caller"].as_str();
-                                let worktree = args["worktree"].as_bool().unwrap_or(false);
-                                serde_json::to_value(route_prompt(
-                                    prompt, phase, caller, &disc, &reg, worktree,
-                                ))
-                                .unwrap_or_default()
-                            }
-                            "lingonberry_discover" => serde_json::json!({
-                                "discovery": disc,
-                                "workers": reg.list_workers(),
-                            }),
-                            "lingonberry_snapshot" => {
-                                let store = SqliteStore::open_default()
-                                    .or_else(|_| SqliteStore::open_in_memory())
-                                    .unwrap();
-                                let st = AppState::new(cfg, disc, store);
-                                serde_json::to_value(st.build_snapshot()).unwrap_or_default()
-                            }
-                            "lingonberry_self_config" => serde_json::to_value(
-                                build_self_config_plan(&disc, &cfg, &BTreeSet::new()),
-                            )
-                            .unwrap_or_default(),
-                            other => serde_json::json!({ "error": format!("unknown tool: {other}") }),
-                        };
-                        serde_json::json!({
-                            "content": [{
-                                "type": "text",
-                                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                            }]
-                        })
-                    }
-                    _ => serde_json::json!({ "ok": true }),
-                };
-                let resp = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result });
-                writeln!(stdout, "{resp}")?;
-                stdout.flush()?;
-            }
+            let cfg = load_config().unwrap_or_default();
+            let disc = scan_discovery();
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            let state = AppState::new(cfg, disc, store);
+            run_mcp_stdio(state).await?;
         }
     }
     Ok(())
 }
+

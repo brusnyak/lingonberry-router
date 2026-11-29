@@ -146,29 +146,38 @@ fn is_env_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// Runs the optional `fnox` secret manager from the home directory, so a project's
-/// `fnox.toml` cannot redirect a lookup. The menu bar app has a minimal PATH.
-fn fnox_output(args: &[&str]) -> Option<String> {
-    let bin = which::which("fnox")
-        .ok()
-        .or_else(|| Some(PathBuf::from("/opt/homebrew/bin/fnox")).filter(|p| p.exists()))?;
-    let out = std::process::Command::new(bin)
-        .args(args)
-        .current_dir(dirs::home_dir()?)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+/// Runs `fnox` using the hierarchical, non-interactive `env_scope` runner.
+/// When no scope is passed, executes safely from `$HOME` with config defaults.
+fn fnox_output_scoped(args: &[&str], scope: Option<&crate::types::EnvScope>) -> Option<String> {
+    if let Some(s) = scope {
+        return crate::env_scope::run_fnox_scoped(args, s);
+    }
+    let cfg = load_config().ok();
+    let default_scope = crate::types::EnvScope {
+        cwd: None,
+        project_hash: None,
+        trusted: false,
+        fnox_config_path: cfg.as_ref().and_then(|c| c.fnox_config_path.clone()),
+        fnox_profiles: cfg.as_ref().map(|c| c.fnox_profiles.clone()).unwrap_or_default(),
+        extra_env_files: Vec::new(),
+        fnox_non_interactive: cfg.map(|c| c.fnox_non_interactive).unwrap_or(true),
+    };
+    crate::env_scope::run_fnox_scoped(args, &default_scope)
 }
 
-/// Values fetched from fnox by this process, kept in memory only so output can be redacted.
+#[allow(dead_code)]
+fn fnox_output(args: &[&str]) -> Option<String> {
+    fnox_output_scoped(args, None)
+}
+
+/// Values fetched from fnox or scoped env files by this process, kept in memory only so output can be redacted.
 static FNOX_RESOLVED: std::sync::Mutex<BTreeMap<String, String>> = std::sync::Mutex::new(BTreeMap::new());
 
-fn resolve_fnox_value(name: &str) -> Option<String> {
+fn resolve_fnox_value_scoped(name: &str, scope: Option<&crate::types::EnvScope>) -> Option<String> {
     if !is_env_name(name) {
         return None;
     }
-    let value = fnox_output(&["get", name])?.trim().to_string();
+    let value = fnox_output_scoped(&["get", name], scope)?.trim().to_string();
     if value.is_empty() {
         return None;
     }
@@ -183,9 +192,37 @@ pub fn env_files(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// Resolves a key value at dispatch time from macOS Keychain, process env, ~/.env,
-/// or external read-only agent stores. Key values are NEVER logged or serialized into snapshots.
-pub fn resolve_key_value(slot: &str) -> Option<String> {
+fn read_env_var_from_file(path: &Path, target_name: &str) -> Option<String> {
+    let content = fs::read_to_string(path).ok()?;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key_name = k.trim().strip_prefix("export ").unwrap_or(k.trim()).trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if key_name == target_name && !val.is_empty() {
+                if looks_secret(key_name) && val.len() >= 8 {
+                    FNOX_RESOLVED
+                        .lock()
+                        .unwrap()
+                        .insert(key_name.to_string(), val.to_string());
+                }
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a key value at dispatch time from macOS Keychain, project-scoped trusted `fnox`/dotenv,
+/// process env, ~/.env, or external read-only agent stores.
+/// Key values are NEVER logged or serialized into snapshots.
+pub fn resolve_key_value_with_scope(
+    slot: &str,
+    scope: Option<&crate::types::EnvScope>,
+) -> Option<String> {
     if slot.starts_with("kc:") {
         return resolve_keychain_secret(slot);
     }
@@ -194,6 +231,45 @@ pub fn resolve_key_value(slot: &str) -> Option<String> {
         let home = dirs::home_dir()?;
         return crate::stores::resolve_store_value(&home, source, name);
     }
+    if let Some(rest) = slot.strip_prefix("fnox_proj:") {
+        let (proj_hash, env_name) = rest.split_once('|')?;
+        let s = scope.filter(|sc| sc.trusted && sc.project_hash.as_deref() == Some(proj_hash))?;
+        return resolve_fnox_value_scoped(env_name, Some(s));
+    }
+    if let Some(rest) = slot.strip_prefix("env_proj:") {
+        let (proj_hash, env_name) = rest.split_once('|')?;
+        let s = scope.filter(|sc| sc.trusted && sc.project_hash.as_deref() == Some(proj_hash))?;
+        let mut candidates: Vec<PathBuf> = s.extra_env_files.iter().map(PathBuf::from).collect();
+        if let Some(ref cwd) = s.cwd {
+            let p = PathBuf::from(cwd);
+            candidates.push(p.join(".env"));
+            candidates.push(p.join(".lingonberry").join("env"));
+        }
+        for file in candidates {
+            if let Some(val) = read_env_var_from_file(&file, env_name) {
+                return Some(val);
+            }
+        }
+        return None;
+    }
+
+    if let Some(s) = scope.filter(|sc| sc.trusted) {
+        let mut candidates: Vec<PathBuf> = s.extra_env_files.iter().map(PathBuf::from).collect();
+        if let Some(ref cwd) = s.cwd {
+            let p = PathBuf::from(cwd);
+            candidates.push(p.join(".env"));
+            candidates.push(p.join(".lingonberry").join("env"));
+        }
+        for file in candidates {
+            if let Some(val) = read_env_var_from_file(&file, slot) {
+                return Some(val);
+            }
+        }
+        if let Some(val) = resolve_fnox_value_scoped(slot, Some(s)) {
+            return Some(val);
+        }
+    }
+
     if let Ok(val) = std::env::var(slot) {
         if !val.trim().is_empty() {
             return Some(val);
@@ -201,23 +277,15 @@ pub fn resolve_key_value(slot: &str) -> Option<String> {
     }
     let home = dirs::home_dir()?;
     for file in env_files(&home) {
-        if let Ok(content) = fs::read_to_string(file) {
-            for raw in content.lines() {
-                let line = raw.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if let Some((k, v)) = line.split_once('=') {
-                    let key_name = k.trim().strip_prefix("export ").unwrap_or(k.trim()).trim();
-                    let val = v.trim().trim_matches('"').trim_matches('\'');
-                    if key_name == slot && !val.is_empty() {
-                        return Some(val.to_string());
-                    }
-                }
-            }
+        if let Some(val) = read_env_var_from_file(&file, slot) {
+            return Some(val);
         }
     }
-    resolve_fnox_value(slot)
+    resolve_fnox_value_scoped(slot, None)
+}
+
+pub fn resolve_key_value(slot: &str) -> Option<String> {
+    resolve_key_value_with_scope(slot, None)
 }
 
 fn looks_secret(name: &str) -> bool {
@@ -271,6 +339,10 @@ pub fn redact_secrets(text: &str) -> String {
 }
 
 pub fn scan_discovery() -> DiscoveryData {
+    scan_discovery_with_scope(None)
+}
+
+pub fn scan_discovery_with_scope(scope: Option<&crate::types::EnvScope>) -> DiscoveryData {
     let mut agents = Vec::new();
     for bin in AGENT_BINS {
         if let Ok(path) = which::which(bin) {
@@ -318,8 +390,36 @@ pub fn scan_discovery() -> DiscoveryData {
         }
     }
 
-    for name in fnox_output(&["--no-color", "list"]).iter().flat_map(|t| parse_fnox_list(t)) {
+    for name in fnox_output_scoped(&["--no-color", "list"], None)
+        .iter()
+        .flat_map(|t| parse_fnox_list(t))
+    {
         take(&name, &mut keys);
+    }
+
+    if let Some(s) = scope.filter(|sc| sc.trusted) {
+        let proj_hash = s.project_hash.as_deref().unwrap_or("local");
+        let scoped_env_names = crate::env_scope::scan_scoped_env_key_names(s);
+        for (prov, names) in scoped_env_names {
+            for name in names {
+                let slot = format!("env_proj:{proj_hash}|{name}");
+                let list = keys.entry(prov.clone()).or_default();
+                if !list.contains(&slot) {
+                    list.push(slot);
+                }
+            }
+        }
+        if let Some(table) = fnox_output_scoped(&["--no-color", "list"], Some(s)) {
+            for name in parse_fnox_list(&table) {
+                if let Some(prov) = provider_for_env(&name) {
+                    let slot = format!("fnox_proj:{proj_hash}|{name}");
+                    let list = keys.entry(prov).or_default();
+                    if !list.contains(&slot) {
+                        list.push(slot);
+                    }
+                }
+            }
+        }
     }
 
     // macOS Keychain-managed slots (non-secret index only)
@@ -511,6 +611,11 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
                     .map(|m| KeyCostTier::from_str(&m.cost_tier))
             })
             .unwrap_or_else(|| infer_cost_tier(prov, None));
+        let caps = crate::capabilities::probe_model_capabilities(
+            default_model.as_deref(),
+            prov,
+            "pi",
+        );
         out.push(DiscoveredWorker {
             id: format!("pi:{prov}"),
             agent: "pi".to_string(),
@@ -528,7 +633,7 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
             is_remote: false,
             ssh_host: None,
             tunnel_port: None,
-            capabilities: Vec::new(),
+            capabilities: caps,
         });
     }
 
@@ -537,6 +642,7 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
         if agent.id == "pi" || agent.id == "nim-chat" {
             continue;
         }
+        let caps = crate::capabilities::probe_model_capabilities(None, &agent.id, &agent.id);
         out.push(DiscoveredWorker {
             id: agent.id.clone(),
             agent: agent.id.clone(),
@@ -550,7 +656,7 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
             is_remote: false,
             ssh_host: None,
             tunnel_port: None,
-            capabilities: Vec::new(),
+            capabilities: caps,
         });
     }
 
@@ -763,5 +869,47 @@ mod tests {
         std::env::remove_var("LINGONBERRY_HOME");
         std::env::remove_var("NIM_1");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_project_keys_do_not_leak_across_projects_or_untrusted_dirs() {
+        let dir_a = std::env::temp_dir().join(format!("lbr-proj-a-{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("lbr-proj-b-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join(".env"), "NIM_1=\"nvapi-PROJECT-A-SECRET\"\n").unwrap();
+        fs::write(dir_b.join(".env"), "NIM_1=\"nvapi-PROJECT-B-SECRET\"\n").unwrap();
+
+        let hash_a = crate::env_scope::project_hash_for_path(&dir_a);
+        let hash_b = crate::env_scope::project_hash_for_path(&dir_b);
+        assert_ne!(hash_a, hash_b);
+
+        let scope_a_trusted = crate::types::EnvScope {
+            cwd: Some(dir_a.to_string_lossy().into_owned()),
+            project_hash: Some(hash_a.clone()),
+            trusted: true,
+            fnox_config_path: None,
+            fnox_profiles: vec![],
+            extra_env_files: vec![],
+            fnox_non_interactive: true,
+        };
+        let scope_a_untrusted = crate::types::EnvScope {
+            trusted: false,
+            ..scope_a_trusted.clone()
+        };
+
+        let slot_a = format!("env_proj:{hash_a}|NIM_1");
+        let slot_b = format!("env_proj:{hash_b}|NIM_1");
+        assert_eq!(
+            resolve_key_value_with_scope(&slot_a, Some(&scope_a_trusted)).as_deref(),
+            Some("nvapi-PROJECT-A-SECRET")
+        );
+        // Untrusted directory never reads project secret
+        assert_eq!(resolve_key_value_with_scope(&slot_a, Some(&scope_a_untrusted)), None);
+        // Project A scope cannot access Project B's secret slot
+        assert_eq!(resolve_key_value_with_scope(&slot_b, Some(&scope_a_trusted)), None);
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

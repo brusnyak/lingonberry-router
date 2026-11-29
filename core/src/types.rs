@@ -188,6 +188,12 @@ pub struct WorkerStatus {
     pub source: Option<String>,
     #[serde(default)]
     pub fail_count: usize,
+    #[serde(default)]
+    pub last_used_at: Option<f64>,
+    #[serde(default)]
+    pub observed_rpm_limit: Option<usize>,
+    #[serde(default)]
+    pub observed_rpm_remaining: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +330,18 @@ pub struct ReadinessReport {
     pub external_skills_count: usize,
     pub mode: String,
     pub recommendations: Vec<String>,
+    #[serde(default)]
+    pub daemon_ok: bool,
+    #[serde(default)]
+    pub dispatch_ready: bool,
+    #[serde(default)]
+    pub indexed_cold_skills_count: usize,
+    #[serde(default)]
+    pub prompt_templates_count: usize,
+    #[serde(default)]
+    pub trusted_workspaces_count: usize,
+    #[serde(default)]
+    pub mcp_configured_agents: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -378,6 +396,198 @@ pub struct Snapshot {
     pub gateway: Option<crate::channels::GatewayMemorySummary>,
     #[serde(default)]
     pub specs: Vec<crate::spec_engine::KiroSpecManifest>,
+    #[serde(default)]
+    pub graphs: Vec<GraphSpec>,
+    #[serde(default)]
+    pub graph_executions: Vec<GraphExecutionState>,
+    #[serde(default)]
+    pub dispatch_events: Vec<DispatchEvent>,
+    #[serde(default)]
+    pub trusted_workspaces: Vec<TrustedWorkspace>,
+    #[serde(default)]
+    pub indexed_skills_count: usize,
+    #[serde(default)]
+    pub prompt_templates_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DispatchEvent {
+    pub event_id: String,
+    pub ts: f64,
+    pub caller: String,
+    pub router: String,
+    pub worker: String,
+    #[serde(default)]
+    pub key_name: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub graph_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub sandbox_tier: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyRpmMetric {
+    pub key_name: String,
+    pub provider: String,
+    pub rpm_limit: usize,
+    pub rpm_used: usize,
+    pub headroom: usize,
+    pub inflight: usize,
+    pub cooling_remaining_s: u64,
+    pub last_used_at: f64,
+    #[serde(default)]
+    pub observed_rpm_limit: Option<usize>,
+    #[serde(default)]
+    pub observed_rpm_remaining: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpmCheckResult {
+    pub allowed: bool,
+    pub provider: String,
+    pub rpm_limit: usize,
+    pub rpm_used: usize,
+    pub headroom: usize,
+    pub cooling_keys: usize,
+    #[serde(default)]
+    pub recommended_key: Option<String>,
+    pub recommended_wait_s: u64,
+    pub keys: Vec<KeyRpmMetric>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphNodeKind {
+    Agent,
+    Gate,
+    HumanCheckpoint,
+    NestedGraph,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphNode {
+    pub id: String,
+    pub label: String,
+    pub kind: GraphNodeKind,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub worker_id: Option<String>,
+    #[serde(default)]
+    pub gate_cmd: Option<String>,
+    #[serde(default)]
+    pub nested_graph_id: Option<String>,
+    #[serde(default)]
+    pub sandbox_tier: Option<String>,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeCondition {
+    Always,
+    GatePassed,
+    OutputContains,
+    OnFailureRetry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub condition: EdgeCondition,
+    #[serde(default)]
+    pub match_pattern: Option<String>,
+    #[serde(default = "default_edge_max_iters")]
+    pub max_iterations: usize,
+}
+
+fn default_edge_max_iters() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphSpec {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub created_at: String,
+    pub sha256_digest: String,
+    #[serde(default = "default_graph_max_iters")]
+    pub max_global_iterations: usize,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+}
+
+fn default_graph_max_iters() -> usize {
+    12
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphExecutionStatus {
+    Pending,
+    Running,
+    WaitingHuman,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HumanCheckpointPrompt {
+    pub node_id: String,
+    pub label: String,
+    pub message: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphNodeResult {
+    pub node_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub gate_passed: Option<bool>,
+    #[serde(default)]
+    pub attempts: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphExecutionState {
+    pub execution_id: String,
+    pub graph_id: String,
+    pub graph_name: String,
+    pub status: GraphExecutionStatus,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub current_wave: usize,
+    #[serde(default)]
+    pub active_node_ids: Vec<String>,
+    #[serde(default)]
+    pub completed_node_ids: Vec<String>,
+    #[serde(default)]
+    pub node_results: BTreeMap<String, GraphNodeResult>,
+    #[serde(default)]
+    pub edge_retry_counts: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub waiting_checkpoint: Option<HumanCheckpointPrompt>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// Who: identity of the actor and execution context for a routed/dispatched run.
@@ -689,3 +899,157 @@ pub struct SelfConfigPlan {
     pub strategy: String,
     pub targets: Vec<SelfConfigTarget>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCapability {
+    Reasoning,
+    Vision,
+    Coding,
+    Fast,
+    Cheap,
+    Orchestrator,
+}
+
+impl ModelCapability {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModelCapability::Reasoning => "reasoning",
+            ModelCapability::Vision => "vision",
+            ModelCapability::Coding => "coding",
+            ModelCapability::Fast => "fast",
+            ModelCapability::Cheap => "cheap",
+            ModelCapability::Orchestrator => "orchestrator",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "reasoning" => Some(ModelCapability::Reasoning),
+            "vision" => Some(ModelCapability::Vision),
+            "coding" | "code_generation" => Some(ModelCapability::Coding),
+            "fast" => Some(ModelCapability::Fast),
+            "cheap" | "local" | "free" => Some(ModelCapability::Cheap),
+            "orchestrator" | "planning" => Some(ModelCapability::Orchestrator),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustedWorkspace {
+    pub path: String,
+    pub project_hash: String,
+    pub fnox_sha256: Option<String>,
+    pub manifest_sha256: Option<String>,
+    #[serde(default)]
+    pub fnox_profiles: Vec<String>,
+    pub trusted_at: String,
+    pub last_verified_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceTrustStatus {
+    pub path: String,
+    pub project_hash: String,
+    pub has_fnox_config: bool,
+    pub has_local_env: bool,
+    pub has_local_skills: bool,
+    pub trusted: bool,
+    pub status: String, // "trusted" | "untrusted" | "digest_changed" | "no_project_secrets"
+    #[serde(default)]
+    pub fnox_profiles: Vec<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EnvScope {
+    pub cwd: Option<String>,
+    pub project_hash: Option<String>,
+    pub trusted: bool,
+    pub fnox_config_path: Option<String>,
+    #[serde(default)]
+    pub fnox_profiles: Vec<String>,
+    #[serde(default)]
+    pub extra_env_files: Vec<String>,
+    pub fnox_non_interactive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillIndexEntry {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub vault_path: String,
+    pub skill_path: String,
+    pub est_tokens: usize,
+    pub sha256: String,
+    pub source_kind: String, // "cold_vault" | "workspace" | "global" | "mini_harness"
+    #[serde(default)]
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillDocument {
+    pub entry: SkillIndexEntry,
+    pub body: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptVariable {
+    pub name: String,
+    pub description: String,
+    pub required: bool,
+    #[serde(default)]
+    pub default_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptTemplate {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub description: String,
+    pub task_class: String,
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+    pub recommended_gate: String,
+    #[serde(default)]
+    pub variables: Vec<PromptVariable>,
+    pub template: String,
+    pub source: String, // "builtin" | "user" | "workspace"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderedPrompt {
+    pub template_id: String,
+    pub title: String,
+    pub task_class: String,
+    pub recommended_gate: String,
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+    pub rendered_prompt: String,
+    pub missing_variables: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HygieneReport {
+    pub ok: bool,
+    pub ran_at: String,
+    pub skipped_active_runs: bool,
+    pub deleted_runs: usize,
+    pub deleted_receipts: usize,
+    pub deleted_tickets: usize,
+    pub deleted_specs: usize,
+    pub vacuumed: bool,
+    pub worktrees_removed: usize,
+    pub worktrees_skipped: usize,
+    #[serde(default)]
+    pub worktree_errors: Vec<String>,
+    pub memory_hashes_tracked: usize,
+    pub vector_index_status: String,
+}
+

@@ -1,7 +1,9 @@
 use crate::config::Config;
 use crate::discovery::build_workers;
 use crate::harness::infer_cost_tier;
-use crate::types::{DiscoveredWorker, DiscoveryData, KeyCostTier, WorkerStatus};
+use crate::types::{
+    DiscoveredWorker, DiscoveryData, KeyCostTier, KeyRpmMetric, RpmCheckResult, WorkerStatus,
+};
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -18,6 +20,10 @@ pub struct KeyState {
     pub ok: usize,
     pub fail: usize,
     pub window: Vec<f64>,
+    pub last_used_at: f64,
+    pub observed_rpm_limit: Option<usize>,
+    pub observed_rpm_remaining: Option<usize>,
+    pub rate_reset_at: Option<f64>,
 }
 
 pub fn now_sec() -> f64 {
@@ -114,6 +120,10 @@ fn build_key_state(
         ok: 0,
         fail: 0,
         window: Vec::new(),
+        last_used_at: 0.0,
+        observed_rpm_limit: None,
+        observed_rpm_remaining: None,
+        rate_reset_at: None,
     }
 }
 
@@ -249,6 +259,147 @@ impl Registry {
     pub fn provider_headroom(&self, provider: &str) -> usize {
         let guard = self.inner.lock().unwrap();
         Self::headroom_in(&guard, provider, now_sec())
+    }
+
+    pub fn observe_rate_headers(
+        &self,
+        key_name: &str,
+        limit: Option<usize>,
+        remaining: Option<usize>,
+        reset_after_s: Option<u64>,
+    ) {
+        let mut guard = self.inner.lock().unwrap();
+        let now = now_sec();
+        let mut provider_cap_update: Option<(String, usize)> = None;
+        if let Some(k) = guard.keys.get_mut(key_name) {
+            if let Some(lim) = limit {
+                k.observed_rpm_limit = Some(lim);
+                if lim > 0 {
+                    provider_cap_update = Some((k.provider.clone(), lim.clamp(5, 300)));
+                }
+            }
+            if let Some(rem) = remaining {
+                k.observed_rpm_remaining = Some(rem);
+                if rem == 0 {
+                    let wait = reset_after_s.unwrap_or(15).max(1) as f64;
+                    k.cooling_until = k.cooling_until.max(now + wait);
+                }
+            }
+            if let Some(rs) = reset_after_s {
+                k.rate_reset_at = Some(now + rs as f64);
+            }
+        }
+        if let Some((prov, cap)) = provider_cap_update {
+            let current = guard.provider_rpm_caps.get(&prov).copied().unwrap_or(guard.rpm_limit);
+            if cap < current {
+                guard.provider_rpm_caps.insert(prov, cap);
+            }
+        }
+    }
+
+    pub fn rpm_check(&self, provider: &str, db_counts: &BTreeMap<String, usize>) -> RpmCheckResult {
+        let mut guard = self.inner.lock().unwrap();
+        let now = now_sec();
+        let mut keys_out = Vec::new();
+        let mut total_limit = 0usize;
+        let mut total_used = 0usize;
+        let mut total_headroom = 0usize;
+        let mut cooling_keys = 0usize;
+        let mut min_wait_s: Option<u64> = None;
+
+        let default_rpm = guard.rpm_limit;
+        let max_inflight = guard.max_inflight;
+        let caps = guard.provider_rpm_caps.clone();
+
+        let mut matching: Vec<&mut KeyState> = guard
+            .keys
+            .values_mut()
+            .filter(|k| provider == "all" || provider.is_empty() || k.provider == provider)
+            .collect();
+
+        matching.sort_by(|a, b| {
+            a.last_used_at
+                .total_cmp(&b.last_used_at)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let mut recommended: Option<(f64, String)> = None;
+
+        for k in matching {
+            k.window.retain(|t| now - *t <= 60.0);
+            let cooling_left = if k.cooling_until > now {
+                cooling_keys += 1;
+                let left = (k.cooling_until - now).ceil() as u64;
+                min_wait_s = Some(min_wait_s.map_or(left, |cur| cur.min(left)));
+                left
+            } else {
+                0
+            };
+            let base_cap = caps.get(&k.provider).copied().unwrap_or(default_rpm);
+            let effective_cap = k.observed_rpm_limit.map(|obs| base_cap.min(obs)).unwrap_or(base_cap);
+            let mem_used = k.window.len();
+            let db_used = db_counts.get(&k.name).copied().unwrap_or(0);
+            let rpm_used = mem_used.max(db_used);
+            let rpm_free = if cooling_left > 0 {
+                0
+            } else if let Some(obs_rem) = k.observed_rpm_remaining {
+                effective_cap.saturating_sub(rpm_used).min(obs_rem)
+            } else {
+                effective_cap.saturating_sub(rpm_used)
+            };
+            let inflight_free = max_inflight.saturating_sub(k.inflight);
+            let key_headroom = rpm_free.min(inflight_free);
+
+            total_limit += effective_cap;
+            total_used += rpm_used;
+            total_headroom += key_headroom;
+
+            if key_headroom > 0 {
+                let candidate = (k.last_used_at, k.name.clone());
+                if recommended
+                    .as_ref()
+                    .map(|(ts, _)| k.last_used_at < *ts)
+                    .unwrap_or(true)
+                {
+                    recommended = Some(candidate);
+                }
+            }
+
+            keys_out.push(KeyRpmMetric {
+                key_name: k.name.clone(),
+                provider: k.provider.clone(),
+                rpm_limit: effective_cap,
+                rpm_used,
+                headroom: key_headroom,
+                inflight: k.inflight,
+                cooling_remaining_s: cooling_left,
+                last_used_at: k.last_used_at,
+                observed_rpm_limit: k.observed_rpm_limit,
+                observed_rpm_remaining: k.observed_rpm_remaining,
+            });
+        }
+
+        let wait_s = if total_headroom > 0 {
+            0
+        } else {
+            min_wait_s.unwrap_or(15)
+        };
+
+        RpmCheckResult {
+            allowed: total_headroom > 0,
+            provider: if provider.is_empty() {
+                "all".to_string()
+            } else {
+                provider.to_string()
+            },
+            rpm_limit: total_limit,
+            rpm_used: total_used,
+            headroom: total_headroom,
+            cooling_keys,
+            recommended_key: recommended.map(|(_, name)| name),
+            recommended_wait_s: wait_s,
+            keys: keys_out,
+        }
     }
 
     pub fn default_worker(&self) -> String {
@@ -392,11 +543,16 @@ impl Registry {
             let kb = &guard.keys[b];
             let a_pref = usize::from(prefer == Some(ka.name.as_str()));
             let b_pref = usize::from(prefer == Some(kb.name.as_str()));
+            let a_cooling = usize::from(now < ka.cooling_until);
+            let b_cooling = usize::from(now < kb.cooling_until);
             b_pref
                 .cmp(&a_pref)
+                .then(a_cooling.cmp(&b_cooling))
                 .then(ka.inflight.cmp(&kb.inflight))
                 .then(ka.fail.cmp(&kb.fail))
                 .then(ka.window.len().cmp(&kb.window.len()))
+                .then_with(|| ka.last_used_at.total_cmp(&kb.last_used_at))
+                .then_with(|| ka.name.cmp(&kb.name))
         });
 
         for name in candidate_names {
@@ -410,6 +566,7 @@ impl Registry {
                 continue;
             }
             k.inflight += 1;
+            k.last_used_at = now;
             k.window.push(now);
             return Ok(k.name.clone());
         }
@@ -494,6 +651,9 @@ impl Registry {
                     cost_tier: Some(k.cost_tier.as_str().to_string()),
                     source: Some(k.source.clone()),
                     fail_count: k.fail,
+                    last_used_at: Some(k.last_used_at),
+                    observed_rpm_limit: k.observed_rpm_limit,
+                    observed_rpm_remaining: k.observed_rpm_remaining,
                 }
             })
             .collect()
@@ -567,5 +727,24 @@ mod tests {
             .find(|k| k.name == "GROQ_API_KEY")
             .unwrap();
         assert_eq!(groq.rpm_limit, 15);
+    }
+
+    #[test]
+    fn lru_key_rotation_spreads_across_keys_and_tracks_rate_headers() {
+        let reg = Registry::new(&sample_discovery(), &Config::default());
+        let first = reg.lease_guard(None, Some("nim")).unwrap();
+        let first_name = first.key_name().to_string();
+        first.complete(true, None);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = reg.lease_guard(None, Some("nim")).unwrap();
+        let second_name = second.key_name().to_string();
+        assert_ne!(first_name, second_name);
+        second.complete(true, None);
+
+        reg.observe_rate_headers(&first_name, Some(20), Some(0), Some(10));
+        let check = reg.rpm_check("nim", &BTreeMap::new());
+        assert!(check.allowed);
+        assert_eq!(check.cooling_keys, 1);
+        assert_eq!(check.recommended_key.as_deref(), Some(second_name.as_str()));
     }
 }

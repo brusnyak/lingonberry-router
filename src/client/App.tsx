@@ -13,13 +13,17 @@ import {
 } from 'lucide-react';
 import { DocsCliPage } from './components/DocsCliPage';
 import { MenuBarGiga } from './components/MenuBarGiga';
+import { SetupLibraryPage } from './components/SetupLibraryPage';
 import { SpecsGatewayCronPage } from './components/SpecsGatewayCronPage';
 import { SwarmSafetyPage } from './components/SwarmSafetyPage';
 import { WebsiteLanding } from './components/WebsiteLanding';
 import {
   appendMemoryNote,
+  applySelfConfigTargets,
   approveKiroSpec,
+  checkRpmHeadroom,
   createCronJob,
+  createGraphSpec,
   createKiroSpec,
   dispatchFanoutRun,
   dispatchSwarmBatch,
@@ -30,11 +34,15 @@ import {
   loadRouterState,
   rescanCronJobs,
   resetKeyCooldown,
+  resumeGraphExecution,
+  revokeWorkspaceTrust,
   routeDryRun,
   runApprovedSpec,
+  runGraphSpec,
   setMenuBarIdlePreview,
   setProviderRpm,
   setSimulatedPressure,
+  simulate429Rotation,
   simulateCronCrash,
   toggleChannelBridge,
   toggleCronJob,
@@ -42,11 +50,12 @@ import {
   triggerCronJob,
   triggerGateEscalation,
   triggerRescan,
+  trustWorkspace,
   type RouterRuntimeState,
 } from './lib/routerClient';
 import { useTheme, type ThemeMode } from './lib/theme';
 
-type PageTab = 'overview' | 'menubar' | 'swarm' | 'specs' | 'docs';
+type PageTab = 'overview' | 'setup' | 'menubar' | 'swarm' | 'specs' | 'docs';
 type ArchTab = 'brain' | 'isolation' | 'specs';
 type InstallOs = 'macos' | 'linux' | 'windows';
 
@@ -56,9 +65,17 @@ export default function App() {
   const [tab, setTab] = useState<PageTab>(() => {
     if (typeof window !== 'undefined') {
       const h = window.location.hash.replace('#', '');
-      if (h === 'menubar' || h === 'swarm' || h === 'specs' || h === 'docs' || h === 'overview') {
+      if (
+        h === 'setup' ||
+        h === 'menubar' ||
+        h === 'swarm' ||
+        h === 'specs' ||
+        h === 'docs' ||
+        h === 'overview'
+      ) {
         return h;
       }
+      if (h === 'library') return 'setup';
       if (h === 'cron' || h === 'agents') return 'specs';
     }
     return 'overview';
@@ -202,6 +219,9 @@ export default function App() {
           onToggleJob={(name) => runAction(() => toggleCronJob(name))}
           onRunJob={(name) => runAction(() => triggerCronJob(name))}
           onHealJob={(name) => runAction(() => healCronJob(name))}
+          onResumeGraph={(graphId, executionId, action, note) =>
+            runAction(() => resumeGraphExecution(graphId, executionId, action, note))
+          }
         />
       </div>
     );
@@ -215,10 +235,10 @@ export default function App() {
 
   const navItems: Array<{ id: PageTab; label: string }> = [
     { id: 'overview', label: 'Overview' },
+    { id: 'setup', label: 'Setup' },
     { id: 'menubar', label: 'Menu Bar' },
     { id: 'swarm', label: 'Swarm' },
     { id: 'specs', label: 'Specs' },
-    { id: 'docs', label: 'CLI & API' },
   ];
 
   const installData: Record<
@@ -265,6 +285,21 @@ export default function App() {
       path: 'GET /api/channels',
       target: `${(snap.gateway?.channels ?? []).filter((c) => c.enabled).length} connected`,
       meta: 'Telegram / Slack / MCP',
+    },
+    {
+      path: 'POST /api/graphs',
+      target: `${snap.graphs?.length ?? 0} DAGs · ${(snap.graph_executions ?? []).filter((e) => e.status === 'waiting_human').length} paused`,
+      meta: 'GraphBuilder + Checkpoints',
+    },
+    {
+      path: 'POST /api/rpm/check',
+      target: `${state.rpmCheck?.headroom ?? 0}/${state.rpmCheck?.rpm_limit ?? 0} RPM · next ${state.rpmCheck?.recommended_key ?? 'cooldown'}`,
+      meta: 'LRU Key Pool Guard',
+    },
+    {
+      path: 'GET /api/events',
+      target: `${snap.dispatch_events?.length ?? 0} trace events`,
+      meta: 'Dispatch Edge Stream',
     },
   ].filter(
     (r) =>
@@ -373,6 +408,9 @@ export default function App() {
             onToggleJob={(name) => runAction(() => toggleCronJob(name))}
             onRunJob={(name) => runAction(() => triggerCronJob(name))}
             onHealJob={(name) => runAction(() => healCronJob(name))}
+            onResumeGraph={(graphId, executionId, action, note) =>
+              runAction(() => resumeGraphExecution(graphId, executionId, action, note))
+            }
           />
         )}
 
@@ -415,6 +453,9 @@ export default function App() {
               onToggleJob={(name) => runAction(() => toggleCronJob(name))}
               onRunJob={(name) => runAction(() => triggerCronJob(name))}
               onHealJob={(name) => runAction(() => healCronJob(name))}
+              onResumeGraph={(graphId, executionId, action, note) =>
+                runAction(() => resumeGraphExecution(graphId, executionId, action, note))
+              }
             />
           </div>
         )}
@@ -427,6 +468,15 @@ export default function App() {
             onSetPressure={(level) => runAction(() => setSimulatedPressure(level))}
             onTriggerEscalation={(prompt) => runAction(() => triggerGateEscalation(prompt))}
             onKillWorker={(pid) => runAction(() => killWorkerPid(pid))}
+            onCreateGraph={(params) => runAction(() => createGraphSpec(params))}
+            onRunGraph={(graphId) => runAction(() => runGraphSpec(graphId))}
+            onResumeGraph={(graphId, executionId, action, note) =>
+              runAction(() => resumeGraphExecution(graphId, executionId, action, note))
+            }
+            onCheckRpm={(provider) => runAction(() => checkRpmHeadroom(provider))}
+            onSimulate429={(provider) => runAction(() => simulate429Rotation(provider))}
+            onResetKey={(name) => runAction(() => resetKeyCooldown(name))}
+            onAdjustProviderRpm={(prov, rpm) => runAction(() => setProviderRpm(prov, rpm))}
           />
         )}
 
@@ -448,6 +498,21 @@ export default function App() {
             onHealJob={(name) => runAction(() => healCronJob(name))}
             onSimulateCrash={(name) => runAction(() => simulateCronCrash(name))}
             onCreateJob={(params) => runAction(() => createCronJob(params))}
+          />
+        )}
+
+        {tab === 'setup' && (
+          <SetupLibraryPage
+            state={state}
+            busy={busy}
+            onShowToast={showToast}
+            onNavigateDocs={() => navigateTab('docs')}
+            onApplySelfConfig={(targets) => runAction(() => applySelfConfigTargets(targets))}
+            onTrustWorkspace={(path, profiles) => runAction(() => trustWorkspace(path, profiles))}
+            onRevokeWorkspace={(path) => runAction(() => revokeWorkspaceTrust(path))}
+            onRoutePrompt={(params) => runAction(() => routeDryRun(params))}
+            onFanoutPrompt={(params) => runAction(() => dispatchFanoutRun(params))}
+            onRescan={() => runAction(() => triggerRescan())}
           />
         )}
 

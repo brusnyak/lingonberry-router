@@ -5,7 +5,9 @@
 use crate::config::lingonberry_home;
 use crate::discovery::redact_secrets;
 use crate::keychain::load_keychain_index;
+use crate::storage::SqliteStore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 
@@ -73,6 +75,21 @@ pub fn append_shared_memory_note(session_key: &str, note: &str) {
         existing.push_str(&format!("\n- [{session_key}] {sanitized}"));
         let _ = fs::write(file, existing);
     }
+}
+
+pub fn dedup_memory_note(store: &SqliteStore, session_key: &str, note: &str) -> bool {
+    let sanitized = redact_secrets(note.trim());
+    if sanitized.is_empty() {
+        return false;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(sanitized.as_bytes());
+    let hash = format!("{:x}", hasher.finalize());
+    if !store.check_and_record_memory_hash(&hash, "memory/MEMORY.md", 86_400.0) {
+        return false;
+    }
+    append_shared_memory_note(session_key, &sanitized);
+    true
 }
 
 pub fn build_channel_gateway_status() -> GatewayMemorySummary {

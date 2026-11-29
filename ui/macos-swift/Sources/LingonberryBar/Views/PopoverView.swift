@@ -84,24 +84,30 @@ struct PopoverView: View {
                 content
             }
         }
-        .frame(width: 880, height: height, alignment: .top)
+        .frame(width: store.menuBarLayout == .compact && !store.showSetup ? 440 : 880, height: height, alignment: .top)
         .background(theme.bg)
     }
 
     private var content: some View {
-        VStack(spacing: 12) {
-            if let r = store.readiness, (!r.pi_installed || r.mode == "bare_minimum") {
-                ReadinessBannerView(readiness: r, store: store)
+        Group {
+            if store.menuBarLayout == .compact {
+                CompactPopoverBody(store: store)
+            } else {
+                VStack(spacing: 12) {
+                    if let r = store.readiness, (!r.pi_installed || r.mode == "bare_minimum") {
+                        ReadinessBannerView(readiness: r, store: store)
+                    }
+                    StatStripView(store: store)
+                    GraphView(store: store)
+                    CardsRowView(store: store)
+                    if let name = store.selectedJob, let job = store.jobs.first(where: { $0.name == name }) {
+                        JobDetailView(job: job, store: store, onClose: { store.selectedJob = nil })
+                    }
+                    SessionsView(store: store)
+                }
+                .padding(14)
             }
-            StatStripView(store: store)
-            GraphView(store: store)
-            CardsRowView(store: store)
-            if let name = store.selectedJob, let job = store.jobs.first(where: { $0.name == name }) {
-                JobDetailView(job: job, store: store, onClose: { store.selectedJob = nil })
-            }
-            SessionsView(store: store)
         }
-        .padding(14)
     }
 }
 
@@ -149,6 +155,25 @@ struct HeaderView: View {
             }
 
             Spacer()
+
+            HStack(spacing: 2) {
+                ForEach(MenuBarLayoutMode.allCases) { mode in
+                    Button(action: { store.menuBarLayout = mode }) {
+                        Text(mode.rawValue)
+                            .font(mono(9.5, store.menuBarLayout == mode ? .semibold : .regular))
+                            .foregroundStyle(store.menuBarLayout == mode ? theme.text : theme.textMuted)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(store.menuBarLayout == mode ? theme.card2 : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                }
+            }
+            .padding(2)
+            .background(theme.bg)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
 
             Button(action: {
                 store.showSetup.toggle()
@@ -1361,3 +1386,334 @@ extension RouterStore {
         return "\(w.subscription_burst_used)/\(w.subscription_burst_cap)"
     }
 }
+
+// MARK: - Compact Idle / Active Menu Bar Body (Stats-style Switchable View)
+
+struct CompactPopoverBody: View {
+    @ObservedObject var store: RouterStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
+    private var isActive: Bool { !store.liveWorkers.isEmpty || !store.waitingCheckpoints.isEmpty }
+
+    private var rpmStats: (used: Int, cap: Int) {
+        let used = store.workers.reduce(0) { $0 + $1.calls_24h }
+        let cap = max(store.workers.reduce(0) { $0 + $1.rpm_limit }, 1)
+        return (used, cap)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if isActive {
+                compactActiveView
+            } else {
+                compactIdleView
+            }
+        }
+        .padding(14)
+    }
+
+    private var compactIdleView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Orchestration")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(theme.text)
+                Spacer()
+                Text("> Idle")
+                    .font(mono(11))
+                    .foregroundStyle(theme.textMuted)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(theme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border))
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Managed Jobs")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.text)
+                    Spacer()
+                    Text("\(store.managedJobs.count) tasks")
+                        .font(mono(9.5))
+                        .foregroundStyle(theme.textDim)
+                }
+                ForEach(Array(store.managedJobs.prefix(5))) { job in
+                    let isPaused = job.paused == true || job.health == "paused"
+                    let isRunning = job.running_pid != nil || job.health == "running"
+                    HStack(spacing: 8) {
+                        Image(systemName: isPaused ? "pause.circle" : "clock")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.textMuted)
+                        Text(job.name)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(theme.text)
+                            .lineLimit(1)
+                        Spacer()
+                        Circle()
+                            .fill(isRunning ? theme.ok : (isPaused ? theme.warn : theme.textDim))
+                            .frame(width: 6, height: 6)
+                        Text(isRunning ? "Active" : (isPaused ? "Paused" : "Ready"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(isRunning ? theme.ok : (isPaused ? theme.warn : theme.textMuted))
+                        Button(action: { Task { await store.runCronNow(job.name) } }) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(theme.textMuted)
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        Button(action: { Task { await store.toggleCron(job.name) } }) {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 10))
+                                .foregroundStyle(theme.textMuted)
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                    }
+                    .padding(.vertical, 2)
+                }
+                if store.managedJobs.isEmpty {
+                    Text("No managed cron tasks configured")
+                        .font(mono(10))
+                        .foregroundStyle(theme.textDim)
+                }
+            }
+
+            Divider().background(theme.borderSoft)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Read-Only Host Cron")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.text)
+                ForEach(Array(store.discoveredJobs.prefix(4))) { job in
+                    HStack(spacing: 8) {
+                        Text(job.schedule.isEmpty ? job.name : "\(job.schedule) · \(job.name)")
+                            .font(mono(10.5))
+                            .foregroundStyle(theme.text)
+                            .lineLimit(1)
+                        Spacer()
+                        Circle()
+                            .fill(job.health == "running" ? theme.ok : theme.textDim)
+                            .frame(width: 6, height: 6)
+                        Text(job.health.capitalized)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(job.health == "running" ? theme.ok : theme.textMuted)
+                    }
+                }
+                if store.discoveredJobs.isEmpty {
+                    Text("No host launchd / crontab entries detected")
+                        .font(mono(10))
+                        .foregroundStyle(theme.textDim)
+                }
+            }
+
+            Divider().background(theme.borderSoft)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Recent Sessions")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.text)
+                ForEach(Array(store.sessions.prefix(5))) { sess in
+                    let timeStr = Date(timeIntervalSince1970: sess.ts).formatted(.dateTime.hour().minute().second())
+                    let badge = sess.state == "done" ? "[OK]" : "[\(sess.state.uppercased())]"
+                    HStack(spacing: 6) {
+                        Text("\(timeStr) -> \(String(format: "%.1fs", sess.duration_s)) \(badge)")
+                            .font(mono(10))
+                            .foregroundStyle(sess.state == "done" ? theme.textMuted : theme.warn)
+                            .monospacedDigit()
+                        Spacer()
+                        Text(sess.worker)
+                            .font(mono(9.5))
+                            .foregroundStyle(theme.textDim)
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
+    }
+
+    private var compactActiveView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let cpExec = store.waitingCheckpoints.first, let cp = cpExec.waiting_checkpoint {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Human Checkpoint: \(cp.label)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(theme.warn)
+                    Text(cp.message)
+                        .font(mono(10))
+                        .foregroundStyle(theme.text)
+                    HStack(spacing: 8) {
+                        Button("Approve & Resume") {
+                            Task { await store.resumeGraph(graphId: cpExec.graph_id, executionId: cpExec.execution_id, action: "approve") }
+                        }
+                        .buttonStyle(.plain)
+                        .font(mono(10, .semibold))
+                        .foregroundStyle(theme.card)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(theme.ok)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                        Button("Reject") {
+                            Task { await store.resumeGraph(graphId: cpExec.graph_id, executionId: cpExec.execution_id, action: "reject") }
+                        }
+                        .buttonStyle(.plain)
+                        .font(mono(10, .medium))
+                        .foregroundStyle(theme.err)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(theme.card2)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .padding(10)
+                .background(theme.warn.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.warn.opacity(0.35)))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    Text("Caller -> Router -> Workers")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.text)
+                    Spacer()
+                    Text("\(store.liveWorkers.count) active")
+                        .font(mono(10))
+                        .foregroundStyle(theme.ok)
+                }
+
+                ForEach(Array(store.liveWorkers.prefix(4))) { w in
+                    HStack(spacing: 8) {
+                        Text(w.caller ?? "cli")
+                            .font(mono(10, .medium))
+                            .foregroundStyle(theme.textMuted)
+                            .lineLimit(1)
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 9))
+                            .foregroundStyle(theme.textDim)
+                        Text(w.worker)
+                            .font(mono(10.5, .semibold))
+                            .foregroundStyle(theme.text)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(store.sandbox?.default_local_tier ?? "seatbelt")
+                            .font(mono(9))
+                            .foregroundStyle(theme.accent)
+                        Button("Kill") {
+                            Task { await store.killWorker(pid: w.pid) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(mono(9.5, .medium))
+                        .foregroundStyle(theme.err)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.err.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+            .padding(10)
+            .background(theme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border))
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("RAM Disk Usage")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(theme.text)
+                        Spacer()
+                        Text(store.watchdogSummary)
+                            .font(mono(9.5))
+                            .foregroundStyle(theme.textMuted)
+                            .monospacedDigit()
+                    }
+                    GeometryReader { geo in
+                        let pct = min(max((store.watchdog?.ram_used_pct ?? 40) / 100.0, 0.05), 1.0)
+                        ZStack(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 3).fill(theme.card2)
+                            RoundedRectangle(cornerRadius: 3).fill(theme.ok).frame(width: geo.size.width * pct)
+                        }
+                    }
+                    .frame(height: 8)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("RPM Headroom")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(theme.text)
+                        Spacer()
+                        Text("\(rpmStats.used)/\(rpmStats.cap)")
+                            .font(mono(9.5))
+                            .foregroundStyle(theme.textMuted)
+                            .monospacedDigit()
+                    }
+                    GeometryReader { geo in
+                        let pct = min(max(Double(rpmStats.used) / Double(rpmStats.cap), 0.05), 1.0)
+                        ZStack(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 3).fill(theme.card2)
+                            RoundedRectangle(cornerRadius: 3).fill(theme.accent).frame(width: geo.size.width * pct)
+                        }
+                    }
+                    .frame(height: 8)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button("Setup") {
+                    store.setupTab = .selfConfig
+                    store.showSetup = true
+                }
+                .buttonStyle(.plain)
+                .font(mono(10, .medium))
+                .foregroundStyle(theme.text)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(theme.card2)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                Button("Keys") {
+                    store.setupTab = .keys
+                    store.showSetup = true
+                }
+                .buttonStyle(.plain)
+                .font(mono(10, .medium))
+                .foregroundStyle(theme.text)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(theme.card2)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Live Sessions")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.text)
+                ForEach(Array(store.sessions.prefix(4))) { sess in
+                    HStack(spacing: 8) {
+                        Text(sess.prompt)
+                            .font(mono(10))
+                            .foregroundStyle(theme.text)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(sess.gate_status == "passed" ? "Verified" : sess.state.capitalized)
+                            .font(mono(9.5, .semibold))
+                            .foregroundStyle(sess.gate_status == "passed" || sess.state == "done" ? theme.ok : theme.warn)
+                    }
+                }
+            }
+        }
+    }
+}
+

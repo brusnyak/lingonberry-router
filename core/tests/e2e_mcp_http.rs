@@ -1,0 +1,393 @@
+use axum::body::{to_bytes, Body};
+use axum::http::{Request, StatusCode};
+use lingonberry_core::config::Config;
+use lingonberry_core::mcp::handle_mcp_request;
+use lingonberry_core::server::{build_router, AppState};
+use lingonberry_core::storage::SqliteStore;
+use lingonberry_core::types::{DiscoveryData, GraphExecutionStatus};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use tempfile::tempdir;
+use tower::ServiceExt;
+
+fn build_test_state(skill_vault_paths: Vec<String>) -> AppState {
+    let mut cfg = Config::default();
+    cfg.skill_vault_paths = skill_vault_paths;
+
+    let mut keys = BTreeMap::new();
+    keys.insert("nim".into(), vec!["NIM_1".into(), "NIM_2".into()]);
+
+    let disc = DiscoveryData {
+        agents: vec![],
+        keys,
+        providers: BTreeMap::new(),
+        library_dirs: vec![],
+        ssh_hosts: vec![],
+        git_projects: vec![],
+        browsers: vec![],
+        stores: vec![],
+        keychain_slots: vec![],
+    };
+
+    let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
+    AppState::new(cfg, disc, store)
+}
+
+async fn response_json(resp: axum::response::Response) -> Value {
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn http_bearer_guard_and_doctor_trust_flow() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("fnox.toml"),
+        "[profiles.staging]\nNIM_1 = { default = \"nvapi-local-test\" }\n",
+    )
+    .unwrap();
+    let cwd_str = dir.path().to_string_lossy().to_string();
+
+    let state = build_test_state(vec![]);
+    let auth = format!("Bearer {}", state.api_token);
+    let app = build_router(state.clone());
+
+    // Mutating routes fail without bearer token
+    for (method, uri, body) in [
+        ("POST", "/api/workspaces/trust", json!({ "path": cwd_str }).to_string()),
+        ("POST", "/api/skills/reindex", "{}".to_string()),
+        ("POST", "/api/hygiene/run", "{}".to_string()),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "route {uri} should require bearer");
+    }
+
+    // Strict doctor checks untrusted workspace and separates daemon_ok vs dispatch_ready
+    let doc_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/doctor?strict=1&cwd={}", cwd_str))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(doc_resp.status(), StatusCode::OK);
+    let doc = response_json(doc_resp).await;
+    assert_eq!(doc["daemon_ok"], true);
+    assert_eq!(doc["workspace_trust"]["trusted"], false);
+
+    // Trust workspace with bearer token
+    let trust_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/workspaces/trust")
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "path": cwd_str, "profiles": ["staging"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trust_resp.status(), StatusCode::OK);
+    let trust_body = response_json(trust_resp).await;
+    assert_eq!(trust_body["ok"], true);
+    assert_eq!(trust_body["workspace"]["profiles"][0], "staging");
+
+    // Doctor now reports trusted workspace
+    let doc_after = response_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/doctor?cwd={}", cwd_str))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(doc_after["workspace_trust"]["trusted"], true);
+
+    // Revoke workspace trust cleanly
+    let del_resp = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/workspaces/trust")
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "path": cwd_str }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    let del_body = response_json(del_resp).await;
+    assert_eq!(del_body["ok"], true);
+}
+
+#[tokio::test]
+async fn http_cold_skill_vault_search_redaction_and_prompts_render() {
+    let vault = tempdir().unwrap();
+    let skill_dir = vault.path().join("rust-gate-auditor");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: rust-gate-auditor\ndescription: Verify Cargo tests and audit loopback routes.\n---\nRun cargo test --locked with NIM_1=nvapi-super-secret-value-1234567890.\n",
+    )
+    .unwrap();
+
+    let state = build_test_state(vec![vault.path().to_string_lossy().to_string()]);
+    let auth = format!("Bearer {}", state.api_token);
+    let app = build_router(state.clone());
+
+    let reindex = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/skills/reindex")
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reindex.status(), StatusCode::OK);
+
+    let search = response_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/skills/search?q=Cargo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    let results = search["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+    let first = results
+        .iter()
+        .find(|r| r["name"] == "rust-gate-auditor")
+        .expect("indexed cold skill found via FTS5");
+    let skill_id = first["id"].as_str().unwrap();
+
+    // Lazy read redacts leaked secrets
+    let read_body = response_json(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/skills/read?id={skill_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(read_body["ok"], true);
+    let text = read_body["document"]["body"].as_str().unwrap();
+    assert!(text.contains("Run cargo test --locked"));
+    assert!(!text.contains("nvapi-super-secret-value-1234567890"));
+
+    // Prompt rendering endpoint
+    let render_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/prompts/render")
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": "parallel-fanout-audit",
+                        "variables": { "target": "core/src/server.rs" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(render_resp.status(), StatusCode::OK);
+    let rendered = response_json(render_resp).await;
+    assert_eq!(rendered["ok"], true);
+    assert!(rendered["rendered"]["rendered_prompt"]
+        .as_str()
+        .unwrap()
+        .contains("core/src/server.rs"));
+
+    // Hygiene run succeeds and leaves clean counts
+    let hygiene_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/hygiene/run")
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"vacuum":false,"dedup_memory":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hygiene_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn mcp_end_to_end_fanout_and_graph_human_checkpoint_resume() {
+    let state = build_test_state(vec![]);
+
+    // 1. Initialize + tools/list
+    let list_resp = handle_mcp_request(
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        &state,
+    )
+    .await;
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 14);
+
+    // 2. Parallel fanout
+    let fanout_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "lingonberry_fanout",
+                "arguments": {
+                    "prompts": ["audit auth", "audit storage", "audit mcp"],
+                    "wait_ms": 3000
+                }
+            }
+        }),
+        &state,
+    )
+    .await;
+    let fan_json: Value =
+        serde_json::from_str(fanout_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(fan_json["ok"], true);
+    assert_eq!(fan_json["runs"].as_array().unwrap().len(), 3);
+
+    // 3. Create GraphBuilder DAG with a human_checkpoint -> gate
+    let create_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "lingonberry_graph_create",
+                "arguments": {
+                    "name": "E2E Checkpoint Graph",
+                    "description": "Pause for approval then pass gate",
+                    "nodes": [
+                        { "id": "cp", "label": "Owner Approval", "kind": "human_checkpoint", "prompt": "Approve deploy?" },
+                        { "id": "gate", "label": "No-op Gate", "kind": "gate", "gate_cmd": "none" }
+                    ],
+                    "edges": [
+                        { "from": "cp", "to": "gate", "condition": "always", "max_iterations": 1 }
+                    ]
+                }
+            }
+        }),
+        &state,
+    )
+    .await;
+    let created: Value =
+        serde_json::from_str(create_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(created["ok"], true);
+    let graph_id = created["graph"]["id"].as_str().unwrap().to_string();
+
+    // 4. Start execution -> pauses at WaitingHuman checkpoint
+    let run_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "lingonberry_graph_run",
+                "arguments": { "graph_id": graph_id, "wait_ms": 3000 }
+            }
+        }),
+        &state,
+    )
+    .await;
+    let exec_paused: Value =
+        serde_json::from_str(run_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exec_paused["ok"], true);
+    assert_eq!(exec_paused["execution"]["status"], "waiting_human");
+    let exec_id = exec_paused["execution"]["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 5. Approve checkpoint -> completes downstream gate node
+    let resume_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "lingonberry_graph_run",
+                "arguments": {
+                    "graph_id": graph_id,
+                    "execution_id": exec_id,
+                    "action": "approve",
+                    "note": "Approved in E2E test",
+                    "wait_ms": 3000
+                }
+            }
+        }),
+        &state,
+    )
+    .await;
+    let exec_done: Value =
+        serde_json::from_str(resume_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(exec_done["ok"], true);
+    assert_eq!(exec_done["execution"]["status"], "completed");
+
+    // 6. Inspect via graph_status
+    let status_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "lingonberry_graph_status",
+                "arguments": { "graph_id": graph_id }
+            }
+        }),
+        &state,
+    )
+    .await;
+    let status_json: Value =
+        serde_json::from_str(status_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(status_json["ok"], true);
+    let stored = state.store.get_graph_execution(&exec_id).unwrap();
+    assert_eq!(stored.status, GraphExecutionStatus::Completed);
+}

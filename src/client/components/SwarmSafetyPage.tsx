@@ -1,6 +1,10 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Layers, Shield, Cpu, Play } from 'lucide-react';
 import type { RouterRuntimeState } from '../lib/routerClient';
+import type { GraphEdge, GraphNode } from '../../types';
+import { GraphBuilderPanel } from './GraphBuilderPanel';
+import { OrchestrationGraph } from './OrchestrationGraph';
+import { RpmKeyPoolPanel } from './RpmKeyPoolPanel';
 
 interface SwarmSafetyPageProps {
   state: RouterRuntimeState;
@@ -9,6 +13,24 @@ interface SwarmSafetyPageProps {
   onSetPressure: (level: 'normal' | 'warn' | 'critical') => Promise<void> | void;
   onTriggerEscalation: (prompt: string) => Promise<void> | void;
   onKillWorker: (pid: number) => Promise<void> | void;
+  onCreateGraph: (params: {
+    name: string;
+    description: string;
+    max_global_iterations?: number;
+    nodes: GraphNode[];
+    edges: GraphEdge[];
+  }) => Promise<void> | void;
+  onRunGraph: (graphId: string) => Promise<void> | void;
+  onResumeGraph: (
+    graphId: string,
+    executionId: string,
+    action: 'approve' | 'reject',
+    note?: string
+  ) => Promise<void> | void;
+  onCheckRpm: (provider?: string) => Promise<void> | void;
+  onSimulate429: (provider?: string) => Promise<void> | void;
+  onResetKey: (name: string) => Promise<void> | void;
+  onAdjustProviderRpm: (provider: string, nextRpm: number) => Promise<void> | void;
 }
 
 export const SwarmSafetyPage: React.FC<SwarmSafetyPageProps> = ({
@@ -18,7 +40,15 @@ export const SwarmSafetyPage: React.FC<SwarmSafetyPageProps> = ({
   onSetPressure,
   onTriggerEscalation,
   onKillWorker,
+  onCreateGraph,
+  onRunGraph,
+  onResumeGraph,
+  onCheckRpm,
+  onSimulate429,
+  onResetKey,
+  onAdjustProviderRpm,
 }) => {
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const snap = state.snapshot;
   const watchdog = snap.watchdog;
   const swarm = snap.swarm;
@@ -170,6 +200,35 @@ export const SwarmSafetyPage: React.FC<SwarmSafetyPageProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Live Caller -> Router -> Worker Topology + GraphBuilder DAG + LRU/RPM Key Pool */}
+      <OrchestrationGraph
+        workers={snap.workers}
+        workersLive={snap.workers_live}
+        sessions={snap.sessions}
+        dispatchEvents={snap.dispatch_events ?? []}
+        activeSessionId={selectedSessionId}
+        onSelectSession={setSelectedSessionId}
+      />
+
+      <GraphBuilderPanel
+        graphs={snap.graphs ?? []}
+        executions={snap.graph_executions ?? []}
+        busy={busy}
+        onCreateGraph={onCreateGraph}
+        onRunGraph={onRunGraph}
+        onResumeGraph={onResumeGraph}
+      />
+
+      <RpmKeyPoolPanel
+        workers={snap.workers}
+        rpmCheck={state.rpmCheck}
+        busy={busy}
+        onCheckRpm={onCheckRpm}
+        onSimulate429={onSimulate429}
+        onResetKey={onResetKey}
+        onAdjustProviderRpm={onAdjustProviderRpm}
+      />
 
       {/* Live Running Workers + Escalation Demo */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

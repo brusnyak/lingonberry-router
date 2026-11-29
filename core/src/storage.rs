@@ -1,6 +1,9 @@
 use crate::config::lingonberry_home;
 use crate::cron::{scan_live_cron_processes, scan_os_cron_jobs};
-use crate::types::{JobRow, LiveCronProcess, OvernightTicket, Receipt, Run, RunState, SessionStep};
+use crate::types::{
+    DispatchEvent, GraphExecutionState, GraphSpec, JobRow, LiveCronProcess, OvernightTicket,
+    Receipt, Run, RunState, SessionStep, SkillIndexEntry, TrustedWorkspace,
+};
 use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
@@ -97,8 +100,80 @@ impl SqliteStore {
                 status TEXT NOT NULL,
                 payload_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS graph_specs (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS graph_executions (
+                execution_id TEXT PRIMARY KEY,
+                graph_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS dispatch_events (
+                event_id TEXT PRIMARY KEY,
+                ts REAL NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_dispatch_events_ts ON dispatch_events(ts);
+            CREATE TABLE IF NOT EXISTS rpm_windows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key_name TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                ts REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_rpm_windows_ts ON rpm_windows(ts);
+            CREATE TABLE IF NOT EXISTS trusted_workspaces (
+                path TEXT PRIMARY KEY,
+                project_hash TEXT NOT NULL,
+                fnox_sha256 TEXT,
+                manifest_sha256 TEXT,
+                fnox_profiles_json TEXT NOT NULL,
+                trusted_at TEXT NOT NULL,
+                last_verified_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS skills_catalog (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                tags_json TEXT NOT NULL,
+                vault_path TEXT NOT NULL,
+                skill_path TEXT NOT NULL,
+                est_tokens INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS memory_hashes (
+                hash TEXT PRIMARY KEY,
+                first_seen_at REAL NOT NULL,
+                last_seen_at REAL NOT NULL,
+                file_path TEXT NOT NULL,
+                count INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS vector_index_meta (
+                id TEXT PRIMARY KEY DEFAULT 'main',
+                last_refreshed_at TEXT NOT NULL,
+                vector_count INTEGER NOT NULL DEFAULT 0,
+                provider TEXT,
+                status TEXT NOT NULL
+            );
             ",
         )?;
+        // FTS5 virtual table for zero-bloat cold skill lookup (porter + unicode61 tokenizer)
+        let _ = conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
+                id UNINDEXED,
+                name,
+                description,
+                tags,
+                tokenize='porter unicode61'
+            );",
+        );
         let has_key_name = conn
             .prepare("SELECT 1 FROM pragma_table_info('runs') WHERE name = 'key_name'")?
             .exists([])?;
@@ -498,6 +573,511 @@ impl SqliteStore {
             .collect()
     }
 
+    pub fn insert_graph(&self, graph: &GraphSpec) -> Result<()> {
+        let json = serde_json::to_string(graph)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO graph_specs (id, created_at, name, payload_json) VALUES (?1, ?2, ?3, ?4)",
+            params![graph.id, graph.created_at, graph.name, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_graph(&self, id: &str) -> Option<GraphSpec> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT payload_json FROM graph_specs WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn list_graphs(&self) -> Vec<GraphSpec> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn
+            .prepare("SELECT payload_json FROM graph_specs ORDER BY created_at DESC LIMIT 50")
+        {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten()
+            .filter_map(|json| serde_json::from_str::<GraphSpec>(&json).ok())
+            .collect()
+    }
+
+    pub fn insert_graph_execution(&self, exec: &GraphExecutionState) -> Result<()> {
+        let json = serde_json::to_string(exec)?;
+        let status_str = serde_json::to_value(&exec.status)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "pending".into());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO graph_executions (execution_id, graph_id, updated_at, status, payload_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![exec.execution_id, exec.graph_id, exec.updated_at, status_str, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_graph_execution(&self, execution_id: &str) -> Option<GraphExecutionState> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT payload_json FROM graph_executions WHERE execution_id = ?1",
+            params![execution_id],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn list_graph_executions(&self, graph_id: Option<&str>) -> Vec<GraphExecutionState> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(gid) = graph_id {
+            let mut stmt = match conn.prepare(
+                "SELECT payload_json FROM graph_executions WHERE graph_id = ?1 ORDER BY updated_at DESC LIMIT 30",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            let rows = match stmt.query_map(params![gid], |row| row.get::<_, String>(0)) {
+                Ok(r) => r,
+                Err(_) => return Vec::new(),
+            };
+            rows.flatten()
+                .filter_map(|json| serde_json::from_str::<GraphExecutionState>(&json).ok())
+                .collect()
+        } else {
+            let mut stmt = match conn.prepare(
+                "SELECT payload_json FROM graph_executions ORDER BY updated_at DESC LIMIT 30",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
+                Ok(r) => r,
+                Err(_) => return Vec::new(),
+            };
+            rows.flatten()
+                .filter_map(|json| serde_json::from_str::<GraphExecutionState>(&json).ok())
+                .collect()
+        }
+    }
+
+    pub fn insert_dispatch_event(&self, event: &DispatchEvent) -> Result<()> {
+        let json = serde_json::to_string(event)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO dispatch_events (event_id, ts, payload_json) VALUES (?1, ?2, ?3)",
+            params![event.event_id, event.ts, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_dispatch_events(&self, limit: usize) -> Vec<DispatchEvent> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT payload_json FROM dispatch_events ORDER BY ts DESC LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map(params![limit as i64], |row| row.get::<_, String>(0)) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten()
+            .filter_map(|json| serde_json::from_str::<DispatchEvent>(&json).ok())
+            .collect()
+    }
+
+    pub fn record_rpm_hit(&self, key_name: &str, provider: &str) -> Result<()> {
+        let now = now_sec();
+        let cutoff = now - 60.0;
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM rpm_windows WHERE ts < ?1", params![cutoff])?;
+        conn.execute(
+            "INSERT INTO rpm_windows (key_name, provider, ts) VALUES (?1, ?2, ?3)",
+            params![key_name, provider, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_rpm_counts(&self, provider: Option<&str>) -> BTreeMap<String, usize> {
+        let cutoff = now_sec() - 60.0;
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("DELETE FROM rpm_windows WHERE ts < ?1", params![cutoff]);
+        let mut counts = BTreeMap::new();
+        if let Some(prov) = provider.filter(|p| !p.is_empty() && *p != "all") {
+            let mut stmt = match conn.prepare(
+                "SELECT key_name, COUNT(*) FROM rpm_windows WHERE ts >= ?1 AND provider = ?2 GROUP BY key_name",
+            ) {
+                Ok(s) => s,
+                Err(_) => return counts,
+            };
+            if let Ok(rows) = stmt.query_map(params![cutoff, prov], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            }) {
+                for (k, c) in rows.flatten() {
+                    counts.insert(k, c.max(0) as usize);
+                }
+            }
+        } else {
+            let mut stmt = match conn.prepare(
+                "SELECT key_name, COUNT(*) FROM rpm_windows WHERE ts >= ?1 GROUP BY key_name",
+            ) {
+                Ok(s) => s,
+                Err(_) => return counts,
+            };
+            if let Ok(rows) = stmt.query_map(params![cutoff], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            }) {
+                for (k, c) in rows.flatten() {
+                    counts.insert(k, c.max(0) as usize);
+                }
+            }
+        }
+        counts
+    }
+
+    pub fn upsert_trusted_workspace(&self, ws: &TrustedWorkspace) -> Result<()> {
+        let json = serde_json::to_string(ws)?;
+        let profiles_json = serde_json::to_string(&ws.fnox_profiles)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO trusted_workspaces
+                (path, project_hash, fnox_sha256, manifest_sha256, fnox_profiles_json, trusted_at, last_verified_at, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                ws.path,
+                ws.project_hash,
+                ws.fnox_sha256,
+                ws.manifest_sha256,
+                profiles_json,
+                ws.trusted_at,
+                ws.last_verified_at,
+                json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_trusted_workspace(&self, path: &str) -> Option<TrustedWorkspace> {
+        let conn = self.conn.lock().unwrap();
+        let json: String = conn
+            .query_row(
+                "SELECT payload_json FROM trusted_workspaces WHERE path = ?1",
+                params![path],
+                |row| row.get(0),
+            )
+            .ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
+    pub fn list_trusted_workspaces(&self) -> Vec<TrustedWorkspace> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn
+            .prepare("SELECT payload_json FROM trusted_workspaces ORDER BY trusted_at DESC")
+        {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .map(|rows| {
+                rows.flatten()
+                    .filter_map(|j| serde_json::from_str::<TrustedWorkspace>(&j).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn remove_trusted_workspace(&self, path: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM trusted_workspaces WHERE path = ?1",
+            params![path],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    pub fn replace_skills_catalog(&self, entries: &[SkillIndexEntry]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM skills_catalog", [])?;
+        let has_fts = tx.execute("DELETE FROM skills_fts", []).is_ok();
+        for entry in entries {
+            let tags_json = serde_json::to_string(&entry.tags)?;
+            let payload_json = serde_json::to_string(entry)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO skills_catalog
+                    (id, name, description, tags_json, vault_path, skill_path, est_tokens, sha256, source_kind, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    entry.id,
+                    entry.name,
+                    entry.description,
+                    tags_json,
+                    entry.vault_path,
+                    entry.skill_path,
+                    entry.est_tokens as i64,
+                    entry.sha256,
+                    entry.source_kind,
+                    payload_json,
+                ],
+            )?;
+            if has_fts {
+                let tags_text = entry.tags.join(" ");
+                let _ = tx.execute(
+                    "INSERT INTO skills_fts (id, name, description, tags) VALUES (?1, ?2, ?3, ?4)",
+                    params![entry.id, entry.name, entry.description, tags_text],
+                );
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn count_skills(&self) -> usize {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM skills_catalog", [], |r| r.get::<_, i64>(0))
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0)
+    }
+
+    pub fn get_skill_by_id_or_name(&self, id_or_name: &str) -> Option<SkillIndexEntry> {
+        let conn = self.conn.lock().unwrap();
+        let json: String = conn
+            .query_row(
+                "SELECT payload_json FROM skills_catalog WHERE id = ?1 OR name = ?1 LIMIT 1",
+                params![id_or_name],
+                |row| row.get(0),
+            )
+            .ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
+    pub fn search_skills_fts(&self, query: &str, limit: usize) -> Vec<SkillIndexEntry> {
+        let cap = limit.clamp(1, 50);
+        let conn = self.conn.lock().unwrap();
+        let sanitized_terms: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .map(str::trim)
+            .filter(|t| t.len() >= 2)
+            .map(|t| format!("\"{}\"*", t.replace('"', "")))
+            .collect();
+
+        if sanitized_terms.is_empty() {
+            let mut stmt = match conn.prepare(
+                "SELECT payload_json FROM skills_catalog ORDER BY name ASC LIMIT ?1",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            return stmt
+                .query_map(params![cap as i64], |r| r.get::<_, String>(0))
+                .map(|rows| {
+                    rows.flatten()
+                        .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+
+        let match_expr = sanitized_terms.join(" OR ");
+        let fts_sql = "SELECT c.payload_json, -bm25(skills_fts, 3.0, 1.0, 2.0) AS rank_score
+            FROM skills_fts f
+            JOIN skills_catalog c ON c.id = f.id
+            WHERE skills_fts MATCH ?1
+            ORDER BY rank_score DESC
+            LIMIT ?2";
+        if let Ok(mut stmt) = conn.prepare(fts_sql) {
+            if let Ok(rows) = stmt.query_map(params![match_expr, cap as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            }) {
+                let mut results = Vec::new();
+                for (json, score) in rows.flatten() {
+                    if let Ok(mut entry) = serde_json::from_str::<SkillIndexEntry>(&json) {
+                        entry.score = score.max(0.01);
+                        results.push(entry);
+                    }
+                }
+                if !results.is_empty() {
+                    return results;
+                }
+            }
+        }
+
+        // Fallback lexical scan if FTS5 returned 0 hits or isn't compiled
+        let needle_tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| s.len() >= 2)
+            .collect();
+        let mut stmt = match conn.prepare("SELECT payload_json FROM skills_catalog") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let mut scored: Vec<SkillIndexEntry> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map(|rows| {
+                rows.flatten()
+                    .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
+                    .filter_map(|mut entry| {
+                        let hay = format!(
+                            "{} {} {}",
+                            entry.name.to_ascii_lowercase(),
+                            entry.description.to_ascii_lowercase(),
+                            entry.tags.join(" ").to_ascii_lowercase()
+                        );
+                        let hits = needle_tokens
+                            .iter()
+                            .filter(|tok| hay.contains(tok.as_str()))
+                            .count();
+                        if hits == 0 {
+                            None
+                        } else {
+                            entry.score = hits as f64;
+                            Some(entry)
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        scored.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        scored.truncate(cap);
+        scored
+    }
+
+    pub fn check_and_record_memory_hash(
+        &self,
+        hash: &str,
+        file_path: &str,
+        window_secs: f64,
+    ) -> bool {
+        let now = now_sec();
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<(f64, i64)> = conn
+            .query_row(
+                "SELECT last_seen_at, count FROM memory_hashes WHERE hash = ?1",
+                params![hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        if let Some((last_seen, count)) = existing {
+            if now - last_seen < window_secs {
+                let _ = conn.execute(
+                    "UPDATE memory_hashes SET last_seen_at = ?2, count = ?3 WHERE hash = ?1",
+                    params![hash, now, count + 1],
+                );
+                return false; // Duplicate within dedup window
+            }
+            let _ = conn.execute(
+                "UPDATE memory_hashes SET last_seen_at = ?2, count = ?3 WHERE hash = ?1",
+                params![hash, now, count + 1],
+            );
+            return true;
+        }
+        let _ = conn.execute(
+            "INSERT INTO memory_hashes (hash, first_seen_at, last_seen_at, file_path, count)
+             VALUES (?1, ?2, ?2, ?3, 1)",
+            params![hash, now, file_path],
+        );
+        true
+    }
+
+    pub fn count_memory_hashes(&self) -> usize {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM memory_hashes", [], |r| r.get::<_, i64>(0))
+            .map(|n| n.max(0) as usize)
+            .unwrap_or(0)
+    }
+
+    pub fn has_active_runs(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM runs WHERE state IN ('running', 'leased')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    pub fn vector_index_status(&self) -> String {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT status, last_refreshed_at FROM vector_index_meta WHERE id = 'main'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .map(|(st, ts)| format!("{st} ({ts})"))
+        .unwrap_or_else(|_| "missing".to_string())
+    }
+
+    pub fn hygiene_retention_tx(
+        &self,
+        retention_days: u64,
+        vacuum: bool,
+    ) -> Result<(bool, usize, usize, usize, usize, bool)> {
+        let mut conn = self.conn.lock().unwrap();
+        let active: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM runs WHERE state IN ('running', 'leased')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if active > 0 {
+            return Ok((true, 0, 0, 0, 0, false));
+        }
+
+        let cutoff_expr = format!("-{} days", retention_days.max(1));
+        let specs_cutoff = format!("-{} days", (retention_days * 3).max(90));
+        let tx = conn.transaction()?;
+        let deleted_runs = tx.execute(
+            "DELETE FROM runs WHERE datetime(created_at) < datetime('now', ?1)",
+            params![cutoff_expr],
+        )?;
+        let deleted_receipts = tx.execute(
+            "DELETE FROM receipts WHERE datetime(created_at) < datetime('now', ?1)",
+            params![cutoff_expr],
+        )?;
+        let deleted_tickets = tx.execute(
+            "DELETE FROM overnight_tickets WHERE datetime(created_at) < datetime('now', ?1)",
+            params![cutoff_expr],
+        )?;
+        let deleted_specs = tx.execute(
+            "DELETE FROM kiro_specs WHERE datetime(created_at) < datetime('now', ?1)",
+            params![specs_cutoff],
+        )?;
+        tx.commit()?;
+
+        let mut did_vacuum = false;
+        if vacuum {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;");
+            did_vacuum = true;
+        }
+        Ok((
+            false,
+            deleted_runs,
+            deleted_receipts,
+            deleted_tickets,
+            deleted_specs,
+            did_vacuum,
+        ))
+    }
+
     pub fn rescan_host_jobs(&self) -> Vec<JobRow> {
         let scanned = scan_os_cron_jobs();
         let mut guard = self.jobs.lock().unwrap();
@@ -778,5 +1358,31 @@ mod tests {
         let due = store.tick_jobs(10);
         assert!(!due.iter().any(|j| j.name == "com.apple.host-job"));
         assert!(store.toggle_job("com.apple.host-job").is_none());
+    }
+
+    #[test]
+    fn rpm_window_and_dispatch_events_persist() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.record_rpm_hit("NIM_1", "nim").unwrap();
+        store.record_rpm_hit("NIM_1", "nim").unwrap();
+        let counts = store.recent_rpm_counts(Some("nim"));
+        assert_eq!(counts.get("NIM_1").copied(), Some(2));
+        store
+            .insert_dispatch_event(&DispatchEvent {
+                event_id: "ev-1".into(),
+                ts: 123.0,
+                caller: "claude".into(),
+                router: "lingonberry".into(),
+                worker: "pi:NIM_1".into(),
+                key_name: Some("NIM_1".into()),
+                provider: Some("nim".into()),
+                graph_id: Some("g-1".into()),
+                run_id: Some("r-1".into()),
+                node_id: Some("n-1".into()),
+                status: "dispatched".into(),
+                sandbox_tier: Some("seatbelt".into()),
+            })
+            .unwrap();
+        assert_eq!(store.list_dispatch_events(10).len(), 1);
     }
 }
