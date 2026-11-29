@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_STORE_PATHS: &[&str] = &[
     ".local/share/opencode/auth.json",
     ".config/opencode/opencode.json",
-    ".pi/agent/auth.json",
-    ".pi/agent/models.json",
+    // Not ~/.pi/agent: Lingonberry writes its own loopback token there, and scanning it
+    // would send that token to providers as if it were their API key.
     ".codex/auth.json",
     ".config/kilo/config.json",
     ".local/share/kilo/auth.json",
@@ -263,6 +263,15 @@ mod tests {
         assert!(keys.iter().any(|k| k.provider == "nim" && k.name == "nvidia.key"));
         assert!(!keys.iter().any(|k| k.name.starts_with("tokens")), "oauth leaked");
         assert!(!keys.iter().any(|k| k.name == "EMPTY_API_KEY"));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn never_offers_the_routers_own_pi_token_as_a_provider_key() {
+        let home = tmp("pi-self");
+        fs::create_dir_all(home.join(".pi/agent")).unwrap();
+        fs::write(home.join(".pi/agent/auth.json"), r#"{"google":{"type":"api_key","key":"LOOPBACK-TOKEN-123456"}}"#).unwrap();
+        assert!(scan_stores(&home).is_empty());
         let _ = fs::remove_dir_all(&home);
     }
 

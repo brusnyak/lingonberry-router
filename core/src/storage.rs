@@ -55,12 +55,29 @@ impl SqliteStore {
                 gate TEXT,
                 state TEXT NOT NULL,
                 pid INTEGER,
+                os_pid INTEGER,
                 elapsed_ms INTEGER,
                 gate_passed INTEGER,
+                gate_status TEXT,
                 error TEXT,
                 output TEXT,
                 task_class TEXT,
                 receipt_id TEXT,
+                parent_run_id TEXT,
+                host TEXT,
+                target TEXT,
+                cost_tier TEXT,
+                worktree_path TEXT,
+                sandbox_tier TEXT,
+                complexity_tier TEXT,
+                budget_approved INTEGER,
+                failover_from TEXT,
+                escalation_from TEXT,
+                spec_id TEXT,
+                fanout_group TEXT,
+                artifact_files TEXT,
+                tokens_in INTEGER,
+                tokens_out INTEGER,
                 payload_json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS receipts (
@@ -87,6 +104,31 @@ impl SqliteStore {
             .exists([])?;
         if !has_key_name {
             conn.execute_batch("ALTER TABLE runs ADD COLUMN key_name TEXT;")?;
+        }
+
+        let new_columns: &[&str] = &[
+            "os_pid", "gate_status", "parent_run_id", "host", "target",
+            "artifact_files", "tokens_in", "tokens_out", "cost_tier", "worktree_path",
+            "sandbox_tier", "complexity_tier", "budget_approved", "failover_from",
+            "escalation_from", "spec_id", "fanout_group",
+        ];
+        for col in new_columns {
+            let has = conn
+                .prepare(&format!("SELECT 1 FROM pragma_table_info('runs') WHERE name = '{col}'"))?
+                .exists([])?;
+            if !has {
+                let col_def = match *col {
+                    "os_pid" | "gate_status" | "parent_run_id" | "host" | "target" | "artifact_files" => "TEXT",
+                    "tokens_in" | "tokens_out" | "budget_approved" => "INTEGER",
+                    _ => "TEXT",
+                };
+                // Another process may add the column between the check and this statement.
+                if let Err(e) = conn.execute_batch(&format!("ALTER TABLE runs ADD COLUMN {col} {col_def};")) {
+                    if !e.to_string().contains("duplicate column name") {
+                        return Err(e.into());
+                    }
+                }
+            }
         }
 
         let now = now_sec();
@@ -134,9 +176,14 @@ impl SqliteStore {
         conn.execute(
             "INSERT OR REPLACE INTO runs (
                 id, created_at, worker, caller, key_name, model, provider,
-                prompt, gate, state, pid, elapsed_ms, gate_passed, error,
-                output, task_class, receipt_id, payload_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                prompt, gate, state, pid, os_pid, elapsed_ms, gate_passed, gate_status,
+                error, output, task_class, receipt_id, parent_run_id, host, target,
+                cost_tier, worktree_path, sandbox_tier, complexity_tier, budget_approved,
+                failover_from, escalation_from, spec_id, fanout_group, artifact_files,
+                tokens_in, tokens_out, payload_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
+                ?31, ?32, ?33, ?34, ?35)",
             params![
                 run.id,
                 run.created_at,
@@ -149,12 +196,29 @@ impl SqliteStore {
                 run.gate,
                 run.state.as_str(),
                 run.pid.map(i64::from),
+                run.os_pid.map(i64::from),
                 run.elapsed_ms.map(|v| v as i64),
                 run.gate_passed.map(i64::from),
+                run.gate_status,
                 run.error,
                 run.output,
                 run.task_class,
                 run.receipt_id,
+                run.parent_run_id,
+                run.host,
+                run.target,
+                run.cost_tier,
+                run.worktree_path,
+                run.sandbox_tier,
+                run.complexity_tier,
+                run.budget_approved.map(i64::from),
+                run.failover_from,
+                run.escalation_from,
+                run.spec_id,
+                run.fanout_group,
+                serde_json::to_string(&run.artifact_files).ok(),
+                run.tokens_in.map(|v| v as i64),
+                run.tokens_out.map(|v| v as i64),
                 json
             ],
         )?;
@@ -186,6 +250,28 @@ impl SqliteStore {
         rows.flatten()
             .filter_map(|json| serde_json::from_str::<Run>(&json).ok())
             .collect()
+    }
+
+    /// The candidate key used longest ago (never used wins). Each CLI `run` starts with an
+    /// empty in-memory pool, so rotation has to come from the shared database.
+    pub fn least_recent_key(&self, keys: &[String]) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        keys.iter()
+            .min_by_key(|k| {
+                let last: Option<String> = conn
+                    .query_row("SELECT MAX(created_at) FROM runs WHERE key_name = ?1", params![k], |r| r.get(0))
+                    .unwrap_or(None);
+                (last.unwrap_or_default(), (*k).clone())
+            })
+            .cloned()
+    }
+
+    /// Used when the proxy, not the run, chooses keys.
+    pub fn clear_run_key(&self, id: &str) {
+        if let Some(mut run) = self.get_run(id) {
+            run.key_name = None;
+            let _ = self.insert_run(&run);
+        }
     }
 
     pub fn append_step(&self, id: &str, step: SessionStep) {
@@ -286,6 +372,20 @@ impl SqliteStore {
 
     pub fn insert_receipt(&self, receipt: &Receipt) -> Result<()> {
         let json = serde_json::to_string(receipt)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO receipts (receipt_id, created_at, payload_json) VALUES (?1, ?2, ?3)",
+            params![receipt.receipt_id, receipt.created_at, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_receipt(&self, receipt_id: &str, f: impl FnOnce(&mut Receipt)) -> Result<()> {
+        let mut receipt = self
+            .get_receipt(receipt_id)
+            .ok_or_else(|| anyhow::anyhow!("receipt {receipt_id} not found"))?;
+        f(&mut receipt);
+        let json = serde_json::to_string(&receipt)?;
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO receipts (receipt_id, created_at, payload_json) VALUES (?1, ?2, ?3)",
@@ -571,6 +671,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn least_recent_key_rotates_by_database_history() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let keys = vec!["NIM_1".to_string(), "NIM_2".to_string()];
+        assert_eq!(store.least_recent_key(&keys).as_deref(), Some("NIM_1"));
+        store.conn.lock().unwrap().execute(
+            "INSERT INTO runs (id, created_at, worker, key_name, prompt, state, payload_json) VALUES ('a','2026-01-01T00:00:00Z','pi:nim','NIM_1','p','done','{}')",
+            [],
+        ).unwrap();
+        assert_eq!(store.least_recent_key(&keys).as_deref(), Some("NIM_2"));
+    }
+
+    #[test]
     fn sqlite_roundtrips_run_and_steps() {
         let store = SqliteStore::open_in_memory().unwrap();
         let run = Run {
@@ -606,6 +718,10 @@ mod tests {
             spec_id: None,
             tokens_in: None,
             tokens_out: None,
+            artifact_files: Default::default(),
+            host: None,
+            parent_run_id: None,
+            target: None,
         };
         store.insert_run(&run).unwrap();
         store.append_step(

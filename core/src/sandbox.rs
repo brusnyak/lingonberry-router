@@ -81,15 +81,17 @@ pub fn probe_sandbox_health() -> SandboxHealth {
 
 /// Builds a strict macOS Seatbelt SBPL profile confining file writes strictly to `worktree_path`
 /// and scratch `/tmp`, while denying reads across SSH/cloud/Keychain/token directories.
-pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path) -> String {
+pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only: bool) -> String {
     let home_s = home.to_string_lossy().replace('"', "\\\"");
     let wt_s = worktree_path.to_string_lossy().replace('"', "\\\"");
-    format!(
+    let mut profile = format!(
         r#"(version 1)
 (allow default)
 (deny file-write* (subpath "/"))
 (allow file-write*
   (subpath "{wt_s}")
+  (subpath "{home_s}/.pi/agent/sessions")
+  (subpath "{home_s}/.pi/agent")
   (subpath "/private/tmp")
   (subpath "/tmp")
   (subpath "/var/folders")
@@ -103,13 +105,21 @@ pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path) -> String
   (literal "{home_s}/.env")
   (literal "{home_s}/.lingonberry/api.token"))
 "#
-    )
+    );
+    if read_only {
+        // SBPL: the last matching rule wins. The worktree may live under /tmp or /var/folders
+        // which are allowed above, so deny writes to it explicitly after all allow rules.
+        profile.push_str(&format!("(deny file-write* (subpath \"{wt_s}\"))\n"));
+    }
+    profile
 }
 
-pub fn write_seatbelt_profile(run_id: &str, home: &Path, worktree_path: &Path) -> Option<(PathBuf, String)> {
+pub fn write_seatbelt_profile(run_id: &str, home: &Path, worktree_path: &Path, read_only: bool) -> Option<(PathBuf, String)> {
     let dir = lingonberry_home().join("sandboxes");
     fs::create_dir_all(&dir).ok()?;
-    let sbpl = build_macos_seatbelt_profile(home, worktree_path);
+    // Seatbelt matches resolved paths; /var and /tmp are symlinks on macOS.
+    let resolved = worktree_path.canonicalize().unwrap_or_else(|_| worktree_path.to_path_buf());
+    let sbpl = build_macos_seatbelt_profile(home, &resolved, read_only);
     let mut hasher = Sha256::new();
     hasher.update(sbpl.as_bytes());
     let hash = format!("{:x}", hasher.finalize())[..12].to_string();
@@ -185,11 +195,36 @@ mod tests {
         let sbpl = build_macos_seatbelt_profile(
             Path::new("/Users/alice"),
             Path::new("/Users/alice/.lingonberry/worktrees/wt-1"),
+            false,
         );
         assert!(sbpl.contains("(deny file-write* (subpath \"/\"))"));
         assert!(sbpl.contains("/Users/alice/.lingonberry/worktrees/wt-1"));
         assert!(sbpl.contains("/Users/alice/.ssh"));
         assert!(sbpl.contains("/Users/alice/.lingonberry/api.token"));
+    }
+
+    #[test]
+    fn seatbelt_lets_pi_write_sessions_but_not_its_config() {
+        let p = build_macos_seatbelt_profile(Path::new("/Users/u"), Path::new("/tmp/wt"), false);
+        assert!(p.contains("(subpath \"/Users/u/.pi/agent/sessions\")"));
+        assert!(!p.contains("(subpath \"/Users/u/.pi\")"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_only_profile_blocks_writes_in_the_worktree() {
+        let wt = std::env::temp_dir().join(format!("lb-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&wt).unwrap();
+        let wt = wt.canonicalize().unwrap();
+        let touch = |read_only: bool, name: &str| {
+            let profile = wt.with_extension(name);
+            std::fs::write(&profile, build_macos_seatbelt_profile(Path::new("/Users/u"), &wt, read_only)).unwrap();
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .arg("-f").arg(&profile).arg("/usr/bin/touch").arg(wt.join(name))
+                .status().unwrap().success()
+        };
+        assert!(touch(false, "rw"), "writable run must write");
+        assert!(!touch(true, "ro"), "read-only run must not write");
     }
 
     #[test]

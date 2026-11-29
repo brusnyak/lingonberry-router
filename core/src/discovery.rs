@@ -131,6 +131,51 @@ pub fn known_provider(id: &str) -> Option<(&'static str, Option<&'static str>, O
     }
 }
 
+/// Names from the `fnox list` table. The first column is the key name; values are never listed.
+fn parse_fnox_list(table: &str) -> Vec<String> {
+    table
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter(|n| *n != "Key" && is_env_name(n))
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_env_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Runs the optional `fnox` secret manager from the home directory, so a project's
+/// `fnox.toml` cannot redirect a lookup. The menu bar app has a minimal PATH.
+fn fnox_output(args: &[&str]) -> Option<String> {
+    let bin = which::which("fnox")
+        .ok()
+        .or_else(|| Some(PathBuf::from("/opt/homebrew/bin/fnox")).filter(|p| p.exists()))?;
+    let out = std::process::Command::new(bin)
+        .args(args)
+        .current_dir(dirs::home_dir()?)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Values fetched from fnox by this process, kept in memory only so output can be redacted.
+static FNOX_RESOLVED: std::sync::Mutex<BTreeMap<String, String>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn resolve_fnox_value(name: &str) -> Option<String> {
+    if !is_env_name(name) {
+        return None;
+    }
+    let value = fnox_output(&["get", name])?.trim().to_string();
+    if value.is_empty() {
+        return None;
+    }
+    FNOX_RESOLVED.lock().unwrap().insert(name.to_string(), value.clone());
+    Some(value)
+}
+
 pub fn env_files(home: &Path) -> Vec<PathBuf> {
     vec![
         home.join(".env"),
@@ -172,22 +217,47 @@ pub fn resolve_key_value(slot: &str) -> Option<String> {
             }
         }
     }
-    None
+    resolve_fnox_value(slot)
+}
+
+fn looks_secret(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|h| upper.contains(h)) || upper.starts_with("NIM")
+}
+
+fn parse_env_line(raw: &str) -> Option<(&str, &str)> {
+    let line = raw.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (k, v) = line.split_once('=')?;
+    let name = k.trim().strip_prefix("export ").unwrap_or(k.trim()).trim();
+    Some((name, v.trim().trim_matches('"').trim_matches('\'')))
+}
+
+fn redact_env_text(out: &mut String, content: &str) {
+    for (name, val) in content.lines().filter_map(parse_env_line) {
+        if val.len() >= 8 && looks_secret(name) && out.contains(val) {
+            *out = out.replace(val, &format!("[REDACTED:{name}]"));
+        }
+    }
 }
 
 pub fn redact_secrets(text: &str) -> String {
     let mut out = text.to_string();
     for (k, v) in std::env::vars() {
-        let upper = k.to_ascii_uppercase();
-        if v.len() >= 8
-            && (upper.contains("KEY")
-                || upper.contains("TOKEN")
-                || upper.contains("SECRET")
-                || upper.contains("PASSWORD")
-                || upper.starts_with("NIM"))
-            && out.contains(&v)
-        {
+        if v.len() >= 8 && looks_secret(&k) && out.contains(&v) {
             out = out.replace(&v, &format!("[REDACTED:{k}]"));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        for content in env_files(&home).iter().filter_map(|f| fs::read_to_string(f).ok()) {
+            redact_env_text(&mut out, &content);
+        }
+    }
+    for (name, val) in FNOX_RESOLVED.lock().unwrap().iter() {
+        if val.len() >= 8 {
+            out = out.replace(val.as_str(), &format!("[REDACTED:{name}]"));
         }
     }
     for meta in load_keychain_index() {
@@ -246,6 +316,10 @@ pub fn scan_discovery() -> DiscoveryData {
         if !val.trim().is_empty() {
             take(&name, &mut keys);
         }
+    }
+
+    for name in fnox_output(&["--no-color", "list"]).iter().flat_map(|t| parse_fnox_list(t)) {
+        take(&name, &mut keys);
     }
 
     // macOS Keychain-managed slots (non-secret index only)
@@ -451,6 +525,10 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
             write_access: true,
             path: pi_agent.and_then(|a| a.path.clone()),
             cost_tier: tier,
+            is_remote: false,
+            ssh_host: None,
+            tunnel_port: None,
+            capabilities: Vec::new(),
         });
     }
 
@@ -469,10 +547,33 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
             write_access: WRITE_AGENTS.contains(&agent.id.as_str()),
             path: agent.path.clone(),
             cost_tier: KeyCostTier::Local,
+            is_remote: false,
+            ssh_host: None,
+            tunnel_port: None,
+            capabilities: Vec::new(),
         });
     }
 
     out
+}
+
+/// Models offered to `pi` per provider: the configured default, plus the NIM Nemotron pool.
+fn pi_models(provider: &str, default_model: &str) -> Vec<String> {
+    let mut models = vec![default_model.to_string()];
+    if provider == "nim" {
+        for m in [
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "nvidia/nemotron-3.5-bolt-e4b",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        ] {
+            if m != default_model {
+                models.push(m.to_string());
+            }
+        }
+    }
+    models
 }
 
 /// Configures `pi-rust` safely: instead of writing raw provider API keys into `~/.pi/agent/auth.json`
@@ -517,10 +618,10 @@ pub fn configure_pi_rust(home: &Path, disc: &DiscoveryData) -> Result<(), Box<dy
                 "baseUrl": proxy_base,
                 "api": "openai-completions",
                 "apiKey": local_token,
-                "models": [{
-                    "id": model_id,
-                    "name": model_id,
-                }],
+                "models": pi_models(prov, &model_id)
+                    .iter()
+                    .map(|id| serde_json::json!({"id": id, "name": id}))
+                    .collect::<Vec<_>>(),
             }),
         );
     }
@@ -613,6 +714,21 @@ mod tests {
         assert_eq!(provider_for_env("FOO_API_KEY").as_deref(), Some("foo"));
         assert_eq!(provider_for_env("NIMBUS_TOKEN"), None);
         assert_eq!(provider_for_env("PATH"), None);
+    }
+
+    #[test]
+    fn fnox_table_yields_names_only() {
+        let table = " Key            Type                 Provider Key  Description \n NIM_1          provider (keychain)  NIM_1 \n GROQ_API_KEY   provider (keychain)  GROQ_API_KEY \n";
+        assert_eq!(super::parse_fnox_list(table), vec!["NIM_1", "GROQ_API_KEY"]);
+        assert!(!super::is_env_name("--help"));
+    }
+
+    #[test]
+    fn env_file_keys_are_redacted() {
+        let file = "# c\nexport NIM_9=\"nvapi-FILE-ONLY-VALUE\"\nPLAIN_NAME=keep-this-value\n";
+        let mut out = "a nvapi-FILE-ONLY-VALUE b keep-this-value".to_string();
+        super::redact_env_text(&mut out, file);
+        assert_eq!(out, "a [REDACTED:NIM_9] b keep-this-value");
     }
 
     #[test]

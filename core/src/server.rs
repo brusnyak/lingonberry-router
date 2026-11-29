@@ -30,9 +30,9 @@ use crate::spec_engine::{
 use crate::storage::SqliteStore;
 use crate::swarm::SwarmCoordinator;
 use crate::types::{
-    DiscoveryData, JobRow, KeyCostTier, KeychainSlotMeta, LiveWorker, OvernightSummary,
-    OvernightTicket, Overview, RouterState, Run, RunState, SelfConfigPlan, SessionRow, SessionStep,
-    Snapshot, SystemInfo, TelemetryPoint,
+    DiscoveryData, GateResultArtifact, JobRow, KeyCostTier, KeychainSlotMeta, LiveWorker,
+    OvernightSummary, OvernightTicket, Overview, RouterState, Run, RunState, SelfConfigPlan,
+    SessionRow, SessionStep, Snapshot, SystemInfo, TelemetryPoint,
 };
 use crate::watchdog::{safe_worker_env_limits, HostWatchdog};
 use axum::extract::{Path as AxumPath, State};
@@ -53,6 +53,51 @@ use tokio::process::Command as TokioCommand;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+/// Derive a caller identifier from the parent process name.
+/// Returns a lowercase, sanitized name like "claude", "codex", "omp", etc.
+fn derive_caller_from_parent() -> String {
+    let cell = SAMPLER.get_or_init(|| std::sync::Mutex::new(System::new()));
+    let mut sys = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let kind = sysinfo::ProcessRefreshKind::new();
+    let mut pid = sysinfo::Pid::from_u32(std::process::id());
+    // Walk up past shells and wrappers to the first agent or app that started this run.
+    for depth in 0..12 {
+        sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]), true, kind);
+        let Some(process) = sys.process(pid) else { break };
+        if depth > 0 {
+            if let Some(caller) = caller_from_name(&process.name().to_string_lossy()) {
+                return caller;
+            }
+        }
+        let Some(parent) = process.parent() else { break };
+        pid = parent;
+    }
+    "terminal".to_string()
+}
+
+/// Maps a process name to a caller id; `None` for shells and wrappers that say nothing.
+fn caller_from_name(raw: &str) -> Option<String> {
+    let name: String = raw
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let name = name.trim_matches('-');
+    for agent in ["claude", "codex", "opencode", "kilo", "omp", "hermes"] {
+        if name == agent || name.starts_with(&format!("{agent}-")) {
+            return Some(agent.to_string());
+        }
+    }
+    if name.contains("lingonberry-tray") || name.contains("lingonberrybar") {
+        return Some("menubar".to_string());
+    }
+    const SILENT: &[&str] = &["zsh", "bash", "sh", "fish", "dash", "login", "env", "timeout", "sudo", "launchd", "tmux"];
+    if name.is_empty() || SILENT.contains(&name) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DispatchOptions {
     pub prompt: String,
@@ -70,6 +115,7 @@ pub struct DispatchOptions {
     pub path_globs: Option<Vec<String>>,
     pub sandbox_tier: Option<String>,
     pub spec_id: Option<String>,
+    pub parent_run_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -91,6 +137,8 @@ pub struct AppState {
     pub execution: ExecutionMode,
     /// Per-user loopback bearer token required on all mutating and proxy routes.
     pub api_token: String,
+    /// Per-process token that only authorizes the `/v1/*` proxy. Safe to hand to sandboxes.
+    pub proxy_token: String,
     /// Host RAM / APFS disk / RPM & subscription burst watchdog.
     pub watchdog: HostWatchdog,
     /// 50-agent swarm semaphore, non-overlapping file lease locks, and serial merge queue.
@@ -148,6 +196,7 @@ impl AppState {
             shutdown_tx: Arc::new(Mutex::new(None)),
             load_throttled: Arc::new(AtomicBool::new(false)),
             api_token,
+            proxy_token: format!("lbp-{}", uuid::Uuid::new_v4().simple()),
             watchdog: HostWatchdog::new(6),
             swarm: SwarmCoordinator::new(6),
         }
@@ -264,6 +313,7 @@ impl AppState {
                     caller: r.caller,
                     key: r.key_name,
                     model: r.model,
+                    provider: r.provider,
                     state: r.state.as_str().to_string(),
                     duration_s,
                     reason: r.error,
@@ -427,6 +477,7 @@ pub struct RunBody {
     pub path_globs: Option<Vec<String>>,
     pub sandbox_tier: Option<String>,
     pub spec_id: Option<String>,
+    pub parent_run_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -451,6 +502,7 @@ pub struct FanoutBody {
     pub caller: Option<String>,
     pub worktree: Option<bool>,
     pub approve: Option<bool>,
+    pub parent_run_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -518,7 +570,8 @@ fn local_proxy_listening(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(60)).is_ok()
 }
 
-pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
+pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
+    let _ = opts.caller.get_or_insert_with(derive_caller_from_parent);
     let cfg = state.config.lock().unwrap().clone();
     let paid_allowed = opts.allow_paid || !cfg.paid_keys_require_approval;
     let simulate_env = std::env::var("LINGONBERRY_SIMULATE").ok().as_deref() == Some("1");
@@ -529,7 +582,7 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
 
     let effective_worktree = opts.use_worktree && !opts.read_only;
     let discovery = state.discovery.lock().unwrap().clone();
-    let receipt = route_prompt_with_budget(
+    let mut receipt = route_prompt_with_budget(
         &opts.prompt,
         &opts.phase,
         opts.caller.as_deref(),
@@ -539,7 +592,20 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
         opts.allow_keys,
         paid_allowed,
     );
-    let _ = state.store.insert_receipt(&receipt);
+    // Enrich receipt with dispatch-time traceability: where (host, target), dependencies
+    // (parent_run_id, fanout_group), and who (pid placeholder filled below).
+    receipt.location.host = crate::agents::hostname();
+    receipt.location.target = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()));
+    receipt.location.worktree_path = if effective_worktree {
+        receipt.location.target.clone()
+    } else {
+        None
+    };
+    receipt.dependencies.parent_run_id = opts.parent_run_id.clone();
+    receipt.dependencies.fanout_group = opts.fanout_group.clone();
+    state.store.insert_receipt(&receipt);
 
     let cooked = receipt
         .cooked
@@ -605,7 +671,7 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
                     title: "Prompt received".into(),
                     detail: format!(
                         "{} · {}",
-                        opts.caller.as_deref().unwrap_or("shell"),
+                        opts.caller.as_deref().unwrap(),
                         opts.prompt
                     ),
                     tone: "info".into(),
@@ -624,6 +690,12 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
             sandbox_tier: selected_sandbox_label.clone(),
             complexity_tier: Some(complexity_tier.clone()),
             spec_id: opts.spec_id.clone(),
+            parent_run_id: opts.parent_run_id.clone(),
+            host: crate::agents::hostname(),
+            target: std::env::current_dir()
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string())),
+            artifact_files: Vec::new(),
             tokens_in: None,
             tokens_out: None,
         };
@@ -746,7 +818,7 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
             title: "Prompt received".into(),
             detail: format!(
                 "{} · {}",
-                opts.caller.as_deref().unwrap_or("shell"),
+                opts.caller.as_deref().unwrap(),
                 opts.prompt
             ),
             tone: "info".into(),
@@ -780,6 +852,15 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
         );
     };
 
+    // `run --model` / `fanout --model` pins the model for key-backed pi workers.
+    if worker.agent == "pi" {
+        if let Ok(m) = std::env::var("ROUTER_MODEL") {
+            if !m.is_empty() {
+                worker.model = Some(m);
+            }
+        }
+    }
+
     if !paid_allowed && worker.cost_tier == KeyCostTier::MeteredPaid {
         return make_rejected_run(
             worker.id.clone(),
@@ -809,9 +890,29 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
     let mut guard: Option<LeaseGuard> = None;
     let mut failover_from: Option<String> = None;
     if worker.key_name.is_some() || worker.agent == "pi" {
+        // Unless the caller pinned a specific key (`pi:<KEY>`), prefer the least
+        // recently used key of this provider so leases spread across the pool
+        // instead of always landing on the first key in a fresh process.
+        let pinned = worker
+            .key_name
+            .as_ref()
+            .map(|k| worker.id == format!("pi:{k}"))
+            .unwrap_or(false);
+        let preferred: Option<String> = if pinned {
+            worker.key_name.clone()
+        } else {
+            let provider_keys: Vec<String> = state
+                .registry
+                .key_status()
+                .iter()
+                .filter(|s| s.provider.as_deref() == Some(worker.provider.as_str()))
+                .filter_map(|s| s.key.clone())
+                .collect();
+            state.store.least_recent_key(&provider_keys)
+        };
         match state
             .registry
-            .lease_guard(worker.key_name.as_deref(), Some(&worker.provider))
+            .lease_guard(preferred.as_deref(), Some(&worker.provider))
         {
             Ok(g) => guard = Some(g),
             Err(e) => {
@@ -876,6 +977,10 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
 
     let run_id = Uuid::new_v4().to_string()[..8].to_string();
     let pid = state.next_pid.fetch_add(1, Ordering::Relaxed);
+    // Persist the execution pid on the routing receipt for who-traceability.
+    let _ = state.store.update_receipt(&receipt.receipt_id, |r| {
+        r.who.pid = Some(pid);
+    });
     let run = Run {
         id: run_id.clone(),
         created_at: Utc::now().to_rfc3339(),
@@ -899,6 +1004,11 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
         output: None,
         task_class: Some(cooked.task_class.clone()),
         receipt_id: Some(receipt.receipt_id.clone()),
+        parent_run_id: opts.parent_run_id.clone(),
+        host: crate::agents::hostname(),
+        target: std::env::current_dir()
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.to_string())),
         cooked: Some(cooked.clone()),
         steps: full_steps,
         fanout_group: opts.fanout_group.clone(),
@@ -907,6 +1017,7 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
         sandbox_tier: Some(selected_sandbox.as_str().to_string()),
         complexity_tier: Some(complexity_tier.clone()),
         spec_id: opts.spec_id.clone(),
+        artifact_files: Vec::new(),
         tokens_in: None,
         tokens_out: None,
     };
@@ -1051,7 +1162,7 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
             }
             let gate_outcome = execute_verification_gate(effective_gate.as_deref(), &work_dir);
             let elapsed_ms = run_started.elapsed().as_millis() as u64;
-            let mut final_state = match gate_outcome.status {
+            let final_state = match gate_outcome.status {
                 "failed" => RunState::Failed,
                 _ => RunState::Done,
             };
@@ -1068,19 +1179,18 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
                     paid_allowed,
                     state.watchdog.subscription_headroom(),
                 ) {
-                    final_state = RunState::Escalated;
                     state.store.append_step(
                         &run_id,
                         SessionStep {
                             ts: now_sec(),
                             stage: "escalation".into(),
-                            title: format!("Gate failed -> escalating {} -> {}", worker.id, esc.id),
-                            detail: format!("Complexity {complexity_tier} escalated on gate failure within budget guard"),
+                            title: format!("Gate failed on {}; suggested next worker: {}", worker.id, esc.id),
+                            detail: format!("Complexity {complexity_tier}; no automatic retry"),
                             tone: "warn".into(),
                         },
                     );
                     err = Some(format!(
-                        "{} · escalated to {} ({})",
+                        "{} · not retried; suggested next worker: {} ({})",
                         gate_outcome.detail, esc.id, esc.provider
                     ));
                 }
@@ -1214,6 +1324,7 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
                         if let Some(g) = guard.take() {
                             g.cancel();
                         }
+                        state.store.clear_run_key(&run_id);
                     }
                     let args: Vec<String> = match worker.agent.as_str() {
                         "claude" => vec!["-p".into(), cooked.cooked_prompt.clone()],
@@ -1266,7 +1377,7 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
 
                     let mut cmd = if selected_sandbox == SandboxTier::Seatbelt {
                         if let Some((sb_path, _)) = dirs::home_dir()
-                            .and_then(|h| write_seatbelt_profile(&run_id, &h, &work_dir))
+                            .and_then(|h| write_seatbelt_profile(&run_id, &h, &work_dir, read_only))
                         {
                             let mut c = TokioCommand::new("/usr/bin/sandbox-exec");
                             c.arg("-f").arg(sb_path).arg(bin_path).args(&args);
@@ -1286,7 +1397,7 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
                             &work_dir,
                             "lingonberry/worker:latest",
                             server_port,
-                            &state.api_token,
+                            &state.proxy_token,
                             &full_worker_cmd,
                         );
                         let mut c = TokioCommand::new("docker");
@@ -1297,6 +1408,24 @@ pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
                         c.args(&args);
                         c
                     };
+                    // Fail closed: only the Seatbelt command above can enforce read-only.
+                    if read_only && cmd.as_std().get_program() != "/usr/bin/sandbox-exec" {
+                        if let Some(g) = guard.take() {
+                            g.cancel();
+                        }
+                        state.store.finish_run_with_gate(
+                            &run_id,
+                            RunState::Blocked,
+                            Some(run_started.elapsed().as_millis() as u64),
+                            Some(false),
+                            Some("not_run"),
+                            Some("read-only cannot be enforced on this host or sandbox tier; nothing was run".into()),
+                            None,
+                            None,
+                            None,
+                        );
+                        return;
+                    }
                     cmd.current_dir(&work_dir)
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
@@ -1942,7 +2071,13 @@ async fn guard(
             .into_response();
     }
 
-    if (mutating || is_proxy) && !has_valid_bearer(req.headers(), &state.api_token) {
+    let mut req = req;
+    let sandbox_proxy = is_proxy && has_valid_bearer(req.headers(), &state.proxy_token);
+    if sandbox_proxy {
+        // A sandboxed worker may not approve paid keys for itself.
+        req.headers_mut().remove("x-lingonberry-allow-paid");
+    }
+    if (mutating || is_proxy) && !sandbox_proxy && !has_valid_bearer(req.headers(), &state.api_token) {
         return (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response();
     }
 
@@ -1990,7 +2125,34 @@ async fn post_kill(
             log_event("kill_pid", serde_json::json!({ "pid": pid }));
             Json(serde_json::json!({ "ok": true, "pid": pid })).into_response()
         }
+        None if terminate_recorded_child(&state, pid) => {
+            log_event("kill_child", serde_json::json!({ "pid": pid }));
+            Json(serde_json::json!({ "ok": true, "pid": pid })).into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Signals the OS child of a running run. Only a pid this router recorded is eligible, and the
+/// process must be no older than the run, so a reused pid is never signalled.
+fn terminate_recorded_child(state: &AppState, pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessesToUpdate, Signal, System};
+    let Some(run) = state.store.list_runs().into_iter().find(|r| {
+        r.pid == Some(pid) && matches!(r.state, RunState::Running | RunState::Leased)
+    }) else {
+        return false;
+    };
+    let Some(os_pid) = run.os_pid.map(Pid::from_u32) else {
+        return false;
+    };
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::Some(&[os_pid]), true);
+    let started = chrono::DateTime::parse_from_rfc3339(&run.created_at).ok().map(|t| t.timestamp());
+    match sys.process(os_pid) {
+        Some(p) if started.is_some_and(|t| p.start_time() as i64 + 5 >= t) => {
+            p.kill_with(Signal::Term).unwrap_or(false)
+        }
+        _ => false,
     }
 }
 
@@ -2289,6 +2451,7 @@ async fn post_run(
             path_globs: body.path_globs,
             sandbox_tier: body.sandbox_tier,
             spec_id: body.spec_id,
+            parent_run_id: body.parent_run_id.clone(),
         },
     );
     Json(serde_json::json!({ "run": run, "snapshot": state.build_snapshot() }))
@@ -2334,6 +2497,7 @@ async fn post_fanout(
                 allow_paid,
                 gate_cmd: None,
                 read_only: false,
+                parent_run_id: body.parent_run_id.clone(),
                 ..Default::default()
             },
         ));
@@ -2804,6 +2968,7 @@ async fn post_spec_run(
                 path_globs: Some(task.path_globs.clone()),
                 sandbox_tier: Some(spec.sandbox_tier.clone()),
                 spec_id: Some(spec.spec_id.clone()),
+                parent_run_id: None,
             },
         );
         dispatched.push(r);
@@ -3018,6 +3183,7 @@ async fn post_v1_chat_completions(
             .into_response();
     };
 
+    let wants_stream = payload["stream"].as_bool().unwrap_or(false);
     let mut clean_payload = payload;
     if let Some(m) = stripped_model {
         clean_payload["model"] = serde_json::Value::String(m);
@@ -3042,7 +3208,12 @@ async fn post_v1_chat_completions(
                 "pi_proxy_completion",
                 serde_json::json!({ "provider": provider, "slot": slot }),
             );
-            Json(json).into_response()
+            if wants_stream {
+                let sse = crate::agents::completion_to_sse(&json);
+                ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+            } else {
+                Json(json).into_response()
+            }
         }
         Err(e) => {
             guard.complete(false, Some(20));
@@ -3274,6 +3445,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_token_cannot_reach_owner_routes() {
+        let st = test_state();
+        assert_ne!(st.proxy_token, st.api_token);
+        let auth = format!("Bearer {}", st.proxy_token);
+        for (path, blocked) in [("/api/run", true), ("/api/jobs", true), ("/shutdown", true), ("/v1/chat/completions", false)] {
+            let resp = build_router(st.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("authorization", &auth)
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status() == StatusCode::UNAUTHORIZED, blocked, "path {path}");
+        }
+    }
+
+    #[tokio::test]
     async fn mutating_routes_require_bearer_token() {
         for path in ["/shutdown", "/kill/1", "/api/jobs/kill/1", "/api/run"] {
             let app = build_router(test_state());
@@ -3332,6 +3525,32 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "path {path}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kill_terminates_the_child_of_a_run_started_elsewhere() {
+        let st = test_state();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "k1", "pid": 4242, "os_pid": child.id(), "worker": "pi:nim", "prompt": "p",
+            "state": "running", "created_at": chrono::Utc::now().to_rfc3339(), "steps": []
+        }))
+        .unwrap();
+        st.store.insert_run(&run).unwrap();
+        let resp = build_router(st.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kill/4242")
+                    .header("authorization", format!("Bearer {}", st.api_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!child.wait().unwrap().success());
     }
 
     #[tokio::test]

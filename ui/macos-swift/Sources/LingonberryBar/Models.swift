@@ -75,6 +75,7 @@ struct SessionRow: Codable, Identifiable {
     let caller: String?
     let key: String?
     let model: String?
+    let provider: String?
     let state: String
     let duration_s: Double
     let reason: String?
@@ -314,6 +315,7 @@ struct Receipt: Codable {
 struct ReceiptSelection: Codable {
     let worker: String
     let model: String?
+    let provider: String?
     let effort: String?
     let gate: String?
     let reason: String

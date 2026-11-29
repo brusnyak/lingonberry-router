@@ -309,16 +309,10 @@ struct GraphView: View {
 
     private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
 
-    private func providerColor(_ provider: String?) -> Color {
-        guard let p = provider?.lowercased() else { return theme.textDim }
-        switch p {
-        case "nim": return Color(0xF59E0B)
-        case "google": return Color(0x3B82F6)
-        case "groq": return Color(0xA855F7)
-        case "openrouter": return Color(0xEC4899)
-        case "ollama": return Color(0x10B981)
-        default: return theme.accent
-        }
+    /// One colour per caller: the caller, both of its lines and its workers match.
+    private func callerColor(_ index: Int) -> Color {
+        let palette: [UInt] = [0x10B981, 0xF59E0B, 0x3B82F6, 0xEC4899, 0xA855F7]
+        return Color(palette[index % palette.count])
     }
 
     private var activeRows: [LiveWorker] {
@@ -355,12 +349,13 @@ struct GraphView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
         } else {
-            let visibleRows = Array(activeRows.prefix(5))
+            // Grouped by caller so lines of one caller stay together.
+            let visibleRows = Array(activeRows.prefix(5)).sorted { ($0.caller ?? "unknown") < ($1.caller ?? "unknown") }
             let panelHeight: CGFloat = max(132, CGFloat(visibleRows.count) * 52 + 24)
             let callers: [String] = {
                 var seen: [String] = []
                 for w in visibleRows {
-                    let c = w.caller ?? "shell"
+                    let c = w.caller ?? "unknown"
                     if !seen.contains(c) { seen.append(c) }
                 }
                 return seen
@@ -385,8 +380,11 @@ struct GraphView: View {
                         let centerX = w * 0.5
                         let midY = h * 0.5
                         let routerHalfW: CGFloat = 52
-                        let leftAnchorX: CGFloat = 138
-                        let rightAnchorX: CGFloat = w - 210
+                        // Columns scale with the panel; lines start and end at the pill edges.
+                        let pad: CGFloat = 12
+                        let columnW = min(230, w * 0.34)
+                        let leftAnchorX = pad + columnW
+                        let rightAnchorX = w - pad - columnW
 
                         ZStack {
                             RoundedRectangle(cornerRadius: 12)
@@ -408,7 +406,7 @@ struct GraphView: View {
                                         control2: CGPoint(x: end.x - dx, y: end.y)
                                     )
                                 }
-                                .stroke(theme.ok.opacity(0.45), lineWidth: 2)
+                                .stroke(callerColor(i).opacity(0.55), lineWidth: 2)
                             }
 
                             // Router -> Worker Bezier curves
@@ -416,7 +414,7 @@ struct GraphView: View {
                                 let y = h * CGFloat(i + 1) / CGFloat(visibleRows.count + 1)
                                 let start = CGPoint(x: centerX + routerHalfW, y: midY)
                                 let end = CGPoint(x: rightAnchorX, y: y)
-                                let col = providerColor(worker.provider)
+                                let col = callerColor(callers.firstIndex(of: worker.caller ?? "unknown") ?? 0)
                                 Path { p in
                                     p.move(to: start)
                                     let dx = (end.x - start.x) * 0.5
@@ -432,25 +430,32 @@ struct GraphView: View {
                             // Caller pills (fixedSize prevents full-width HStack overflow)
                             ForEach(Array(callers.enumerated()), id: \.offset) { i, caller in
                                 let y = h * CGFloat(i + 1) / CGFloat(callers.count + 1)
+                                let parts = caller.split(separator: ":", maxSplits: 1).map(String.init)
                                 GraphNodeView(
-                                    label: caller,
-                                    subtitle: nil,
+                                    label: parts.first ?? caller,
+                                    subtitle: parts.count > 1 ? parts[1] : nil,
                                     icon: callerIcon(caller),
-                                    color: theme.ok,
+                                    color: callerColor(i),
                                     theme: theme
                                 )
-                                .position(x: 78, y: y)
+                                .frame(width: columnW, alignment: .trailing)
+                                .position(x: pad + columnW / 2, y: y)
                             }
 
                             // Worker pills with live elapsed + stop action
                             ForEach(Array(visibleRows.enumerated()), id: \.element.id) { i, worker in
                                 let y = h * CGFloat(i + 1) / CGFloat(visibleRows.count + 1)
                                 let liveS = max(worker.elapsed_s, max(0, now - worker.started))
-                                let col = providerColor(worker.provider)
+                                let col = callerColor(callers.firstIndex(of: worker.caller ?? "unknown") ?? 0)
+                                let subtitleParts = [worker.model, worker.provider?.uppercased(), worker.key]
+                                    .compactMap { $0 }
+                                    .filter { !$0.isEmpty }
+                                    .joined(separator: " · ")
+                                let subtitle = subtitleParts.isEmpty ? String(format: "%.0fs", liveS) : "\(subtitleParts) · \(String(format: "%.0fs", liveS))"
                                 HStack(spacing: 6) {
                                     GraphNodeView(
                                         label: worker.worker,
-                                        subtitle: String(format: "%.0fs", liveS),
+                                        subtitle: subtitle,
                                         icon: workerIcon(worker.worker),
                                         color: col,
                                         theme: theme
@@ -465,7 +470,8 @@ struct GraphView: View {
                                     .help("Stop worker run")
                                 }
                                 .fixedSize()
-                                .position(x: w - 108, y: y)
+                                .frame(width: columnW, alignment: .leading)
+                                .position(x: w - pad - columnW / 2, y: y)
                             }
 
                             // Center Router badge
@@ -503,6 +509,8 @@ struct GraphView: View {
         if lower.contains("claude") { return "sparkles" }
         if lower.contains("codex") { return "hexagon.fill" }
         if lower.contains("opencode") { return "arrow.triangle.branch" }
+        if lower.contains("omp") { return "terminal.fill" }
+        if lower.contains("menubar") { return "menubar.rectangle" }
         if lower.contains("overnight") { return "moon.stars.fill" }
         return "terminal"
     }
@@ -631,10 +639,33 @@ struct WorkerRow: View {
             HStack(spacing: 7) {
                 Circle().fill(theme.ok).frame(width: 5, height: 5)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(worker.worker)
-                        .font(mono(10.5, .medium))
-                        .foregroundStyle(theme.text)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(worker.worker)
+                            .font(mono(10.5, .medium))
+                            .foregroundStyle(theme.text)
+                            .lineLimit(1)
+                        if let model = worker.model, !model.isEmpty {
+                            Text(model)
+                                .font(mono(9, .medium))
+                                .foregroundStyle(theme.accent)
+                                .lineLimit(1)
+                        }
+                        if let provider = worker.provider, !provider.isEmpty {
+                            Text(provider.uppercased())
+                                .font(mono(8.5, .medium))
+                                .foregroundStyle(theme.textDim)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(theme.card)
+                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                        }
+                        if let key = worker.key, !key.isEmpty {
+                            Text(key)
+                                .font(mono(8.5))
+                                .foregroundStyle(theme.textDim)
+                                .lineLimit(1)
+                        }
+                    }
                     Text(worker.task)
                         .font(mono(9.5))
                         .foregroundStyle(theme.textDim)
@@ -1082,9 +1113,27 @@ struct SessionRowView: View {
             Button(action: onToggle) {
                 HStack(spacing: 7) {
                     Circle().fill(stateColor).frame(width: 5, height: 5)
-                    Text(session.worker)
-                        .font(mono(10.5, .medium))
-                        .foregroundStyle(theme.text)
+                    HStack(spacing: 6) {
+                        Text(session.worker)
+                            .font(mono(10.5, .medium))
+                            .foregroundStyle(theme.text)
+                            .lineLimit(1)
+                        if let model = session.model, !model.isEmpty {
+                            Text(model)
+                                .font(mono(9, .medium))
+                                .foregroundStyle(theme.accent)
+                                .lineLimit(1)
+                        }
+                        if let provider = session.provider, !provider.isEmpty {
+                            Text(provider.uppercased())
+                                .font(mono(8.5, .medium))
+                                .foregroundStyle(theme.textDim)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(theme.card)
+                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                        }
+                    }
                     if let key = session.key {
                         Text(key)
                             .font(mono(9.5))
@@ -1164,6 +1213,12 @@ struct SessionRowView: View {
                     tag("gate", session.gate_status ?? cooked.gate_policy)
                 } else if let gate = session.gate_status {
                     tag("gate", gate)
+                }
+                if let model = session.model, !model.isEmpty {
+                    tag("model", model)
+                }
+                if let provider = session.provider, !provider.isEmpty {
+                    tag("provider", provider.uppercased())
                 }
                 if let tier = session.cost_tier {
                     tag("tier", tier)

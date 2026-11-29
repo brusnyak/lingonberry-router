@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lingonberry Router — Design Review</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header>
+  <div class="app-icon"><img src="router-icon.png" style="width:100%;height:100%;object-fit:cover;border-radius:8px;"></div>
+  <div class="header-right">
+    <span class="pill active">0 active</span>
+    <span>127.0.0.1:8799</span>
+    <span class="pill">refresh</span>
+    <span class="pill">quit</span>
+  </div>
+</header>
+
+<!-- Graph: fiber-cable style, minimal, adaptive -->
+<section class="graph-wrap">
+  <div class="graph-title">Orchestration</div>
+  <svg class="graph-svg" viewBox="0 0 1000 220" preserveAspectRatio="xMidYMid meet">
+    <defs>
+      <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto-start-reverse">
+        <path d="M0,0 L0,6 L9,3 z" fill="var(--accent)" />
+      </marker>
+    </defs>
+
+    <!-- Left: callers / workers -->
+    <g class="node" id="n-claude">
+      <circle cx="90" cy="100" r="20" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2"/>
+      <text x="90" y="104" font-size="12" font-weight="600" text-anchor="middle" fill="var(--text)">C</text>
+    </g>
+    <g class="node" id="n-codex">
+      <circle cx="90" cy="160" r="20" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2"/>
+      <text x="90" y="164" font-size="12" font-weight="600" text-anchor="middle" fill="var(--text)">X</text>
+    </g>
+
+    <!-- Center: router -->
+    <g class="node" id="n-router">
+      <rect x="440" y="60" width="120" height="100" rx="16" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2"/>
+      <text x="500" y="104" font-size="13" font-weight="700" text-anchor="middle" fill="var(--accent)">Router</text>
+      <text x="500" y="122" font-size="10" text-anchor="middle" fill="var(--text-muted)">Dispatch</text>
+    </g>
+
+    <!-- Right: providers / models with keys -->
+    <g class="node" id="n-omp">
+      <rect x="830" cy="40" width="150" height="44" rx="10" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2"/>
+      <text x="850" y="60" font-size="11" font-weight="600" fill="var(--text)">OMP</text>
+      <text x="850" y="74" font-size="9" fill="var(--text-muted)">nim3 · 40/min</text>
+    </g>
+    <g class="node" id="n-pi">
+      <rect x="830" cy="92" width="150" height="44" rx="10" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2"/>
+      <text x="850" y="112" font-size="11" font-weight="600" fill="var(--text)">Pi</text>
+      <text x="850" y="126" font-size="9" fill="var(--text-muted)">groq · free</text>
+    </g>
+    <g class="node" id="n-jcode">
+      <rect x="830" cy="144" width="150" height="44" rx="10" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2"/>
+      <text x="850" y="164" font-size="11" font-weight="600" fill="var(--text)">JCode</text>
+      <text x="850" y="178" font-size="9" fill="var(--text-muted)">model</text>
+    </g>
+    <g class="node" id="n-kilo">
+      <rect x="830" cy="176" width="150" height="44" rx="10" fill="var(--surface-alt)" stroke="var(--border)" stroke-width="2"/>
+      <text x="850" y="196" font-size="11" font-weight="600" fill="var(--text)">Kilo</text>
+      <text x="850" y="210" font-size="9" fill="var(--text-muted)">model</text>
+    </g>
+
+    <!-- Cables: fiber-cable style curves -->
+    <path class="cable active" d="M 110 100 C 260 100, 400 60, 440 100" stroke="var(--accent)" marker-end="url(#arrow)"/>
+    <path class="cable active" d="M 110 160 C 260 160, 400 140, 440 130" stroke="var(--accent)" marker-end="url(#arrow)"/>
+    <path class="cable" d="M 500 60 C 640 60, 800 40, 830 60" stroke="var(--border)" marker-end="url(#arrow)"/>
+    <path class="cable" d="M 500 100 C 640 100, 800 112, 830 112" stroke="var(--border)" marker-end="url(#arrow)"/>
+    <path class="cable" d="M 500 140 C 640 140, 800 164, 830 164" stroke="var(--border)" marker-end="url(#arrow)"/>
+    <path class="cable" d="M 500 160 C 640 160, 800 196, 830 196" stroke="var(--border)" marker-end="url(#arrow)"/>
+
+    <g class="node" id="n-router-label">
+      <text x="500" y="180" font-size="11" text-anchor="middle" fill="var(--text-muted)">0 dispatching · system theme</text>
+    </g>
+  </svg>
+</section>
+
+<!-- Panels row -->
+<div class="panels">
+  <!-- Workers -->
+  <section class="panel">
+    <div class="panel-header">
+      <div class="panel-title"><span class="panel-dot" style="background:var(--running,#ff9f0a);"></span> Workers</div>
+      <div style="font-size:11px;color:var(--text-muted)">3 running · 9 keys</div>
+    </div>
+    <div class="panel-body">
+      <div class="item">
+        <div class="item-left">
+          <div class="item-icon">C</div>
+          <div>
+            <div class="item-name">Claude</div>
+            <div class="item-meta">Write as the applicant… · nim3 · 40/min</div>
+          </div>
+        </div>
+        <button class="small">stop</button>
+      </div>
+      <div class="item">
+        <div class="item-left">
+          <div class="item-icon">X</div>
+          <div>
+            <div class="item-name">Codex</div>
+            <div class="item-meta">Audit PR diffs · openrouter/free · 30/min</div>
+          </div>
+        </div>
+        <button class="small">stop</button>
+      </div>
+      <div class="item">
+        <div class="item-left">
+          <div class="item-icon">O</div>
+          <div>
+            <div class="item-name">OpenCode</div>
+            <div class="item-meta">Summarize vault · groq · 30/min</div>
+          </div>
+        </div>
+        <button class="small">stop</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Providers -->
+  <section class="panel">
+    <div class="panel-header">
+      <div class="panel-title"><span class="panel-dot" style="background:var(--success);"></span> Providers</div>
+      <div style="font-size:11px;color:var(--text-muted)">expandable keys · RPM control</div>
+    </div>
+    <div class="panel-body">
+      <div class="item">
+        <div class="item-left">
+          <div class="item-icon">N</div>
+          <div>
+            <div class="item-name">NIM</div>
+            <div class="item-meta">5 keys · expand to view per-key RPM</div>
+          </div>
+        </div>
+        <div class="item-right">
+          <span class="badge ok">40/min</span>
+          <button class="small">expand</button>
+        </div>
+      </div>
+      <div class="item">
+        <div class="item-left">
+          <div class="item-icon">G</div>
+          <div>
+            <div class="item-name">Groq</div>
+            <div class="item-meta">1 key · expand to view per-key RPM</div>
+          </div>
+        </div>
+        <div class="item-right">
+          <span class="badge ok">30/min</span>
+          <button class="small">expand</button>
+        </div>
+      </div>
+      <div class="item">
+        <div class="item-left">
+          <div class="item-icon">G</div>
+          <div>
+            <div class="item-name">Google</div>
+            <div class="item-meta">1 key · expand to view per-key RPM</div>
+          </div>
+        </div>
+        <div class="item-right">
+          <span class="badge ok">40/min</span>
+          <button class="small">expand</button>
+        </div>
+      </div>
+      <div class="item">
+        <div class="item-left">
+          <div class="item-icon">O</div>
+          <div>
+            <div class="item-name">OpenRouter</div>
+            <div class="item-meta">blocked — no RPM control</div>
+          </div>
+        </div>
+        <div class="item-right">
+          <span class="badge" style="color:var(--danger)">blocked</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Router Jobs -->
+  <section class="panel">
+    <div class="panel-header">
+      <div class="panel-title"><span class="panel-dot" style="background:var(--warn);"></span> Router Jobs</div>
+      <div style="font-size:11px;color:var(--text-muted)">cron jobs scheduled on this machine</div>
+    </div>
+    <div class="panel-body">
+      <div class="item">
+        <div class="item-left">
+          <div class="item-icon">D</div>
+          <div>
+            <div class="item-name">Doctor Health Sweep</div>
+            <div class="item-meta">*/5 * * * · verifies config, keys, worker reachability</div>
+          </div>
+        </div>
+        <div class="item-right">
+          <button class="small">pause</button>
+          <button class="small">run</button>
+        </div>
+      </div>
+      <div class="item">
+        <div class="item-left">
+          <div class="item-icon">V</div>
+          <div>
+            <div class="item-name">Vault Ticket Digest</div>
+            <div class="item-meta">0 */4 * * · digests open vault tickets into backlog</div>
+          </div>
+        </div>
+        <div class="item-right">
+          <button class="small">pause</button>
+          <button class="small">run</button>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- Sessions -->
+<section class="graph-wrap" style="margin-top:16px;">
+  <div class="graph-title">Sessions</div>
+  <div style="font-size:11px;color:var(--text-muted);margin-bottom:10px;">60 tasks · 24h · click a session to expand</div>
+
+  <div class="item" onclick="toggleDetail('d1')" style="cursor:pointer;">
+    <div class="item-left">
+      <div class="item-icon">S</div>
+      <div>
+        <div class="item-name">shell · Claude</div>
+        <div class="item-meta">Explain the lingonberry router architecture · nim3 · 40/min</div>
+      </div>
+    </div>
+    <span class="session-state done">done · 2s</span>
+  </div>
+
+  <div class="detail-wrap" id="d1">
+    <div class="detail-header">
+      <div class="detail-title">Session · Claude → nim3</div>
+    </div>
+    <div class="detail-body">
+      <div class="detail-grid">
+        <div class="detail-row">
+          <div class="detail-label">Prompt</div>
+          <div class="detail-value">Explain the lingonberry router architecture in one paragraph</div>
+        </div>
+        <div class="detail-row">
+          <div class="detail-label">Command</div>
+          <div class="detail-value">lingonberry-core run --worker claude --key nim3</div>
+        </div>
+        <div class="detail-row">
+          <div class="detail-label">Skill</div>
+          <div class="detail-value">context-retrieval-core</div>
+        </div>
+        <div class="detail-row">
+          <div class="detail-label">Hook</div>
+          <div class="detail-value">source-grounding-hook</div>
+        </div>
+        <div class="detail-row">
+          <div class="detail-label">Loop</div>
+          <div class="detail-value">route → lease → execute → gate → record</div>
+        </div>
+        <div class="detail-row">
+          <div class="detail-label">Tokens</div>
+          <div class="detail-value">1,240 in · 1,820 out</div>
+        </div>
+        <div class="detail-row">
+          <div class="detail-label">Time</div>
+          <div class="detail-value">2.1s · 12:44 PM</div>
+        </div>
+        <div class="detail-row">
+          <div class="detail-label">Status</div>
+          <div class="detail-value" style="color:var(--success)">Gate passed · done</div>
+        </div>
+      </div>
+      <div class="output-box">All 14 tests passed in worktree · receipt verified · key nim3 leased for full duration · no failover · clean exit.</div>
+      <div class="expand-hint">Click again to collapse · output shows worker result, gate verdict, and execution trail</div>
+    </div>
+  </div>
+
+  <div class="item" onclick="toggleDetail('d2')" style="cursor:pointer;">
+    <div class="item-left">
+      <div class="item-icon">S</div>
+      <div>
+        <div class="item-name">cron · OpenCode</div>
+        <div class="item-meta">Verify config, key cooldowns · openrouter/free · 30/min</div>
+      </div>
+    </div>
+    <span class="session-state done">done · 1s</span>
+  </div>
+  <div class="detail-wrap" id="d2">
+    <div class="detail-header"><div class="detail-title">Session · OpenCode → openrouter/free</div></div>
+    <div class="detail-body">
+      <div class="detail-grid">
+        <div class="detail-row"><div class="detail-label">Prompt</div><div class="detail-value">Verify config, key cooldowns, and worker reachability</div></div>
+        <div class="detail-row"><div class="detail-label">Command</div><div class="detail-value">lingonberry-core doctor --quiet</div></div>
+        <div class="detail-row"><div class="detail-label">Skill</div><div class="detail-value">doctor-health-sweep</div></div>
+        <div class="detail-row"><div class="detail-label">Hook</div><div class="detail-value">structured-output-check</div></div>
+        <div class="detail-row"><div class="detail-label">Loop</div><div class="detail-value">discover → validate → report</div></div>
+        <div class="detail-row"><div class="detail-label">Tokens</div><div class="detail-value">412 in · 298 out</div></div>
+        <div class="detail-row"><div class="detail-label">Time</div><div class="detail-value">0.9s · 12:43 PM</div></div>
+        <div class="detail-row"><div class="detail-label">Status</div><div class="detail-value" style="color:var(--success)">Gate passed · done</div></div>
+      </div>
+      <div class="output-box">All 4 worker slots reachable · 0 cooldowns active · config valid.</div>
+    </div>
+  </div>
+
+  <div class="item" onclick="toggleDetail('d3')" style="cursor:pointer;">
+    <div class="item-left">
+      <div class="item-icon">S</div>
+      <div>
+        <div class="item-name">shell · Claude</div>
+        <div class="item-meta">Write as the applicant… · nim3 · 40/min</div>
+      </div>
+    </div>
+    <span class="session-state running">running · 45s</span>
+  </div>
+  <div class="detail-wrap" id="d3">
+    <div class="detail-header"><div class="detail-title">Session · Claude → nim3</div></div>
+    <div class="detail-body">
+      <div class="detail-grid">
+        <div class="detail-row"><div class="detail-label">Prompt</div><div class="detail-value">Write as the applicant, a candidate, seeking the role in TARGET…</div></div>
+        <div class="detail-row"><div class="detail-label">Command</div><div class="detail-value">lingonberry-core run --worker claude --key nim3 --worktree</div></div>
+        <div class="detail-row"><div class="detail-label">Skill</div><div class="detail-value">secure-review-constitution</div></div>
+        <div class="detail-row"><div class="detail-label">Hook</div><div class="detail-value">pre-apply-diff-preview</div></div>
+        <div class="detail-row"><div class="detail-label">Loop</div><div class="detail-value">cook → route → lease → execute → gate → record</div></div>
+        <div class="detail-row"><div class="detail-label">Tokens</div><div class="detail-value">— in · — out</div></div>
+        <div class="detail-row"><div class="detail-label">Time</div><div class="detail-value">45s · running</div></div>
+        <div class="detail-row"><div class="detail-label">Status</div><div class="detail-value" style="color:var(--warn)">Working… · gate pending</div></div>
+      </div>
+      <div class="output-box">working…</div>
+    </div>
+  </div>
+
+</section>
+
+<script>
+function toggleDetail(id) {
+  const el = document.getElementById(id);
+  const isOpen = el.classList.contains('open');
+  document.querySelectorAll('.detail-wrap').forEach(e => e.classList.remove('open'));
+  if (!isOpen) el.classList.add('open');
+}
+</script>
+
+</body>
+</html>

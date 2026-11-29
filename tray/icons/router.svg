@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" rx="220" fill="#090a0d"/>
+  <!-- outer flow ring -->
+  <path d="M 512 180 A 332 332 0 0 1 844 512 A 332 332 0 0 1 512 844 A 332 332 0 0 1 180 512 A 332 332 0 0 1 512 180" fill="none" stroke="#f59e0b" stroke-width="18" stroke-linecap="round"/>
+  <!-- caller node -->
+  <circle cx="220" cy="512" r="52" fill="#10b981"/>
+  <!-- router node -->
+  <circle cx="512" cy="512" r="78" fill="#f59e0b"/>
+  <!-- worker node -->
+  <circle cx="804" cy="512" r="52" fill="#10b981"/>
+  <!-- flow arrows -->
+  <path d="M 320 512 L 430 512" stroke="#fff" stroke-width="12" stroke-linecap="round"/>
+  <path d="M 595 512 L 704 512" stroke="#fff" stroke-width="12" stroke-linecap="round"/>
+  <path d="M 452 512 L 492 512" stroke="#fff" stroke-width="10" stroke-linecap="round"/>
+  <path d="M 532 512 L 572 512" stroke="#fff" stroke-width="10" stroke-linecap="round"/>
+</svg>

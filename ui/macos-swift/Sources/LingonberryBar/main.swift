@@ -205,7 +205,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if ProcessInfo.processInfo.environment["LB_DARK"] == "1" {
             NSApp.appearance = NSAppearance(named: .darkAqua)
         }
-        if let url = Bundle.module.url(forResource: "appicon_1024", withExtension: "png", subdirectory: "Resources"),
+        // Not `Bundle.module`: it traps when the SwiftPM resource bundle is absent from the .app.
+        if let url = Bundle.main.url(forResource: "icon", withExtension: "icns"),
            let appIcon = NSImage(contentsOf: url) {
             NSApp.applicationIconImage = appIcon
         }

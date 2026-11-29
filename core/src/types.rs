@@ -133,6 +133,7 @@ pub struct Run {
     pub output: Option<String>,
     pub task_class: Option<String>,
     pub receipt_id: Option<String>,
+    pub parent_run_id: Option<String>,
     pub cooked: Option<CookedPromptInfo>,
     pub steps: Vec<SessionStep>,
     pub fanout_group: Option<String>,
@@ -141,6 +142,15 @@ pub struct Run {
     pub escalation_from: Option<String>,
     #[serde(default)]
     pub sandbox_tier: Option<String>,
+    /// Where: host machine where the run executed.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// Where: target path/repo where the run executed.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Artifacts: output files produced by the run.
+    #[serde(default)]
+    pub artifact_files: Vec<String>,
     #[serde(default)]
     pub complexity_tier: Option<String>,
     #[serde(default)]
@@ -197,6 +207,8 @@ pub struct LiveWorker {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRow {
+    #[serde(default)]
+    pub provider: Option<String>,
     pub id: String,
     pub ts: f64,
     pub prompt: String,
@@ -368,13 +380,111 @@ pub struct Snapshot {
     pub specs: Vec<crate::spec_engine::KiroSpecManifest>,
 }
 
+/// Who: identity of the actor and execution context for a routed/dispatched run.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReceiptIdentity {
+    pub worker: String,
+    pub worker_agent: Option<String>,
+    pub key_name: Option<String>,
+    pub key_tier: Option<String>,
+    pub caller: Option<String>,
+    pub caller_role: Option<String>,
+    pub pid: Option<u32>,
+    pub os_pid: Option<u32>,
+}
+
+/// What: content and capability traceability for a routed/dispatched run.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReceiptContent {
+    /// Raw (secret-redacted) prompt text for full what-traceability.
+    pub prompt: String,
+    pub prompt_hash: String,
+    pub task_class: Option<String>,
+    pub capability_required: Option<String>,
+    pub capabilities_offered: Vec<String>,
+    pub missing_capabilities: Vec<String>,
+    pub cooked_prompt_hash: Option<String>,
+}
+
+/// Where: environment and location traceability for a routed/dispatched run.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReceiptLocation {
+    pub worktree_path: Option<String>,
+    pub host: Option<String>,
+    pub target: Option<String>,
+    pub sandbox_tier: Option<String>,
+}
+
+/// Why: routing decision and scoring traceability for a routed/dispatched run.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReceiptDecision {
+    pub routing_decision: String,
+    pub selection_score: Option<f64>,
+    pub policy_hash: String,
+    pub alternatives_scores: Vec<ReceiptAlternativeScore>,
+    pub exclusions_summary: Vec<ReceiptExclusionSummary>,
+}
+
+/// A scored alternative candidate from routing, with exclusion info if applicable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceiptAlternativeScore {
+    pub worker: String,
+    pub model: Option<String>,
+    pub score: f64,
+    pub reason: String,
+    pub excluded: bool,
+    pub exclusion_code: Option<String>,
+}
+
+/// Summary of an exclusion for receipt-level review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceiptExclusionSummary {
+    pub candidate_id: String,
+    pub code: String,
+    pub evidence: String,
+}
+
+/// Dependencies: parent/child and group relationships for a routed/dispatched run.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReceiptDependencies {
+    pub parent_run_id: Option<String>,
+    pub fanout_group: Option<String>,
+    pub child_run_ids: Vec<String>,
+    pub failover_from: Option<String>,
+    pub escalation_from: Option<String>,
+}
+
+/// Artifacts: outputs and gate results for a routed/dispatched run.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ReceiptArtifacts {
+    pub output_files: Vec<String>,
+    pub gate_results: Vec<GateResultArtifact>,
+    pub diff_summary: Option<String>,
+    pub tokens_in: Option<u64>,
+    pub tokens_out: Option<u64>,
+}
+
+/// A single gate result captured as a receipt artifact.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GateResultArtifact {
+    pub gate: String,
+    pub status: String,
+    pub passed: Option<bool>,
+    pub detail: String,
+    pub elapsed_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReceiptSelection {
     pub worker: String,
     pub model: Option<String>,
+    pub capabilities: Vec<String>,
+    pub missing_capabilities: Vec<String>,
     pub effort: Option<String>,
     pub gate: Option<String>,
     pub reason: String,
+    pub capability_score: Option<f64>,
+    pub total_score: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,6 +510,25 @@ pub struct Receipt {
     pub created_at: String,
     pub caller: Option<String>,
     pub cooked: Option<CookedPromptInfo>,
+    /// Who: identity traceability (worker, key, caller).
+    #[serde(default)]
+    pub who: ReceiptIdentity,
+    /// What: content and capability traceability (prompt, task_class, capability).
+    #[serde(default)]
+    pub what: ReceiptContent,
+    /// Where: environment and location traceability (worktree, host, target).
+    #[serde(rename = "where")]
+    #[serde(default)]
+    pub location: ReceiptLocation,
+    /// Why: routing decision and scoring traceability.
+    #[serde(default)]
+    pub why: ReceiptDecision,
+    /// Dependencies: parent/child and group relationships.
+    #[serde(default)]
+    pub dependencies: ReceiptDependencies,
+    /// Artifacts: outputs and gate results.
+    #[serde(default)]
+    pub artifacts: ReceiptArtifacts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,6 +543,107 @@ pub struct DiscoveredWorker {
     pub path: Option<String>,
     #[serde(default)]
     pub cost_tier: KeyCostTier,
+    /// True when this worker is backed by a remote Oracle VM router reached via SSH tunnel.
+    #[serde(default)]
+    pub is_remote: bool,
+    /// SSH host used to reach the remote router (only for remote workers).
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    /// Local port forwarding to the remote router's loopback API (only for remote workers).
+    #[serde(default)]
+    pub tunnel_port: Option<u16>,
+    /// Capabilities this worker can satisfy (e.g. `vision`, `reasoning`, `code_generation`).
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Registration of a remote Lingonberry Router (e.g. Oracle Cloud VM) as a worker pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteWorkerPool {
+    pub id: String,
+    pub name: String,
+    pub ssh_host: String,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    #[serde(default = "default_ssh_user")]
+    pub ssh_user: String,
+    pub ssh_key_path: Option<String>,
+    /// Loopback base URL of the remote router, reached via the tunnel (e.g. http://127.0.0.1:8799).
+    pub remote_base_url: String,
+    /// Local port to forward to the remote router's API port.
+    #[serde(default = "default_tunnel_port")]
+    pub local_tunnel_port: u16,
+    /// Capabilities advertised by the remote pool (used for capability-based routing).
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub cost_tier: KeyCostTier,
+    /// Bearer token used to authenticate against the remote router's API.
+    pub remote_api_token: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+fn default_ssh_user() -> String {
+    "root".into()
+}
+
+fn default_tunnel_port() -> u16 {
+    0 // 0 means "pick a free port at connect time"
+}
+
+/// Live state of an SSH tunnel to a remote worker pool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelState {
+    pub pool_id: String,
+    pub status: TunnelStatus,
+    pub local_port: u16,
+    pub pid: u32,
+    #[serde(default)]
+    pub connected_at: Option<f64>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelStatus {
+    Disconnected,
+    Connecting,
+    Connected,
+    Failed,
+}
+
+/// Request forwarded to a remote router's `/api/run` over the SSH tunnel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteDispatchRequest {
+    pub prompt: String,
+    pub caller: Option<String>,
+    pub phase: String,
+    pub gate: Option<String>,
+    pub read_only: bool,
+}
+
+/// Result of a remote dispatch, translated back into local run terminology.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteDispatchResult {
+    pub run_id: String,
+    pub output: Option<String>,
+    pub error: Option<String>,
+    pub state: String,
+    pub elapsed_ms: Option<u64>,
+}
+
+/// Capability required to satisfy a cooked task class (for `what.capability_required`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilityRequirement {
+    pub task_class: String,
+    pub capability: String,
+    pub alternatives: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

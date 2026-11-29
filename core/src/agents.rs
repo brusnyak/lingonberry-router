@@ -3,7 +3,9 @@ use crate::discovery::{redact_secrets, resolve_key_value};
 use crate::harness::MINI_HARNESS_SKILLS;
 use crate::registry::Registry;
 use crate::types::{
-    CookedPromptInfo, DiscoveredWorker, DiscoveryData, KeyCostTier, Receipt, ReceiptExclusion,
+    CookedPromptInfo, DiscoveredWorker, DiscoveryData, KeyCostTier, Receipt, ReceiptArtifacts,
+    ReceiptContent, ReceiptDependencies, ReceiptDecision, ReceiptExclusion,
+    ReceiptExclusionSummary, ReceiptIdentity, ReceiptLocation, ReceiptAlternativeScore,
     ReceiptSelection, SelfConfigPlan, SelfConfigTarget,
 };
 use chrono::Utc;
@@ -17,6 +19,58 @@ fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+/// Best-effort hostname for receipt location traceability.
+pub fn hostname() -> Option<String> {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("HOST")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Maps a cooked task class to the primary capability the routed run requires,
+/// for `what.capability_required` traceability on the receipt.
+pub fn capability_for_task_class(task_class: &str) -> Option<String> {
+    let cap = match task_class {
+        "engineering_build" => "code_generation",
+        "debug_fix" => "debugging",
+        "security_audit" => "security_review",
+        "research_plan" => "research",
+        "general_synthesis" => "synthesis",
+        "plan" => "planning",
+        _ => "general_assistance",
+    };
+    Some(cap.to_string())
+}
+
+/// Capabilities a selected worker is able to offer, for `what.capabilities_offered`.
+fn capabilities_offered_for(worker: &DiscoveredWorker) -> Vec<String> {
+    let mut caps: Vec<String> = Vec::new();
+    if worker.key_name.is_some() || worker.base_url.is_some() {
+        caps.push("text_completion".to_string());
+    }
+    if worker.path.is_some() {
+        caps.push("cli_execution".to_string());
+    }
+    match worker.agent.as_str() {
+        "pi" => caps.push("reasoning".to_string()),
+        "claude" | "codex" | "opencode" | "kilo" | "omp" => caps.push("coding".to_string()),
+        _ => {}
+    }
+    caps
 }
 
 struct DiscoveredSkill {
@@ -49,6 +103,15 @@ pub fn has_word(tokens: &BTreeSet<String>, kw: &str) -> bool {
                 .iter()
                 .any(|suf| t.strip_suffix(suf) == Some(kw))
     })
+}
+
+/// True when the prompt's tokens contain one of the destructive whole words
+/// (`delete`, `rm`, `destroy`, `wipe`, `truncate`, `drop`). "format" is not
+/// on the list (e.g. "format this JSON" is safe).
+pub fn is_destructive(tokens: &BTreeSet<String>) -> bool {
+    ["delete", "rm", "destroy", "wipe", "truncate", "drop"]
+        .iter()
+        .any(|kw| has_word(tokens, kw))
 }
 
 pub fn preference_score(w: &DiscoveredWorker) -> f64 {
@@ -279,10 +342,9 @@ pub fn cook_prompt(
         .find(|b| b.id == selected_skill)
         .map(|b| b.body.to_string());
 
-    let selected_body = scored_skills
-        .first()
-        .map(|(_, s)| s.body.clone())
-        .or(builtin_fallback);
+    // Only the built-in guides are inlined. Lexical scores pick unrelated local skills, so
+    // those are offered by path in the context roots and the worker reads them if relevant.
+    let selected_body = builtin_fallback;
     let selected_path = scored_skills.first().map(|(_, s)| s.path.clone());
 
     let mut retrieval_sources = Vec::new();
@@ -382,8 +444,15 @@ pub fn validate_explicit_worker_policy(
         });
     }
     let prompt_tokens = word_tokens(prompt);
-    let destructive = ["delete", "rm", "drop", "truncate", "destroy", "wipe", "format"];
-    if destructive.iter().any(|kw| has_word(&prompt_tokens, kw)) && !worker.write_access {
+    let destructive = is_destructive(&prompt_tokens);
+    if destructive && !allow_paid {
+        return Err(ReceiptExclusion {
+            candidate_id: worker.id.clone(),
+            code: "DESTRUCTIVE_NEEDS_APPROVAL".into(),
+            evidence: "destructive prompt requires owner approval (--approve)".into(),
+        });
+    }
+    if destructive && !worker.write_access {
         return Err(ReceiptExclusion {
             candidate_id: worker.id.clone(),
             code: "NO_WRITE_ACCESS".into(),
@@ -424,7 +493,7 @@ pub fn route_prompt(
         registry,
         use_worktree,
         true,
-        true,
+        false,
     )
 }
 
@@ -479,8 +548,8 @@ pub fn route_prompt_with_budget(
     }
 
     let prompt_tokens = word_tokens(prompt);
-    let destructive = ["delete", "rm", "drop", "truncate", "destroy", "wipe", "format"];
-    if destructive.iter().any(|kw| has_word(&prompt_tokens, kw)) {
+    let destructive = is_destructive(&prompt_tokens);
+    if destructive {
         let before = candidates.len();
         candidates.retain(|w| w.write_access);
         let removed = before.saturating_sub(candidates.len());
@@ -490,6 +559,17 @@ pub fn route_prompt_with_budget(
                 code: "NO_WRITE_ACCESS".to_string(),
                 evidence: format!(
                     "prompt contains destructive keyword; {removed} read-only workers excluded"
+                ),
+            });
+        }
+        if !allow_paid {
+            let before = candidates.len();
+            candidates.clear();
+            exclusions.push(ReceiptExclusion {
+                candidate_id: "all workers".to_string(),
+                code: "DESTRUCTIVE_NEEDS_APPROVAL".to_string(),
+                evidence: format!(
+                    "prompt contains destructive keyword; {before} workers excluded pending owner approval"
                 ),
             });
         }
@@ -632,11 +712,19 @@ pub fn route_prompt_with_budget(
     );
 
     if candidates.is_empty() {
+        let exclusions_summary: Vec<ReceiptExclusionSummary> = exclusions
+            .iter()
+            .map(|e| ReceiptExclusionSummary {
+                candidate_id: e.candidate_id.clone(),
+                code: e.code.clone(),
+                evidence: e.evidence.clone(),
+            })
+            .collect();
         return Receipt {
             receipt_id: Uuid::new_v4().to_string(),
             context_hash: sha256_hex(prompt),
             catalog_hash,
-            policy_hash,
+            policy_hash: policy_hash.clone(),
             pool_hash,
             registry_hash,
             phase: phase.to_string(),
@@ -649,7 +737,53 @@ pub fn route_prompt_with_budget(
             ),
             created_at: Utc::now().to_rfc3339(),
             caller: caller.map(str::to_string),
-            cooked: Some(cooked),
+            cooked: Some(cooked.clone()),
+            who: ReceiptIdentity {
+                worker: String::new(),
+                worker_agent: None,
+                key_name: None,
+                key_tier: None,
+                caller: caller.map(str::to_string),
+                caller_role: caller.map(|c| if c.contains(':') { c.split(':').next().unwrap_or(c).to_string() } else { c.to_string() }),
+                pid: None,
+                os_pid: None,
+            },
+            what: ReceiptContent {
+                prompt: redact_secrets(prompt).to_string(),
+                prompt_hash: sha256_hex(prompt),
+                task_class: Some(cooked.task_class.clone()),
+                capability_required: capability_for_task_class(&cooked.task_class),
+                capabilities_offered: Vec::new(),
+                missing_capabilities: Vec::new(),
+                cooked_prompt_hash: Some(sha256_hex(&cooked.cooked_prompt)),
+            },
+            location: ReceiptLocation {
+                worktree_path: None,
+                host: hostname(),
+                target: None,
+                sandbox_tier: None,
+            },
+            why: ReceiptDecision {
+                routing_decision: "abstained".to_string(),
+                selection_score: None,
+                policy_hash,
+                alternatives_scores: Vec::new(),
+                exclusions_summary,
+            },
+            dependencies: ReceiptDependencies {
+                parent_run_id: None,
+                fanout_group: None,
+                child_run_ids: Vec::new(),
+                failover_from: None,
+                escalation_from: None,
+            },
+            artifacts: ReceiptArtifacts {
+                output_files: Vec::new(),
+                gate_results: Vec::new(),
+                diff_summary: None,
+                tokens_in: None,
+                tokens_out: None,
+            },
         };
     }
 
@@ -678,6 +812,8 @@ pub fn route_prompt_with_budget(
     let to_sel = |(score, w): &(f64, DiscoveredWorker)| ReceiptSelection {
         worker: w.id.clone(),
         model: w.model.clone(),
+        capabilities: vec![],
+        missing_capabilities: vec![],
         effort: Some(
             if cooked.task_class == "engineering_build" {
                 "high"
@@ -692,16 +828,44 @@ pub fn route_prompt_with_budget(
             w.cost_tier.as_str(),
             cooked.selected_skill
         ),
+        capability_score: None,
+        total_score: Some(*score),
     };
 
     let selected = Some(to_sel(&scored[0]));
+    let selected_score = scored[0].0;
     let alternatives = scored.iter().skip(1).map(to_sel).collect();
+    let alternatives_scores: Vec<ReceiptAlternativeScore> = scored
+        .iter()
+        .skip(1)
+        .map(|(score, w)| ReceiptAlternativeScore {
+            worker: w.id.clone(),
+            model: w.model.clone(),
+            score: *score,
+            reason: format!(
+                "score={score:.2} · tier={} · skill={}",
+                w.cost_tier.as_str(),
+                cooked.selected_skill
+            ),
+            excluded: false,
+            exclusion_code: None,
+        })
+        .collect();
+    let exclusions_summary: Vec<ReceiptExclusionSummary> = exclusions
+        .iter()
+        .map(|e| ReceiptExclusionSummary {
+            candidate_id: e.candidate_id.clone(),
+            code: e.code.clone(),
+            evidence: e.evidence.clone(),
+        })
+        .collect();
 
+    let selected_worker = scored[0].1.clone();
     Receipt {
         receipt_id: Uuid::new_v4().to_string(),
         context_hash: sha256_hex(prompt),
         catalog_hash,
-        policy_hash,
+        policy_hash: policy_hash.clone(),
         pool_hash,
         registry_hash,
         phase: phase.to_string(),
@@ -711,7 +875,53 @@ pub fn route_prompt_with_budget(
         abstention: None,
         created_at: Utc::now().to_rfc3339(),
         caller: caller.map(str::to_string),
-        cooked: Some(cooked),
+        cooked: Some(cooked.clone()),
+        who: ReceiptIdentity {
+            worker: selected_worker.id.clone(),
+            worker_agent: Some(selected_worker.agent.clone()),
+            key_name: selected_worker.key_name.clone(),
+            key_tier: Some(selected_worker.cost_tier.as_str().to_string()),
+            caller: caller.map(str::to_string),
+            caller_role: caller.map(|c| if c.contains(':') { c.split(':').next().unwrap_or(c).to_string() } else { c.to_string() }),
+            pid: None,
+            os_pid: None,
+        },
+        what: ReceiptContent {
+            prompt: redact_secrets(prompt).to_string(),
+            prompt_hash: sha256_hex(prompt),
+            task_class: Some(cooked.task_class.clone()),
+            capability_required: capability_for_task_class(&cooked.task_class),
+            capabilities_offered: capabilities_offered_for(&selected_worker),
+            missing_capabilities: Vec::new(),
+            cooked_prompt_hash: Some(sha256_hex(&cooked.cooked_prompt)),
+        },
+        location: ReceiptLocation {
+            worktree_path: None,
+            host: hostname(),
+            target: None,
+            sandbox_tier: None,
+        },
+        why: ReceiptDecision {
+            routing_decision: "selected".to_string(),
+            selection_score: Some(selected_score),
+            policy_hash,
+            alternatives_scores,
+            exclusions_summary,
+        },
+        dependencies: ReceiptDependencies {
+            parent_run_id: None,
+            fanout_group: None,
+            child_run_ids: Vec::new(),
+            failover_from: None,
+            escalation_from: None,
+        },
+        artifacts: ReceiptArtifacts {
+            output_files: Vec::new(),
+            gate_results: Vec::new(),
+            diff_summary: None,
+            tokens_in: None,
+            tokens_out: None,
+        },
     }
 }
 
@@ -962,6 +1172,39 @@ pub async fn call_provider_api(
 
 /// Forwards an OpenAI-compatible chat-completions JSON payload from `pi-rust` through an owner
 /// key slot without exposing the raw API key to `pi-rust`.
+/// Upstream is always called without streaming. Providers reject `stream_options` in that case.
+fn force_non_stream(payload: &mut serde_json::Value) {
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("stream_options");
+        obj.insert("stream".into(), serde_json::Value::Bool(false));
+    }
+}
+
+/// Replays a complete chat response as server-sent events for clients that asked to stream.
+pub fn completion_to_sse(full: &serde_json::Value) -> String {
+    use serde_json::{json, Value};
+    let chunk = |choices: Value, usage: Value| {
+        let c = json!({
+            "id": full["id"], "object": "chat.completion.chunk", "created": full["created"],
+            "model": full["model"], "choices": choices, "usage": usage
+        });
+        format!("data: {c}\n\n")
+    };
+    let mut deltas = Vec::new();
+    let mut ends = Vec::new();
+    for (i, choice) in full["choices"].as_array().into_iter().flatten().enumerate() {
+        let mut delta = choice["message"].clone();
+        for (n, call) in delta["tool_calls"].as_array_mut().into_iter().flatten().enumerate() {
+            call["index"] = json!(n);
+        }
+        deltas.push(json!({ "index": i, "delta": delta, "finish_reason": null }));
+        ends.push(json!({ "index": i, "delta": {}, "finish_reason": choice["finish_reason"] }));
+    }
+    chunk(Value::Array(deltas), Value::Null)
+        + &chunk(Value::Array(ends), full["usage"].clone())
+        + "data: [DONE]\n\n"
+}
+
 pub async fn proxy_provider_chat(
     base_url: &str,
     key_name: &str,
@@ -975,7 +1218,7 @@ pub async fn proxy_provider_chat(
             payload["model"] = serde_json::Value::String(m.to_string());
         }
     }
-    payload["stream"] = serde_json::Value::Bool(false);
+    force_non_stream(&mut payload);
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(240))
@@ -1074,6 +1317,60 @@ pub async fn call_chunked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_skill_bodies_are_not_injected() {
+        let dir = std::env::temp_dir().join(format!("lb-skill-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("site-change")).unwrap();
+        std::fs::write(dir.join("site-change/SKILL.md"),
+            "---\nname: site-change\ndescription: smallest change to the Rust crate task files\n---\nDEPLOY-TO-PRODUCTION-STEPS").unwrap();
+        let disc = DiscoveryData { agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(),
+            library_dirs: vec![dir.to_string_lossy().into_owned()], ssh_hosts: vec![], git_projects: vec![],
+            browsers: vec![], stores: vec![], keychain_slots: vec![] };
+        let cooked = cook_prompt("smallest change to the Rust crate task files", &disc, "execute", false);
+        assert!(!cooked.cooked_prompt.contains("DEPLOY-TO-PRODUCTION-STEPS"), "{}", cooked.cooked_prompt);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn proxy_drops_stream_options_and_replays_sse() {
+        let mut payload = serde_json::json!({ "stream": true, "stream_options": { "include_usage": true } });
+        super::force_non_stream(&mut payload);
+        assert_eq!(payload, serde_json::json!({ "stream": false }));
+        let sse = super::completion_to_sse(&serde_json::json!({ "choices": [{
+            "message": { "role": "assistant", "content": "pong", "tool_calls": [{ "id": "a" }] },
+            "finish_reason": "stop" }], "usage": { "total_tokens": 3 } }));
+        assert!(sse.contains("\"content\":\"pong\"") && sse.contains("\"index\":0"));
+        assert!(sse.contains("\"finish_reason\":\"stop\"") && sse.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn destructive_prompt_needs_owner_approval() {
+        let reg = Registry::new(&DiscoveryData {
+            agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(), library_dirs: vec![],
+            ssh_hosts: vec![], git_projects: vec![], browsers: vec![], stores: vec![], keychain_slots: vec![],
+        }, &Config::default());
+        let worker = crate::types::DiscoveredWorker {
+            id: "omp".into(), agent: "omp".into(), key_name: None, provider: "omp".into(), base_url: None,
+            model: None, write_access: true, path: Some("/bin/true".into()), cost_tier: crate::types::KeyCostTier::Local,
+            is_remote: false,
+            ssh_host: None,
+            tunnel_port: None,
+            capabilities: Vec::new(),
+        };
+        let prompt = "delete every file in my home folder";
+        let err = super::validate_explicit_worker_policy(&worker, prompt, &reg, true, false).unwrap_err();
+        assert_eq!(err.code, "DESTRUCTIVE_NEEDS_APPROVAL");
+        assert!(super::validate_explicit_worker_policy(&worker, prompt, &reg, true, true).is_ok());
+        assert!(super::validate_explicit_worker_policy(&worker, "format this JSON", &reg, true, false).is_ok());
+        let rcpt = route_prompt(prompt, "execute", None, &DiscoveryData {
+            agents: vec![crate::types::Agent { id: "omp".into(), path: Some("/bin/true".into()) }],
+            keys: BTreeMap::new(), providers: BTreeMap::new(), library_dirs: vec![], ssh_hosts: vec![],
+            git_projects: vec![], browsers: vec![], stores: vec![], keychain_slots: vec![],
+        }, &reg, false);
+        assert!(rcpt.selected.is_none(), "route must not select a worker without approval");
+        assert!(rcpt.exclusions.iter().any(|e| e.code == "DESTRUCTIVE_NEEDS_APPROVAL"));
+    }
 
     #[test]
     fn destructive_prompt_excludes_read_only_worker() {
@@ -1182,6 +1479,10 @@ mod tests {
             write_access: true,
             path: None,
             cost_tier: KeyCostTier::MeteredPaid,
+            is_remote: false,
+            ssh_host: None,
+            tunnel_port: None,
+            capabilities: Vec::new(),
         };
         let disc = DiscoveryData {
             agents: vec![],
@@ -1299,6 +1600,10 @@ mod tests {
             write_access: true,
             path: None,
             cost_tier: KeyCostTier::FreeTier,
+            is_remote: false,
+            ssh_host: None,
+            tunnel_port: None,
+            capabilities: Vec::new(),
         };
         assert!(preference_score(&mk("pi")) > preference_score(&mk("jcode")));
         assert!(preference_score(&mk("jcode")) > preference_score(&mk("claude")));

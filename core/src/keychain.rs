@@ -8,6 +8,8 @@ use anyhow::{bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::{io::Write, process::Stdio};
 
 const SERVICE_NAME: &str = "lingonberry-router";
 
@@ -61,6 +63,21 @@ pub fn make_slot_name(provider: &str, label: &str) -> String {
     format!("kc:{prov}:{suffix}")
 }
 
+/// One `security -i` command line, with each value quoted for its tokenizer.
+#[cfg(any(target_os = "macos", test))]
+fn add_password_command(slot: &str, secret: &str) -> Result<String> {
+    if slot.contains(['\n', '\r']) || secret.contains(['\n', '\r']) {
+        bail!("key and slot name must be a single line");
+    }
+    let q = |v: &str| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""));
+    Ok(format!(
+        "add-generic-password -U -s {} -a {} -w {}\n",
+        q(SERVICE_NAME),
+        q(slot),
+        q(secret)
+    ))
+}
+
 /// Stores an API key in macOS Keychain (on macOS) or falls back to an owner-only `0600`
 /// secrets file inside `$LINGONBERRY_HOME` on headless Linux/test environments.
 pub fn store_secret(slot: &str, value: &str, meta: KeychainSlotMeta) -> Result<()> {
@@ -74,19 +91,20 @@ pub fn store_secret(slot: &str, value: &str, meta: KeychainSlotMeta) -> Result<(
         let _ = Command::new("security")
             .args(["delete-generic-password", "-s", SERVICE_NAME, "-a", slot])
             .output();
-        let out = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                SERVICE_NAME,
-                "-a",
-                slot,
-                "-w",
-                secret,
-            ])
-            .output()
+        // The command goes through stdin: argv is visible to every local process via `ps`.
+        let mut child = Command::new("security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .context("failed to invoke macOS security CLI")?;
+        child
+            .stdin
+            .take()
+            .context("security stdin unavailable")?
+            .write_all(add_password_command(slot, secret)?.as_bytes())?;
+        let out = child.wait_with_output()?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
             bail!("Keychain store failed: {}", err.trim());
@@ -186,6 +204,33 @@ pub fn delete_secret(slot: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keychain_stdin_command_quotes_values() {
+        let cmd = add_password_command("kc:nim:x", r#"a b"c\d"#).unwrap();
+        assert!(cmd.ends_with("-w \"a b\\\"c\\\\d\"\n"), "{cmd}");
+        assert!(add_password_command("kc:nim:x", "a\nb").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "writes and deletes one fake item in the real login Keychain"]
+    fn keychain_roundtrip_with_fake_value() {
+        let dir = std::env::temp_dir().join(format!("lbr-kc-{}", std::process::id()));
+        std::env::set_var("LINGONBERRY_HOME", &dir);
+        let slot = "kc:selftest:roundtrip";
+        let fake = r#"fake value "quoted" \ $HOME"#;
+        let meta: KeychainSlotMeta = serde_json::from_value(serde_json::json!({
+            "slot": slot, "provider": "selftest", "label": "roundtrip",
+            "cost_tier": "free_tier", "rpm_limit": 1, "created_at": 0.0
+        }))
+        .unwrap();
+        store_secret(slot, fake, meta).unwrap();
+        let got = resolve_keychain_secret(slot);
+        delete_secret(slot).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(got.as_deref(), Some(fake));
+    }
 
     #[test]
     fn slot_names_normalize_cleanly() {

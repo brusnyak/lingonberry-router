@@ -54,6 +54,9 @@ enum Commands {
         worktree: bool,
         #[arg(long)]
         live_api: bool,
+        /// Model id for pi workers (e.g. nvidia/nemotron-3-ultra-550b-a55b)
+        #[arg(long)]
+        model: Option<String>,
         /// Verification gate command/preset to run before marking gate_passed (e.g. test, build, gitleaks, or custom cmd)
         #[arg(long)]
         gate: Option<String>,
@@ -73,6 +76,9 @@ enum Commands {
     /// Dispatch multiple prompts in parallel across workers
     Fanout {
         prompts: Vec<String>,
+        /// Model id for pi workers
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long, env = "ROUTER_CALLER")]
         caller: Option<String>,
         #[arg(long)]
@@ -201,7 +207,11 @@ async fn main() -> Result<()> {
             read_only,
             spec,
             sandbox,
+            model,
         } => {
+            if let Some(m) = model {
+                std::env::set_var("ROUTER_MODEL", m);
+            }
             let cfg = load_config()?;
             let disc = scan_discovery();
             let store = SqliteStore::open_default()?;
@@ -225,6 +235,7 @@ async fn main() -> Result<()> {
                     path_globs: None,
                     sandbox_tier: sandbox,
                     spec_id: spec,
+                    parent_run_id: None,
                 },
             );
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
@@ -260,11 +271,15 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Fanout {
+            model,
             prompts,
             caller,
             worktree,
             approve,
         } => {
+            if let Some(m) = model {
+                std::env::set_var("ROUTER_MODEL", m);
+            }
             let cfg = load_config()?;
             let disc = scan_discovery();
             let store = SqliteStore::open_default()?;
@@ -273,7 +288,12 @@ async fn main() -> Result<()> {
             let group = format!("fan-{}", &uuid::Uuid::new_v4().to_string()[..6]);
             let mut ids = Vec::new();
             for (idx, p) in prompts.into_iter().enumerate() {
-                let w_id = workers.get(idx % workers.len().max(1)).map(|w| w.id.clone());
+                // With --model every prompt goes to the NIM pool; otherwise rotate across workers.
+                let w_id = if std::env::var("ROUTER_MODEL").is_ok() {
+                    Some("pi:nim".to_string())
+                } else {
+                    workers.get(idx % workers.len().max(1)).map(|w| w.id.clone())
+                };
                 let r = dispatch_run_async(
                     state.clone(),
                     DispatchOptions {

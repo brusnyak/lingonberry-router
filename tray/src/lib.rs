@@ -178,7 +178,23 @@ pub fn run() {
                     {
                         if let Ok(json) = resp.json::<serde_json::Value>().await {
                             let running = json["overview"]["running"].as_u64().unwrap_or(0);
-                            let tooltip = format!("Lingonberry Router · {running} active · {CORE_ADDR}");
+                            // Build detailed tooltip with caller and model info
+                            let workers_live_vec = json["workers_live"].as_array().cloned().unwrap_or_default();
+                            let workers_live = workers_live_vec.as_slice();
+                            let mut tooltip_parts = vec![format!("Lingonberry Router · {running} active · {CORE_ADDR}")];
+                            if !workers_live.is_empty() {
+                                for w in workers_live {
+                                    let worker = w["worker"].as_str().unwrap_or("?");
+                                    let caller = w["caller"].as_str().unwrap_or("unknown");
+                                    let model = w["model"].as_str().unwrap_or("?");
+                                    let provider = w["provider"].as_str().unwrap_or("?");
+                                    let key = w["key"].as_str().unwrap_or("?");
+                                    tooltip_parts.push(format!(
+                                        "  [{worker}] caller={caller} provider={provider} model={model} key={key}"
+                                    ));
+                                }
+                            }
+                            let tooltip = tooltip_parts.join("\n");
                             let _ = tray.set_tooltip(Some(&tooltip));
                             #[cfg(target_os = "macos")]
                             {
@@ -192,9 +208,6 @@ pub fn run() {
             });
 
             // Test hook: LINGONBERRY_SHOW_POPOVER=1 opens the popover at launch (used for screenshots).
-            if std::env::var("LINGONBERRY_SHOW_POPOVER").is_ok() {
-                toggle_popover(&app_handle, None);
-            }
 
             // Hide popover automatically when it loses focus (standard menu-bar feel).
             // Hide only after the popover has really had focus. An accessory app often never gets focus
