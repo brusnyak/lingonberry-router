@@ -1,10 +1,13 @@
 use crate::types::{
-    EdgeCondition, GraphEdge, GraphNode, GraphNodeKind, GraphSpec,
+    CognitiveMode, CriticalPathNodeMetric, CriticalPathSummary, EdgeCondition, GraphEdge,
+    GraphNode, GraphNodeKind, GraphSpec,
 };
 use anyhow::{bail, Result};
 use chrono::Utc;
+use petgraph::algo::toposort;
+use petgraph::graph::{DiGraph, NodeIndex};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use uuid::Uuid;
 
 pub struct GraphBuilder {
@@ -101,7 +104,28 @@ pub fn validate_and_finalize_graph(
         }
     }
 
-    // Verify all cycles are bounded retry cycles rather than accidental unbounded loops.
+    // Build petgraph DAG from forward (non-retry) edges and reject cycles in forward topology.
+    let mut forward_dag = DiGraph::<String, ()>::new();
+    let mut idx_map: HashMap<String, NodeIndex> = HashMap::new();
+    for n in &nodes {
+        let idx = forward_dag.add_node(n.id.clone());
+        idx_map.insert(n.id.clone(), idx);
+    }
+    for e in &edges {
+        if !matches!(e.condition, EdgeCondition::OnFailureRetry) {
+            if let (Some(&u), Some(&v)) = (idx_map.get(&e.from), idx_map.get(&e.to)) {
+                forward_dag.add_edge(u, v, ());
+            }
+        }
+    }
+    if let Err(cycle) = toposort(&forward_dag, None) {
+        let id_str = &forward_dag[cycle.node_id()];
+        bail!(
+            "unbounded cycle detected in forward DAG involving node '{id_str}': back-edges must use EdgeCondition::OnFailureRetry with max_iterations >= 1"
+        );
+    }
+
+    // Also inspect full graph including retry edges: every cycle must contain a bounded retry edge.
     let mut adj: BTreeMap<&str, Vec<&GraphEdge>> = BTreeMap::new();
     for e in &edges {
         adj.entry(e.from.as_str()).or_default().push(e);
@@ -169,7 +193,7 @@ pub fn compute_graph_digest(
     });
     let mut hasher = Sha256::new();
     hasher.update(payload.to_string().as_bytes());
-    hex::encode(hasher.finalize())
+    format!("{:x}", hasher.finalize())
 }
 
 pub fn evaluate_edge_condition(
@@ -201,6 +225,227 @@ pub fn evaluate_edge_condition(
     }
 }
 
+fn estimate_node_ms(node: &GraphNode) -> u64 {
+    match node.kind {
+        GraphNodeKind::Agent => {
+            let len = node.prompt.as_deref().map(|p| p.len()).unwrap_or(80) as u64;
+            (1800 + len * 12).clamp(1800, 12000)
+        }
+        GraphNodeKind::Gate => 1200,
+        GraphNodeKind::HumanCheckpoint => 500,
+        GraphNodeKind::NestedGraph => 4500,
+    }
+}
+
+/// Computes levelized execution waves and two-pass Critical Path Method (CPM) slack analysis.
+pub fn critical_path_analysis(graph: &GraphSpec) -> CriticalPathSummary {
+    let mut forward = DiGraph::<String, ()>::new();
+    let mut idx_map: HashMap<String, NodeIndex> = HashMap::new();
+    let mut node_map: HashMap<String, &GraphNode> = HashMap::new();
+    for n in &graph.nodes {
+        let idx = forward.add_node(n.id.clone());
+        idx_map.insert(n.id.clone(), idx);
+        node_map.insert(n.id.clone(), n);
+    }
+
+    let mut preds: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut succs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for e in &graph.edges {
+        if matches!(e.condition, EdgeCondition::OnFailureRetry) {
+            continue;
+        }
+        if let (Some(&u), Some(&v)) = (idx_map.get(&e.from), idx_map.get(&e.to)) {
+            forward.add_edge(u, v, ());
+            preds.entry(e.to.clone()).or_default().push(e.from.clone());
+            succs.entry(e.from.clone()).or_default().push(e.to.clone());
+        }
+    }
+
+    let order: Vec<String> = match toposort(&forward, None) {
+        Ok(indices) => indices.into_iter().map(|i| forward[i].clone()).collect(),
+        Err(_) => graph.nodes.iter().map(|n| n.id.clone()).collect(),
+    };
+
+    // Wave levels (level 0 = roots)
+    let mut wave_level: BTreeMap<String, usize> = BTreeMap::new();
+    for id in &order {
+        let lvl = preds
+            .get(id)
+            .map(|ps| {
+                ps.iter()
+                    .filter_map(|p| wave_level.get(p))
+                    .map(|l| l + 1)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        wave_level.insert(id.clone(), lvl);
+    }
+    let max_lvl = wave_level.values().copied().max().unwrap_or(0);
+    let mut waves: Vec<Vec<String>> = vec![Vec::new(); max_lvl + 1];
+    for id in &order {
+        let lvl = wave_level.get(id).copied().unwrap_or(0);
+        waves[lvl].push(id.clone());
+    }
+
+    // Forward pass: ES / EF
+    let mut es: BTreeMap<String, u64> = BTreeMap::new();
+    let mut ef: BTreeMap<String, u64> = BTreeMap::new();
+    let mut est: BTreeMap<String, u64> = BTreeMap::new();
+    for id in &order {
+        let dur = node_map.get(id).map(|n| estimate_node_ms(n)).unwrap_or(1000);
+        let earliest_start = preds
+            .get(id)
+            .map(|ps| ps.iter().filter_map(|p| ef.get(p).copied()).max().unwrap_or(0))
+            .unwrap_or(0);
+        es.insert(id.clone(), earliest_start);
+        ef.insert(id.clone(), earliest_start + dur);
+        est.insert(id.clone(), dur);
+    }
+
+    let total_est_ms = ef.values().copied().max().unwrap_or(0);
+
+    // Backward pass: LS / LF
+    let mut ls: BTreeMap<String, u64> = BTreeMap::new();
+    let mut lf: BTreeMap<String, u64> = BTreeMap::new();
+    for id in order.iter().rev() {
+        let dur = est.get(id).copied().unwrap_or(1000);
+        let latest_finish = succs
+            .get(id)
+            .and_then(|ss| ss.iter().filter_map(|s| ls.get(s).copied()).min())
+            .unwrap_or(total_est_ms);
+        lf.insert(id.clone(), latest_finish);
+        ls.insert(id.clone(), latest_finish.saturating_sub(dur));
+    }
+
+    let mut critical_node_ids = Vec::new();
+    let mut node_metrics = Vec::with_capacity(order.len());
+    for id in &order {
+        let est_ms = est.get(id).copied().unwrap_or(1000);
+        let earliest_start_ms = es.get(id).copied().unwrap_or(0);
+        let earliest_finish_ms = ef.get(id).copied().unwrap_or(est_ms);
+        let latest_start_ms = ls.get(id).copied().unwrap_or(0);
+        let slack_ms = latest_start_ms.saturating_sub(earliest_start_ms);
+        let on_critical_path = slack_ms == 0;
+        if on_critical_path {
+            critical_node_ids.push(id.clone());
+        }
+        let label = node_map
+            .get(id)
+            .map(|n| n.label.clone())
+            .unwrap_or_else(|| id.clone());
+        node_metrics.push(CriticalPathNodeMetric {
+            node_id: id.clone(),
+            label,
+            est_ms,
+            earliest_start_ms,
+            earliest_finish_ms,
+            latest_start_ms,
+            slack_ms,
+            on_critical_path,
+        });
+    }
+
+    CriticalPathSummary {
+        graph_id: graph.id.clone(),
+        total_est_ms,
+        wave_count: waves.len(),
+        critical_node_ids,
+        waves,
+        nodes: node_metrics,
+    }
+}
+
+pub fn export_mermaid(graph: &GraphSpec) -> String {
+    let cp = critical_path_analysis(graph);
+    let crit_set: BTreeSet<&str> = cp.critical_node_ids.iter().map(|s| s.as_str()).collect();
+    let mut out = String::from("flowchart LR\n");
+    for n in &graph.nodes {
+        let safe_label = n.label.replace('"', "'");
+        let mode_badge = n
+            .cognitive_mode
+            .map(|m| format!(" [{}]", m.as_str()))
+            .unwrap_or_default();
+        let node_decl = match n.kind {
+            GraphNodeKind::Agent => format!("  {}[\"{}{}\"]", n.id, safe_label, mode_badge),
+            GraphNodeKind::Gate => format!("  {}{{\"{}\"}}", n.id, safe_label),
+            GraphNodeKind::HumanCheckpoint => format!("  {}((\"{}\"))", n.id, safe_label),
+            GraphNodeKind::NestedGraph => format!("  {}[[\"{}\"]]", n.id, safe_label),
+        };
+        out.push_str(&node_decl);
+        out.push('\n');
+        if crit_set.contains(n.id.as_str()) {
+            out.push_str(&format!(
+                "  style {} stroke:#e03131,stroke-width:2px\n",
+                n.id
+            ));
+        }
+    }
+    for e in &graph.edges {
+        let label = match e.condition {
+            EdgeCondition::Always => "always".to_string(),
+            EdgeCondition::GatePassed => "gate_passed".to_string(),
+            EdgeCondition::OutputContains => format!(
+                "contains: {}",
+                e.match_pattern.as_deref().unwrap_or("*")
+            ),
+            EdgeCondition::OnFailureRetry => format!("retry <= {}", e.max_iterations),
+        };
+        if matches!(e.condition, EdgeCondition::OnFailureRetry) {
+            out.push_str(&format!("  {} -.->|{}| {}\n", e.from, label, e.to));
+        } else {
+            out.push_str(&format!("  {} -->|{}| {}\n", e.from, label, e.to));
+        }
+    }
+    out
+}
+
+pub fn export_dot(graph: &GraphSpec) -> String {
+    let cp = critical_path_analysis(graph);
+    let crit_set: BTreeSet<&str> = cp.critical_node_ids.iter().map(|s| s.as_str()).collect();
+    let mut out = format!("digraph \"{}\" {{\n  rankdir=LR;\n", graph.id);
+    for n in &graph.nodes {
+        let safe_label = n.label.replace('"', "\\\"");
+        let shape = match n.kind {
+            GraphNodeKind::Agent => "box",
+            GraphNodeKind::Gate => "diamond",
+            GraphNodeKind::HumanCheckpoint => "doublecircle",
+            GraphNodeKind::NestedGraph => "component",
+        };
+        let color = if crit_set.contains(n.id.as_str()) {
+            ",color=\"#e03131\",penwidth=2"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "  \"{}\" [label=\"{}\",shape={}{}];\n",
+            n.id, safe_label, shape, color
+        ));
+    }
+    for e in &graph.edges {
+        let style = if matches!(e.condition, EdgeCondition::OnFailureRetry) {
+            ",style=dashed"
+        } else {
+            ""
+        };
+        let lbl = match e.condition {
+            EdgeCondition::Always => "always".to_string(),
+            EdgeCondition::GatePassed => "gate_passed".to_string(),
+            EdgeCondition::OutputContains => e
+                .match_pattern
+                .clone()
+                .unwrap_or_else(|| "contains".into()),
+            EdgeCondition::OnFailureRetry => format!("retry({})", e.max_iterations),
+        };
+        out.push_str(&format!(
+            "  \"{}\" -> \"{}\" [label=\"{}\"{}];\n",
+            e.from, e.to, lbl, style
+        ));
+    }
+    out.push_str("}\n");
+    out
+}
+
 pub fn default_preset_graphs() -> Vec<GraphSpec> {
     let spec_pr = GraphBuilder::new(
         "Spec-to-PR Gate Loop",
@@ -219,6 +464,8 @@ pub fn default_preset_graphs() -> Vec<GraphSpec> {
         sandbox_tier: Some("seatbelt".into()),
         x: 60.0,
         y: 80.0,
+        path_globs: vec!["PLAN.md".into()],
+        cognitive_mode: Some(CognitiveMode::Plan),
     })
     .add_node(GraphNode {
         id: "implement".into(),
@@ -231,6 +478,8 @@ pub fn default_preset_graphs() -> Vec<GraphSpec> {
         sandbox_tier: Some("seatbelt".into()),
         x: 280.0,
         y: 80.0,
+        path_globs: vec!["src/**".into(), "core/**".into()],
+        cognitive_mode: Some(CognitiveMode::Execute),
     })
     .add_node(GraphNode {
         id: "verify_gate".into(),
@@ -243,6 +492,8 @@ pub fn default_preset_graphs() -> Vec<GraphSpec> {
         sandbox_tier: Some("seatbelt".into()),
         x: 500.0,
         y: 80.0,
+        path_globs: Vec::new(),
+        cognitive_mode: Some(CognitiveMode::Verify),
     })
     .add_node(GraphNode {
         id: "human_signoff".into(),
@@ -255,6 +506,8 @@ pub fn default_preset_graphs() -> Vec<GraphSpec> {
         sandbox_tier: None,
         x: 720.0,
         y: 80.0,
+        path_globs: Vec::new(),
+        cognitive_mode: Some(CognitiveMode::Decide),
     })
     .add_edge(GraphEdge {
         from: "plan".into(),
@@ -303,6 +556,8 @@ pub fn default_preset_graphs() -> Vec<GraphSpec> {
         sandbox_tier: Some("docker".into()),
         x: 80.0,
         y: 80.0,
+        path_globs: vec!["core/**".into()],
+        cognitive_mode: Some(CognitiveMode::Gather),
     })
     .add_node(GraphNode {
         id: "gitleaks_gate".into(),
@@ -315,6 +570,8 @@ pub fn default_preset_graphs() -> Vec<GraphSpec> {
         sandbox_tier: Some("seatbelt".into()),
         x: 340.0,
         y: 80.0,
+        path_globs: Vec::new(),
+        cognitive_mode: Some(CognitiveMode::Verify),
     })
     .add_node(GraphNode {
         id: "brief".into(),
@@ -327,6 +584,8 @@ pub fn default_preset_graphs() -> Vec<GraphSpec> {
         sandbox_tier: Some("seatbelt".into()),
         x: 600.0,
         y: 80.0,
+        path_globs: Vec::new(),
+        cognitive_mode: Some(CognitiveMode::Monitor),
     })
     .add_edge(GraphEdge {
         from: "audit".into(),
@@ -365,6 +624,8 @@ mod tests {
                 sandbox_tier: None,
                 x: 0.0,
                 y: 0.0,
+                path_globs: Vec::new(),
+                cognitive_mode: None,
             })
             .add_node(GraphNode {
                 id: "b".into(),
@@ -377,6 +638,8 @@ mod tests {
                 sandbox_tier: None,
                 x: 100.0,
                 y: 0.0,
+                path_globs: Vec::new(),
+                cognitive_mode: None,
             })
             .add_edge(GraphEdge {
                 from: "a".into(),
@@ -397,6 +660,18 @@ mod tests {
 
         let presets = default_preset_graphs();
         assert_eq!(presets.len(), 2);
-        assert!(presets[0].sha256_digest.len() == 64);
+        assert_eq!(presets[0].sha256_digest.len(), 64);
+
+        let cp = critical_path_analysis(&presets[0]);
+        assert!(cp.total_est_ms > 0);
+        assert!(!cp.critical_node_ids.is_empty());
+        assert_eq!(cp.wave_count, 4);
+
+        let mmd = export_mermaid(&presets[0]);
+        assert!(mmd.contains("flowchart LR"));
+        assert!(mmd.contains("verify_gate -.->|retry <= 2| implement"));
+
+        let dot = export_dot(&presets[0]);
+        assert!(dot.contains("digraph \"graph-spec-pr-loop\""));
     }
 }

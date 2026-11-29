@@ -663,20 +663,36 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
     out
 }
 
-/// Models offered to `pi` per provider: the configured default, plus the NIM Nemotron pool.
-fn pi_models(provider: &str, default_model: &str) -> Vec<String> {
+/// Models offered to `pi` and `/v1/models` per provider: the configured default, plus known pool models.
+pub fn provider_models(provider: &str, default_model: &str) -> Vec<String> {
     let mut models = vec![default_model.to_string()];
-    if provider == "nim" {
-        for m in [
+    let extras: &[&str] = match provider {
+        "nim" => &[
             "nvidia/nemotron-3-ultra-550b-a55b",
             "nvidia/nemotron-3.5-bolt-e4b",
             "nvidia/nemotron-3.5-super-vl-120b-a12b",
             "nvidia/nemotron-3.5-lightning-30b-a3b",
             "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-        ] {
-            if m != default_model {
-                models.push(m.to_string());
-            }
+        ],
+        "google" => &[
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-4-neon",
+        ],
+        "deepseek" => &[
+            "deepseek-chat",
+            "deepseek-v4-flash",
+            "deepseek-reasoner",
+        ],
+        "groq" => &[
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+        ],
+        _ => &[],
+    };
+    for m in extras {
+        if *m != default_model && !models.iter().any(|existing| existing == m) {
+            models.push((*m).to_string());
         }
     }
     models
@@ -724,7 +740,7 @@ pub fn configure_pi_rust(home: &Path, disc: &DiscoveryData) -> Result<(), Box<dy
                 "baseUrl": proxy_base,
                 "api": "openai-completions",
                 "apiKey": local_token,
-                "models": pi_models(prov, &model_id)
+                "models": provider_models(prov, &model_id)
                     .iter()
                     .map(|id| serde_json::json!({"id": id, "name": id}))
                     .collect::<Vec<_>>(),
@@ -756,11 +772,13 @@ pub async fn probe_provider_models(
     api_key: &str,
 ) -> anyhow::Result<Vec<String>> {
     let endpoint = format!("{}/models", base_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
+    let client = crate::agents::shared_http_client();
+    let resp = client
+        .get(&endpoint)
         .timeout(std::time::Duration::from_secs(12))
-        .user_agent("lingonberry-router/0.1")
-        .build()?;
-    let resp = client.get(&endpoint).bearer_auth(api_key).send().await?;
+        .bearer_auth(api_key)
+        .send()
+        .await?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();

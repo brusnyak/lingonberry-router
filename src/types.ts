@@ -84,6 +84,9 @@ export interface Run {
   live_api?: boolean;
   tokens_in?: number | null;
   tokens_out?: number | null;
+  cognitive_mode?: CognitiveMode | null;
+  recall_hits?: string[];
+  stall_count?: number;
 }
 
 export interface Overview {
@@ -155,6 +158,9 @@ export interface SessionRow {
   sandbox_tier?: string | null;
   complexity_tier?: string | null;
   spec_id?: string | null;
+  cognitive_mode?: CognitiveMode | null;
+  recall_hits?: string[];
+  stall_count?: number;
 }
 
 export type JobHealth = 'healthy' | 'running' | 'crashed' | 'auto_healed' | 'paused';
@@ -377,6 +383,8 @@ export interface Snapshot {
   trusted_workspaces?: TrustedWorkspace[];
   indexed_skills_count?: number;
   prompt_templates_count?: number;
+  hermes?: HermesLearningSummary | null;
+  learning_settings?: LearningSettings | null;
 }
 
 export interface DispatchEvent {
@@ -432,6 +440,8 @@ export interface GraphNode {
   sandbox_tier?: string | null;
   x: number;
   y: number;
+  path_globs?: string[];
+  cognitive_mode?: CognitiveMode | null;
 }
 
 export type EdgeCondition = 'always' | 'gate_passed' | 'output_contains' | 'on_failure_retry';
@@ -657,6 +667,129 @@ export interface RenderedPrompt {
   missing_variables: string[];
 }
 
+export type CognitiveMode = 'gather' | 'plan' | 'decide' | 'execute' | 'verify' | 'monitor';
+
+export interface DevelopmentStageSignals {
+  git_dirty_files: number;
+  recent_failures_on_targets: number;
+  has_active_spec: boolean;
+  complexity_tier: string;
+  matched_paths: string[];
+  rationale: string;
+}
+
+export interface LearningSettings {
+  auto_promote_dag: boolean;
+  hermes_auto_propose: boolean;
+  hermes_auto_apply_passed: boolean;
+  stall_timeout_s: number;
+  owner_channel_ids: string[];
+}
+
+export interface RoutingPrior {
+  key: string;
+  cognitive_mode: string;
+  task_class: string;
+  worker: string;
+  model: string | null;
+  attempts: number;
+  successes: number;
+  stalls: number;
+  avg_elapsed_ms: number;
+  updated_at: number;
+}
+
+export interface SkillPatchProposal {
+  id: string;
+  created_at: string;
+  status: 'pending' | 'applied' | 'rejected' | string;
+  target_path: string;
+  title: string;
+  rationale: string;
+  diff_text: string;
+  trigger_signature: string;
+}
+
+export interface HermesLearningSummary {
+  enabled: boolean;
+  auto_apply_passed: boolean;
+  fts_indexed_runs: number;
+  priors_count: number;
+  pending_proposals: number;
+  applied_proposals: number;
+  stalled_runs_detected: number;
+  priors: RoutingPrior[];
+  proposals: SkillPatchProposal[];
+}
+
+export interface CriticalPathNodeMetric {
+  node_id: string;
+  label: string;
+  est_ms: number;
+  earliest_start_ms: number;
+  earliest_finish_ms: number;
+  latest_start_ms: number;
+  slack_ms: number;
+  on_critical_path: boolean;
+}
+
+export interface CriticalPathSummary {
+  graph_id: string;
+  total_est_ms: number;
+  wave_count: number;
+  critical_node_ids: string[];
+  waves: string[][];
+  nodes: CriticalPathNodeMetric[];
+}
+
+export interface ChopEvalMetrics {
+  strategy: string;
+  prompts_evaluated: number;
+  gate_pass_rate: number;
+  avg_makespan_ms: number;
+  total_tokens: number;
+  rpm_calls: number;
+  path_lease_overlap_rate: number;
+  valid_dag_rate: number;
+  auto_promoted_count: number;
+}
+
+export interface ChopEvalCaseResult {
+  id: string;
+  title: string;
+  cognitive_mode: CognitiveMode;
+  auto_promoted: boolean;
+  branch_count: number;
+  single_shot_ms: number;
+  structural_ms: number;
+  llm_planner_ms: number;
+  structural_overlap_count: number;
+  llm_overlap_count: number;
+  gate_passed: boolean;
+}
+
+export interface ChopEvalReport {
+  evaluated_at: string;
+  live_api_used: boolean;
+  recommended_default: string;
+  strategies: ChopEvalMetrics[];
+  cases: ChopEvalCaseResult[];
+}
+
+export interface StatusHeartbeat {
+  ts: number;
+  running: number;
+  live_workers: number;
+  completed_24h: number;
+  failed_24h: number;
+  waiting_checkpoints: number;
+  pending_tickets: number;
+  pending_proposals: number;
+  rpm_used_total: number;
+  ram_used_pct: number;
+  rss_mb: number;
+}
+
 export interface HygieneReport {
   pruned_runs: number;
   pruned_receipts: number;
@@ -665,4 +798,3 @@ export interface HygieneReport {
   vacuumed: boolean;
   ran_at: string;
 }
-

@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod capabilities;
 pub mod channels;
+pub mod chopper;
 pub mod config;
 pub mod cron;
 pub mod discovery;
@@ -8,6 +9,7 @@ pub mod env_scope;
 pub mod events;
 pub mod graph_builder;
 pub mod harness;
+pub mod hermes;
 pub mod hygiene;
 pub mod keychain;
 pub mod library;

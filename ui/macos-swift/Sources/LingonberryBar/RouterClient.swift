@@ -397,6 +397,94 @@ actor RouterClient {
         let wrapper = try JSONDecoder().decode(HygieneResponsePayload.self, from: data)
         return wrapper.report
     }
+
+    func statusHeartbeat() async throws -> StatusHeartbeat {
+        let data = try await perform(method: "GET", path: "/api/status", timeout: 4)
+        return try JSONDecoder().decode(StatusHeartbeat.self, from: data)
+    }
+
+    func reindexSkills(cwd: String? = nil) async throws -> Snapshot? {
+        var path = "/api/skills/reindex"
+        if let cwd = cwd, !cwd.isEmpty {
+            var c = URLComponents()
+            c.path = path
+            c.queryItems = [URLQueryItem(name: "cwd", value: cwd)]
+            path = c.string ?? path
+        }
+        let data = try await perform(method: "POST", path: path)
+        return try JSONDecoder().decode(ActionSnapshotResponsePayload.self, from: data).snapshot
+    }
+
+    func saveSkillVaults(paths: [String]) async throws -> Snapshot? {
+        let body: [String: Any] = ["paths": paths]
+        let data = try await perform(method: "POST", path: "/api/skills/vaults", body: body)
+        return try JSONDecoder().decode(ActionSnapshotResponsePayload.self, from: data).snapshot
+    }
+
+    func renderPrompt(id: String, variables: [String: String], cwd: String? = nil) async throws -> RenderedPrompt {
+        var body: [String: Any] = ["id": id, "variables": variables]
+        if let cwd = cwd, !cwd.isEmpty { body["cwd"] = cwd }
+        let data = try await perform(method: "POST", path: "/api/prompts/render", body: body)
+        let resp = try JSONDecoder().decode(RenderedPromptResponse.self, from: data)
+        if let rendered = resp.rendered {
+            return rendered
+        }
+        throw RouterClientError.httpError(404, resp.error ?? "Prompt render failed")
+    }
+
+    func revokeWorkspaceTrust(path: String) async throws -> Snapshot? {
+        let body: [String: Any] = ["path": path]
+        let data = try await perform(method: "DELETE", path: "/api/workspaces/trust", body: body)
+        return try JSONDecoder().decode(ActionSnapshotResponsePayload.self, from: data).snapshot
+    }
+
+    func exportGraph(id: String, format: String = "mermaid") async throws -> GraphExportResponse {
+        let data = try await perform(method: "GET", path: "/api/graphs/\(encodeSegment(id))/export?format=\(encodeSegment(format))")
+        return try JSONDecoder().decode(GraphExportResponse.self, from: data)
+    }
+
+    func criticalPath(graphId: String) async throws -> CriticalPathSummary {
+        let data = try await perform(method: "GET", path: "/api/graphs/\(encodeSegment(graphId))/critical-path")
+        return try JSONDecoder().decode(CriticalPathSummary.self, from: data)
+    }
+
+    func runChopEval(liveApi: Bool = false) async throws -> ChopEvalReport {
+        let body: [String: Any] = ["live_api": liveApi]
+        let data = try await perform(method: "POST", path: "/api/eval/chop", body: body, timeout: 60)
+        return try JSONDecoder().decode(ChopEvalReport.self, from: data)
+    }
+
+    func proposeHermesFromFailures() async throws -> HermesActionResponse {
+        let data = try await perform(method: "POST", path: "/api/hermes/propose")
+        return try JSONDecoder().decode(HermesActionResponse.self, from: data)
+    }
+
+    func approveHermesProposal(id: String) async throws -> HermesActionResponse {
+        let data = try await perform(method: "POST", path: "/api/hermes/proposals/\(encodeSegment(id))/approve")
+        return try JSONDecoder().decode(HermesActionResponse.self, from: data)
+    }
+
+    func rejectHermesProposal(id: String) async throws -> HermesActionResponse {
+        let data = try await perform(method: "POST", path: "/api/hermes/proposals/\(encodeSegment(id))/reject")
+        return try JSONDecoder().decode(HermesActionResponse.self, from: data)
+    }
+
+    func updateLearningSettings(
+        autoPromoteDag: Bool? = nil,
+        hermesAutoPropose: Bool? = nil,
+        hermesAutoApplyPassed: Bool? = nil,
+        stallTimeoutS: Int? = nil,
+        ownerChannelIds: [String]? = nil
+    ) async throws -> Snapshot? {
+        var body: [String: Any] = [:]
+        if let v = autoPromoteDag { body["auto_promote_dag"] = v }
+        if let v = hermesAutoPropose { body["hermes_auto_propose"] = v }
+        if let v = hermesAutoApplyPassed { body["hermes_auto_apply_passed"] = v }
+        if let v = stallTimeoutS { body["stall_timeout_s"] = v }
+        if let v = ownerChannelIds { body["owner_channel_ids"] = v }
+        let data = try await perform(method: "POST", path: "/api/settings/learning", body: body)
+        return try JSONDecoder().decode(ActionSnapshotResponsePayload.self, from: data).snapshot
+    }
 }
 
 private struct HygieneResponsePayload: Codable {

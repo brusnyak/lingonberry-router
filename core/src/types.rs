@@ -157,6 +157,14 @@ pub struct Run {
     pub spec_id: Option<String>,
     pub tokens_in: Option<u64>,
     pub tokens_out: Option<u64>,
+    #[serde(default)]
+    pub cognitive_mode: Option<CognitiveMode>,
+    #[serde(default)]
+    pub recall_hits: Vec<String>,
+    #[serde(default)]
+    pub patch_proposal_ids: Vec<String>,
+    #[serde(default)]
+    pub stall_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +254,12 @@ pub struct SessionRow {
     pub complexity_tier: Option<String>,
     #[serde(default)]
     pub spec_id: Option<String>,
+    #[serde(default)]
+    pub cognitive_mode: Option<CognitiveMode>,
+    #[serde(default)]
+    pub recall_hits: Vec<String>,
+    #[serde(default)]
+    pub stall_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +422,8 @@ pub struct Snapshot {
     pub indexed_skills_count: usize,
     #[serde(default)]
     pub prompt_templates_count: usize,
+    #[serde(default)]
+    pub hermes: Option<HermesLearningSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -490,6 +506,10 @@ pub struct GraphNode {
     pub x: f64,
     #[serde(default)]
     pub y: f64,
+    #[serde(default)]
+    pub path_globs: Vec<String>,
+    #[serde(default)]
+    pub cognitive_mode: Option<CognitiveMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,6 +759,10 @@ pub struct Receipt {
     /// Artifacts: outputs and gate results.
     #[serde(default)]
     pub artifacts: ReceiptArtifacts,
+    #[serde(default)]
+    pub cognitive_mode: Option<CognitiveMode>,
+    #[serde(default)]
+    pub steering_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1052,4 +1076,184 @@ pub struct HygieneReport {
     pub memory_hashes_tracked: usize,
     pub vector_index_status: String,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CognitiveMode {
+    Gather,
+    Plan,
+    Decide,
+    #[default]
+    Execute,
+    Verify,
+    Monitor,
+}
+
+impl CognitiveMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CognitiveMode::Gather => "gather",
+            CognitiveMode::Plan => "plan",
+            CognitiveMode::Decide => "decide",
+            CognitiveMode::Execute => "execute",
+            CognitiveMode::Verify => "verify",
+            CognitiveMode::Monitor => "monitor",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gather" => CognitiveMode::Gather,
+            "plan" => CognitiveMode::Plan,
+            "decide" => CognitiveMode::Decide,
+            "verify" => CognitiveMode::Verify,
+            "monitor" => CognitiveMode::Monitor,
+            _ => CognitiveMode::Execute,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DevelopmentStageSignals {
+    pub git_dirty_files: usize,
+    pub recent_failures_on_targets: usize,
+    pub has_active_spec: bool,
+    pub complexity_tier: String,
+    pub matched_paths: Vec<String>,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptChopStrategy {
+    SingleShot,
+    Structural,
+    LlmDagPlanner,
+}
+
+impl PromptChopStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PromptChopStrategy::SingleShot => "single_shot",
+            PromptChopStrategy::Structural => "structural",
+            PromptChopStrategy::LlmDagPlanner => "llm_dag_planner",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChopEvalMetrics {
+    pub strategy: String,
+    pub prompts_evaluated: usize,
+    pub gate_pass_rate: f64,
+    pub avg_makespan_ms: f64,
+    pub total_tokens: u64,
+    pub rpm_calls: usize,
+    pub path_lease_overlap_rate: f64,
+    pub valid_dag_rate: f64,
+    pub auto_promoted_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChopEvalCaseResult {
+    pub id: String,
+    pub title: String,
+    pub cognitive_mode: CognitiveMode,
+    pub auto_promoted: bool,
+    pub branch_count: usize,
+    pub single_shot_ms: u64,
+    pub structural_ms: u64,
+    pub llm_planner_ms: u64,
+    pub structural_overlap_count: usize,
+    pub llm_overlap_count: usize,
+    pub gate_passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChopEvalReport {
+    pub evaluated_at: String,
+    pub live_api_used: bool,
+    pub recommended_default: String,
+    pub strategies: Vec<ChopEvalMetrics>,
+    pub cases: Vec<ChopEvalCaseResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutingPrior {
+    pub key: String,
+    pub cognitive_mode: String,
+    pub task_class: String,
+    pub worker: String,
+    pub model: Option<String>,
+    pub attempts: u64,
+    pub successes: u64,
+    pub stalls: u64,
+    pub avg_elapsed_ms: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillPatchProposal {
+    pub id: String,
+    pub created_at: String,
+    pub status: String, // "pending" | "applied" | "rejected"
+    pub target_path: String,
+    pub title: String,
+    pub rationale: String,
+    pub diff_text: String,
+    pub trigger_signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HermesLearningSummary {
+    pub enabled: bool,
+    pub auto_apply_passed: bool,
+    pub fts_indexed_runs: usize,
+    pub priors_count: usize,
+    pub pending_proposals: usize,
+    pub applied_proposals: usize,
+    pub stalled_runs_detected: usize,
+    #[serde(default)]
+    pub priors: Vec<RoutingPrior>,
+    #[serde(default)]
+    pub proposals: Vec<SkillPatchProposal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CriticalPathNodeMetric {
+    pub node_id: String,
+    pub label: String,
+    pub est_ms: u64,
+    pub earliest_start_ms: u64,
+    pub earliest_finish_ms: u64,
+    pub latest_start_ms: u64,
+    pub slack_ms: u64,
+    pub on_critical_path: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CriticalPathSummary {
+    pub graph_id: String,
+    pub total_est_ms: u64,
+    pub wave_count: usize,
+    pub critical_node_ids: Vec<String>,
+    pub waves: Vec<Vec<String>>,
+    pub nodes: Vec<CriticalPathNodeMetric>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusHeartbeat {
+    pub ts: f64,
+    pub running: usize,
+    pub live_workers: usize,
+    pub completed_24h: usize,
+    pub failed_24h: usize,
+    pub waiting_checkpoints: usize,
+    pub pending_tickets: usize,
+    pub pending_proposals: usize,
+    pub rpm_used_total: usize,
+    pub ram_used_pct: f64,
+    pub rss_mb: f64,
+}
+
 

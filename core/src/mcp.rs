@@ -1,14 +1,20 @@
-use crate::agents::{apply_self_config_targets, build_self_config_plan, route_prompt_with_budget};
-use crate::config::ExecutionMode;
+use crate::agents::{
+    apply_self_config_targets, build_self_config_plan, route_prompt_with_context,
+    shared_http_client,
+};
+use crate::chopper::{chop_prompt_structurally, run_chop_eval};
+use crate::config::{ensure_api_token, Config, ExecutionMode};
 use crate::discovery::scan_discovery_with_scope;
 use crate::env_scope::{check_workspace_trust, resolve_env_scope};
+use crate::graph_builder::{critical_path_analysis, export_dot, export_mermaid};
+use crate::hermes::build_hermes_summary;
 use crate::library::{index_skill_catalog, list_prompts, read_cold_skill, render_prompt_template};
 use crate::registry::Registry;
 use crate::server::{
     create_and_save_graph, dispatch_fanout_batch, dispatch_run_async, start_graph_execution,
     AppState, DispatchOptions, FanoutRequest,
 };
-use crate::types::{GraphEdge, GraphNode, RunState};
+use crate::types::{CognitiveMode, GraphEdge, GraphNode, GraphNodeKind, RunState};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -203,6 +209,33 @@ pub fn mcp_tools_catalog() -> Value {
                         "cwd": { "type": "string" }
                     }
                 }
+            },
+            {
+                "name": "lingonberry_eval_chop",
+                "description": "Run the 20-prompt empirical benchmark comparing SingleShot, Structural disjoint-glob DAG chopping, and LlmDagPlanner on zero-overlap, critical-path makespan, and planner token overhead.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "live_api": { "type": "boolean", "default": false }
+                    }
+                }
+            },
+            {
+                "name": "lingonberry_hermes_status",
+                "description": "Inspect Hermes-style self-improving learning summary: SQLite FTS5 session recall count, outcome-weighted routing priors, stalled runs broken, and pending skill/steering patch proposals.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "lingonberry_graph_export",
+                "description": "Export a GraphSpec as Mermaid flowchart or Graphviz DOT syntax along with two-pass CPM critical-path timing and float slack metrics.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "graph_id": { "type": "string" },
+                        "format": { "type": "string", "default": "mermaid", "description": "mermaid | dot" }
+                    },
+                    "required": ["graph_id"]
+                }
             }
         ]
     })
@@ -289,8 +322,17 @@ async fn call_mcp_tool(tool_name: &str, args: &Value, state: &AppState) -> Value
                 state.discovery.lock().unwrap().clone()
             };
             let reg = Registry::new(&disc, &cfg);
-            let receipt = route_prompt_with_budget(
-                prompt, phase, caller, &disc, &reg, worktree, true, allow_paid,
+            let receipt = route_prompt_with_context(
+                prompt,
+                phase,
+                caller,
+                &disc,
+                &reg,
+                worktree,
+                true,
+                allow_paid,
+                Some(&state.store),
+                cwd_path.as_deref(),
             );
             let _ = state.store.insert_receipt(&receipt);
             serde_json::to_value(receipt).unwrap_or_default()
@@ -300,9 +342,11 @@ async fn call_mcp_tool(tool_name: &str, args: &Value, state: &AppState) -> Value
             if prompt.trim().is_empty() {
                 return json!({ "ok": false, "error": "prompt is required" });
             }
-            if let Some(m) = args["model"].as_str().filter(|s| !s.trim().is_empty()) {
-                std::env::set_var("ROUTER_MODEL", m);
-            }
+            let model_override = args["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let live_api = args["live_api"]
                 .as_bool()
                 .unwrap_or(state.execution == ExecutionMode::Live);
@@ -312,6 +356,7 @@ async fn call_mcp_tool(tool_name: &str, args: &Value, state: &AppState) -> Value
                     prompt,
                     caller: args["caller"].as_str().map(str::to_string).or_else(|| Some("mcp".into())),
                     worker_id: args["worker"].as_str().map(str::to_string),
+                    model_override,
                     phase: "execute".into(),
                     use_worktree: args["worktree"].as_bool().unwrap_or(false),
                     simulate_fault: None,
@@ -339,22 +384,37 @@ async fn call_mcp_tool(tool_name: &str, args: &Value, state: &AppState) -> Value
             let mut prompts = string_vec(&args["prompts"]);
             if prompts.is_empty() {
                 if let Some(base) = single.filter(|s| !s.trim().is_empty()) {
-                    prompts = vec![
-                        format!("[Branch 1/3 · Architecture] {base}"),
-                        format!("[Branch 2/3 · Tests & Gate] {base}"),
-                        format!("[Branch 3/3 · Security] {base}"),
-                    ];
+                    if let Some(dag) = chop_prompt_structurally(&base, 4) {
+                        let branches: Vec<String> = dag
+                            .nodes
+                            .into_iter()
+                            .filter(|n| {
+                                matches!(n.kind, GraphNodeKind::Agent)
+                                    && n.cognitive_mode == Some(CognitiveMode::Execute)
+                            })
+                            .filter_map(|n| n.prompt)
+                            .collect();
+                        if branches.len() >= 2 {
+                            prompts = branches;
+                        }
+                    }
+                    if prompts.is_empty() {
+                        prompts = vec![
+                            format!("[Branch 1/3 · Architecture] {base}"),
+                            format!("[Branch 2/3 · Tests & Gate] {base}"),
+                            format!("[Branch 3/3 · Security] {base}"),
+                        ];
+                    }
                 }
             }
             if prompts.is_empty() {
                 return json!({ "ok": false, "error": "prompts array or prompt string required" });
             }
-            let model = args["model"].as_str().map(str::to_string);
-            if let Some(ref m) = model {
-                if !m.trim().is_empty() {
-                    std::env::set_var("ROUTER_MODEL", m);
-                }
-            }
+            let model = args["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let (group, initial_runs) = dispatch_fanout_batch(
                 state.clone(),
                 FanoutRequest {
@@ -540,6 +600,43 @@ async fn call_mcp_tool(tool_name: &str, args: &Value, state: &AppState) -> Value
                 "trusted_workspaces": state.store.list_trusted_workspaces(),
             })
         }
+        "lingonberry_eval_chop" => {
+            let live_api = args["live_api"].as_bool().unwrap_or(false);
+            let report = run_chop_eval(live_api);
+            serde_json::to_value(report).unwrap_or_default()
+        }
+        "lingonberry_hermes_status" => {
+            let summary = build_hermes_summary(&state.store, &cfg);
+            let proposals = state.store.list_patch_proposals();
+            json!({
+                "ok": true,
+                "summary": summary,
+                "proposals": proposals,
+            })
+        }
+        "lingonberry_graph_export" => {
+            let graph_id = args["graph_id"].as_str().unwrap_or("");
+            let Some(graph) = state.store.get_graph(graph_id) else {
+                return json!({ "ok": false, "error": format!("graph '{graph_id}' not found") });
+            };
+            let fmt = args["format"]
+                .as_str()
+                .unwrap_or("mermaid")
+                .to_ascii_lowercase();
+            let content = if fmt == "dot" || fmt == "graphviz" {
+                export_dot(&graph)
+            } else {
+                export_mermaid(&graph)
+            };
+            let critical_path = critical_path_analysis(&graph);
+            json!({
+                "ok": true,
+                "graph_id": graph.id,
+                "format": fmt,
+                "content": content,
+                "critical_path": critical_path,
+            })
+        }
         other => json!({ "ok": false, "error": format!("unknown tool: {other}") }),
     }
 }
@@ -561,6 +658,65 @@ pub async fn run_mcp_stdio(state: AppState) -> anyhow::Result<()> {
         }
         let resp = handle_mcp_request(&req, &state).await;
         let serialized = format!("{resp}\n");
+        stdout.write_all(serialized.as_bytes()).await?;
+        stdout.flush().await?;
+    }
+    Ok(())
+}
+
+/// Thin stdio-to-daemon JSON-RPC 2.0 proxy so Claude/Codex/OpenCode MCP sessions do not
+/// duplicate `AppState`, SQLite connections, `sysinfo`, or discovery caches in RAM.
+pub async fn proxy_mcp_stdio_to_daemon(cfg: &Config) -> anyhow::Result<()> {
+    let token = ensure_api_token()?;
+    let url = format!("http://127.0.0.1:{}/api/mcp", cfg.port);
+    let client = shared_http_client();
+    let stdin = BufReader::new(tokio::io::stdin());
+    let mut lines = stdin.lines();
+    let mut stdout = tokio::io::stdout();
+
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if req.get("id").is_none() {
+            continue;
+        }
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let resp_val = match client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&req)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.unwrap_or_else(|e| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": format!("Invalid daemon MCP JSON: {e}") }
+                })
+            }),
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let txt = resp.text().await.unwrap_or_default();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": format!("Daemon HTTP {code}: {txt}") }
+                })
+            }
+            Err(e) => {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": format!("Daemon MCP proxy error: {e}") }
+                })
+            }
+        };
+        let serialized = format!("{resp_val}\n");
         stdout.write_all(serialized.as_bytes()).await?;
         stdout.flush().await?;
     }
@@ -593,7 +749,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_lists_all_14_tools_and_initializes() {
+    async fn mcp_lists_all_17_tools_and_initializes() {
         let st = test_mcp_state();
         let init = handle_mcp_request(
             &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
@@ -608,11 +764,14 @@ mod tests {
         )
         .await;
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 17);
         assert!(tools.iter().any(|t| t["name"] == "lingonberry_fanout"));
         assert!(tools.iter().any(|t| t["name"] == "lingonberry_skills_search"));
         assert!(tools.iter().any(|t| t["name"] == "lingonberry_prompts_render"));
         assert!(tools.iter().any(|t| t["name"] == "lingonberry_trust_status"));
+        assert!(tools.iter().any(|t| t["name"] == "lingonberry_eval_chop"));
+        assert!(tools.iter().any(|t| t["name"] == "lingonberry_hermes_status"));
+        assert!(tools.iter().any(|t| t["name"] == "lingonberry_graph_export"));
     }
 
     #[tokio::test]
@@ -674,5 +833,59 @@ mod tests {
         let g_payload: Value =
             serde_json::from_str(g_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(g_payload["ok"], true);
+        let gid = g_payload["graph"]["id"].as_str().unwrap().to_string();
+
+        let export_resp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "lingonberry_graph_export",
+                    "arguments": { "graph_id": gid, "format": "mermaid" }
+                }
+            }),
+            &st,
+        )
+        .await;
+        let exp_payload: Value =
+            serde_json::from_str(export_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(exp_payload["ok"], true);
+        assert!(exp_payload["content"].as_str().unwrap().contains("flowchart"));
+
+        let eval_resp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "lingonberry_eval_chop",
+                    "arguments": { "live_api": false }
+                }
+            }),
+            &st,
+        )
+        .await;
+        let eval_payload: Value =
+            serde_json::from_str(eval_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(eval_payload["prompt_count"], 20);
+        assert_eq!(eval_payload["structural"]["overlap_count"], 0);
+
+        let hermes_resp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "lingonberry_hermes_status",
+                    "arguments": {}
+                }
+            }),
+            &st,
+        )
+        .await;
+        let hermes_payload: Value =
+            serde_json::from_str(hermes_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hermes_payload["ok"], true);
     }
 }

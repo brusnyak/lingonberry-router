@@ -39,44 +39,50 @@ pub struct SandboxHealth {
 }
 
 pub fn probe_sandbox_health() -> SandboxHealth {
-    let seatbelt_available = cfg!(target_os = "macos")
-        && (Path::new("/usr/bin/sandbox-exec").exists() || which::which("sandbox-exec").is_ok());
+    static CACHED: std::sync::OnceLock<SandboxHealth> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let seatbelt_available = cfg!(target_os = "macos")
+                && (Path::new("/usr/bin/sandbox-exec").exists()
+                    || which::which("sandbox-exec").is_ok());
 
-    let mut docker_available = false;
-    let mut docker_runtime = None;
-    if let Ok(docker_bin) = which::which("docker") {
-        if let Ok(out) = Command::new(&docker_bin).arg("info").output() {
-            if out.status.success() {
-                docker_available = true;
-                let info = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-                docker_runtime = Some(if info.contains("orbstack") {
-                    "OrbStack".into()
-                } else if info.contains("colima") {
-                    "Colima".into()
-                } else {
-                    "Docker Desktop".into()
-                });
+            let mut docker_available = false;
+            let mut docker_runtime = None;
+            if let Ok(docker_bin) = which::which("docker") {
+                if let Ok(out) = Command::new(&docker_bin).arg("info").output() {
+                    if out.status.success() {
+                        docker_available = true;
+                        let info = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                        docker_runtime = Some(if info.contains("orbstack") {
+                            "OrbStack".into()
+                        } else if info.contains("colima") {
+                            "Colima".into()
+                        } else {
+                            "Docker Desktop".into()
+                        });
+                    }
+                }
             }
-        }
-    }
 
-    SandboxHealth {
-        seatbelt_available,
-        docker_available,
-        docker_runtime,
-        default_local_tier: if seatbelt_available {
-            "seatbelt".into()
-        } else {
-            "worktree_only".into()
-        },
-        default_overnight_tier: if docker_available {
-            "docker".into()
-        } else if seatbelt_available {
-            "seatbelt".into()
-        } else {
-            "worktree_only".into()
-        },
-    }
+            SandboxHealth {
+                seatbelt_available,
+                docker_available,
+                docker_runtime,
+                default_local_tier: if seatbelt_available {
+                    "seatbelt".into()
+                } else {
+                    "worktree_only".into()
+                },
+                default_overnight_tier: if docker_available {
+                    "docker".into()
+                } else if seatbelt_available {
+                    "seatbelt".into()
+                } else {
+                    "worktree_only".into()
+                },
+            }
+        })
+        .clone()
 }
 
 /// Builds a strict macOS Seatbelt SBPL profile confining file writes strictly to `worktree_path`

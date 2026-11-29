@@ -19,6 +19,7 @@ pub fn probe_model_capabilities(model_id: Option<&str>, provider: &str, agent: &
     }
 
     if lower_model.contains("reasoning")
+        || lower_model.contains("reasoner")
         || lower_model.contains("ultra")
         || lower_model.contains("r1")
         || lower_model.contains("o1")
@@ -26,6 +27,9 @@ pub fn probe_model_capabilities(model_id: Option<&str>, provider: &str, agent: &
         || lower_model.contains("sonnet")
         || lower_model.contains("opus")
         || lower_model.contains("nano-omni")
+        || lower_model.contains("neon")
+        || lower_model.ends_with("-pro")
+        || lower_model.contains("2.5-pro")
     {
         caps.insert(ModelCapability::Reasoning);
     }
@@ -36,6 +40,7 @@ pub fn probe_model_capabilities(model_id: Option<&str>, provider: &str, agent: &
         || lower_model.contains("sonnet")
         || lower_model.contains("codex")
         || lower_model.contains("qwen3")
+        || lower_model.contains("deepseek")
         || matches!(agent, "claude" | "codex" | "opencode" | "kilo" | "pi")
     {
         caps.insert(ModelCapability::Coding);
@@ -55,6 +60,11 @@ pub fn probe_model_capabilities(model_id: Option<&str>, provider: &str, agent: &
         || lower_model.contains("550b")
         || lower_model.contains("opus")
         || lower_model.contains("sonnet")
+        || lower_model.contains("neon")
+        || lower_model.contains("2.5-pro")
+        || lower_model.contains("gemini-4")
+        || lower_model.contains("reasoner")
+        || lower_model.contains("r1")
         || lower_prov == "openrouter"
         || agent == "claude"
         || agent == "codex"
@@ -67,6 +77,8 @@ pub fn probe_model_capabilities(model_id: Option<&str>, provider: &str, agent: &
         || lower_prov == "groq"
         || lower_prov == "kilo"
         || lower_prov == "opencode"
+        || lower_prov == "deepseek"
+        || (lower_prov == "google" && lower_model.contains("flash"))
         || lower_model.contains(":free")
     {
         caps.insert(ModelCapability::Cheap);
@@ -246,5 +258,18 @@ mod tests {
             evaluate_worker_capabilities(&worker, &["coding".into(), "vision".into()], &["fast".into()]);
         assert_eq!(missing, vec!["vision".to_string()]);
         assert!(score > 0.5 && score < 0.9);
+    }
+
+    #[test]
+    fn probes_orchestrator_and_fast_executor_pairs() {
+        let neon = probe_model_capabilities(Some("gemini-4-neon"), "google", "pi");
+        assert!(neon.contains(&"orchestrator".to_string()));
+        assert!(neon.contains(&"reasoning".to_string()));
+        assert!(neon.contains(&"vision".to_string()));
+
+        let ds = probe_model_capabilities(Some("deepseek-v4-flash"), "deepseek", "pi");
+        assert!(ds.contains(&"fast".to_string()));
+        assert!(ds.contains(&"cheap".to_string()));
+        assert!(ds.contains(&"coding".to_string()));
     }
 }

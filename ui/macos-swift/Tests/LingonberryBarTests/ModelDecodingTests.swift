@@ -131,4 +131,118 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(report.pruned_runs, 12)
         XCTAssertTrue(report.vacuumed)
     }
+
+    func testDecodesStatusHeartbeatHermesChopEvalAndCriticalPath() throws {
+        let heartbeatJson = """
+        {
+          "ts": 1732896005.0,
+          "running": 2,
+          "live_workers": 2,
+          "completed_24h": 14,
+          "failed_24h": 1,
+          "waiting_checkpoints": 1,
+          "pending_tickets": 0,
+          "pending_proposals": 1,
+          "rpm_used_total": 18,
+          "ram_used_pct": 52.4,
+          "rss_mb": 21.8
+        }
+        """.data(using: .utf8)!
+        let hb = try JSONDecoder().decode(StatusHeartbeat.self, from: heartbeatJson)
+        XCTAssertEqual(hb.running, 2)
+        XCTAssertEqual(hb.pending_proposals, 1)
+        XCTAssertLessThan(hb.rss_mb, 30.0)
+
+        let hermesJson = """
+        {
+          "enabled": true,
+          "auto_apply_passed": false,
+          "fts_indexed_runs": 42,
+          "priors_count": 6,
+          "pending_proposals": 1,
+          "applied_proposals": 2,
+          "stalled_runs_detected": 1,
+          "priors": [
+            {
+              "key": "debug_fix::execute::pi:nim",
+              "cognitive_mode": "debug_fix",
+              "task_class": "debug_fix",
+              "worker": "pi:nim",
+              "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+              "attempts": 5,
+              "successes": 4,
+              "stalls": 0,
+              "avg_elapsed_ms": 1820.0,
+              "updated_at": 1732896000.0
+            }
+          ],
+          "proposals": [
+            {
+              "id": "prop-1234",
+              "created_at": "2026-11-29T16:15:00Z",
+              "status": "pending",
+              "target_path": "steering/prop-1234.md",
+              "title": "Guardrail for recurring timeout",
+              "rationale": "Observed 2x repeated error",
+              "diff_text": "+ Enter gather diagnostics first",
+              "trigger_signature": "stall_timeout"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let hermes = try JSONDecoder().decode(HermesLearningSummary.self, from: hermesJson)
+        XCTAssertEqual(hermes.fts_indexed_runs, 42)
+        XCTAssertEqual(hermes.proposals.first?.id, "prop-1234")
+
+        let chopJson = """
+        {
+          "evaluated_at": "2026-11-29T16:20:00Z",
+          "live_api_used": false,
+          "recommended_default": "structural",
+          "strategies": [
+            {
+              "strategy": "structural",
+              "prompts_evaluated": 20,
+              "gate_pass_rate": 0.95,
+              "avg_makespan_ms": 1450.0,
+              "total_tokens": 0,
+              "rpm_calls": 0,
+              "path_lease_overlap_rate": 0.0,
+              "valid_dag_rate": 1.0,
+              "auto_promoted_count": 14
+            }
+          ],
+          "cases": []
+        }
+        """.data(using: .utf8)!
+        let chop = try JSONDecoder().decode(ChopEvalReport.self, from: chopJson)
+        XCTAssertEqual(chop.recommended_default, "structural")
+        XCTAssertEqual(chop.strategies.first?.path_lease_overlap_rate, 0.0)
+
+        let cpJson = """
+        {
+          "graph_id": "preset-fanout-review",
+          "total_est_ms": 4800,
+          "wave_count": 3,
+          "critical_node_ids": ["plan", "build_backend", "verify"],
+          "waves": [["plan"], ["build_backend", "build_ui"], ["verify"]],
+          "nodes": [
+            {
+              "node_id": "plan",
+              "label": "Plan",
+              "est_ms": 1200,
+              "earliest_start_ms": 0,
+              "earliest_finish_ms": 1200,
+              "latest_start_ms": 0,
+              "slack_ms": 0,
+              "on_critical_path": true
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let cp = try JSONDecoder().decode(CriticalPathSummary.self, from: cpJson)
+        XCTAssertEqual(cp.wave_count, 3)
+        XCTAssertEqual(cp.critical_node_ids.count, 3)
+    }
 }
+

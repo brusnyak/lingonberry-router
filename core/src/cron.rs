@@ -314,7 +314,9 @@ fn extract_plist_int(xml: &str, key: &str) -> Option<u64> {
 /// Inspects currently running OS processes matching any registered job command/name
 /// so the operator sees live cron PIDs, CPU, memory, and uptime.
 pub fn scan_live_cron_processes(jobs: &BTreeMap<String, JobRow>) -> Vec<LiveCronProcess> {
-    let mut sys = System::new_all();
+    static CRON_SYS: std::sync::OnceLock<std::sync::Mutex<System>> = std::sync::OnceLock::new();
+    let cell = CRON_SYS.get_or_init(|| std::sync::Mutex::new(System::new()));
+    let mut sys = cell.lock().unwrap();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let my_pid = std::process::id();
     let mut live = Vec::new();
@@ -372,7 +374,7 @@ pub fn scan_live_cron_processes(jobs: &BTreeMap<String, JobRow>) -> Vec<LiveCron
 }
 
 pub fn is_os_pid_alive(pid: u32) -> bool {
-    let mut sys = System::new_all();
+    let mut sys = System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
     sys.process(Pid::from_u32(pid)).is_some()
 }
@@ -413,7 +415,7 @@ pub fn execute_os_cron_command(command: &str) -> (i32, Vec<String>) {
 }
 
 pub fn kill_os_pid(pid: u32) -> bool {
-    let mut sys = System::new_all();
+    let mut sys = System::new();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
     if let Some(p) = sys.process(Pid::from_u32(pid)) {
         return p.kill_with(Signal::Term).unwrap_or_else(|| p.kill());

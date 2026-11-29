@@ -266,7 +266,7 @@ async fn mcp_end_to_end_fanout_and_graph_human_checkpoint_resume() {
     )
     .await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 17);
 
     // 2. Parallel fanout
     let fanout_resp = handle_mcp_request(
@@ -390,4 +390,63 @@ async fn mcp_end_to_end_fanout_and_graph_human_checkpoint_resume() {
     assert_eq!(status_json["ok"], true);
     let stored = state.store.get_graph_execution(&exec_id).unwrap();
     assert_eq!(stored.status, GraphExecutionStatus::Completed);
+
+    // 7. Export graph Mermaid & CPM via MCP
+    let export_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "lingonberry_graph_export",
+                "arguments": { "graph_id": graph_id, "format": "dot" }
+            }
+        }),
+        &state,
+    )
+    .await;
+    let export_json: Value =
+        serde_json::from_str(export_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(export_json["ok"], true);
+    assert!(export_json["content"].as_str().unwrap().contains("digraph"));
+    assert!(export_json["critical_path"]["makespan_weight"].as_u64().unwrap_or(0) >= 1);
+
+    // 8. Run empirical eval-chop benchmark & Hermes status via MCP
+    let eval_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "lingonberry_eval_chop",
+                "arguments": { "live_api": false }
+            }
+        }),
+        &state,
+    )
+    .await;
+    let eval_json: Value =
+        serde_json::from_str(eval_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(eval_json["prompt_count"], 20);
+    assert_eq!(eval_json["structural"]["overlap_count"], 0);
+
+    let hermes_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "lingonberry_hermes_status",
+                "arguments": {}
+            }
+        }),
+        &state,
+    )
+    .await;
+    let hermes_json: Value =
+        serde_json::from_str(hermes_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(hermes_json["ok"], true);
 }

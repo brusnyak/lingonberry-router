@@ -1,15 +1,18 @@
 import React, { useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  Copy,
   GitBranch,
   PauseCircle,
   Play,
   Plus,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   XCircle,
 } from 'lucide-react';
 import type {
+  ChopEvalReport,
   EdgeCondition,
   GraphEdge,
   GraphExecutionState,
@@ -17,6 +20,13 @@ import type {
   GraphNodeKind,
   GraphSpec,
 } from '../../types';
+import {
+  chopPromptStructurally,
+  computeCriticalPath,
+  exportGraphDot,
+  exportGraphMermaid,
+  runChopEval as runLocalChopEval,
+} from '../lib/chopEval';
 
 interface GraphBuilderPanelProps {
   graphs: GraphSpec[];
@@ -36,6 +46,7 @@ interface GraphBuilderPanelProps {
     action: 'approve' | 'reject',
     note?: string
   ) => Promise<void> | void;
+  onRunChopEval?: () => Promise<ChopEvalReport>;
 }
 
 const NODE_KIND_LABEL: Record<GraphNodeKind, string> = {
@@ -59,9 +70,18 @@ export const GraphBuilderPanel: React.FC<GraphBuilderPanelProps> = ({
   onCreateGraph,
   onRunGraph,
   onResumeGraph,
+  onRunChopEval,
 }) => {
   const [selectedId, setSelectedId] = useState<string>(graphs[0]?.id ?? '');
   const [builderOpen, setBuilderOpen] = useState(false);
+  const [chopOpen, setChopOpen] = useState(false);
+  const [chopInput, setChopInput] = useState(
+    '1. Update core/src/server.rs status endpoint; 2. Wire src/client/App.tsx; 3. Verify cargo test and vitest'
+  );
+  const [exportFormat, setExportFormat] = useState<'none' | 'mermaid' | 'dot'>('none');
+  const [copiedExport, setCopiedExport] = useState(false);
+  const [evalReport, setEvalReport] = useState<ChopEvalReport | null>(null);
+  const [evalBusy, setEvalBusy] = useState(false);
   const [draftName, setDraftName] = useState('Custom Gate & Review Pipeline');
   const [draftDescription, setDraftDescription] = useState(
     'Plan -> Patch -> Test Gate (retry <= 2) -> Owner Signoff'
@@ -196,6 +216,59 @@ export const GraphBuilderPanel: React.FC<GraphBuilderPanelProps> = ({
       }
     : activeGraph;
 
+  const criticalPath = useMemo(
+    () => (renderGraph ? computeCriticalPath(renderGraph) : null),
+    [renderGraph]
+  );
+
+  const exportedText = useMemo(() => {
+    if (!renderGraph || exportFormat === 'none') return '';
+    return exportFormat === 'dot'
+      ? exportGraphDot(renderGraph)
+      : exportGraphMermaid(renderGraph);
+  }, [renderGraph, exportFormat]);
+
+  const handleAutoChopPrompt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBuilderError(null);
+    const chopped = chopPromptStructurally(chopInput, 4);
+    if (!chopped) {
+      setBuilderError(
+        'Provide at least 2 semi-colon/numbered clauses or 2 distinct workspace paths to chop into disjoint branches.'
+      );
+      return;
+    }
+    await onCreateGraph({
+      name: chopped.name,
+      description: chopped.description,
+      max_global_iterations: chopped.max_global_iterations,
+      nodes: chopped.nodes,
+      edges: chopped.edges,
+    });
+    setChopOpen(false);
+  };
+
+  const handleRunEval = async () => {
+    setEvalBusy(true);
+    try {
+      const report = onRunChopEval ? await onRunChopEval() : runLocalChopEval(false);
+      setEvalReport(report);
+    } finally {
+      setEvalBusy(false);
+    }
+  };
+
+  const handleCopyExport = async () => {
+    if (!exportedText) return;
+    try {
+      await navigator.clipboard.writeText(exportedText);
+      setCopiedExport(true);
+      setTimeout(() => setCopiedExport(false), 1800);
+    } catch {
+      setCopiedExport(false);
+    }
+  };
+
   const nodePositions = useMemo(() => {
     const map = new Map<string, { x: number; y: number }>();
     if (!renderGraph) return map;
@@ -244,7 +317,24 @@ export const GraphBuilderPanel: React.FC<GraphBuilderPanelProps> = ({
           <button
             type="button"
             onClick={() => {
+              setChopOpen((v) => !v);
+              setBuilderOpen(false);
+              setBuilderError(null);
+            }}
+            className={`px-2.5 py-1 rounded-md border inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
+              chopOpen
+                ? 'border-indigo-500/40 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 font-semibold'
+                : 'border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800'
+            }`}
+          >
+            <Sparkles className="w-3 h-3" />
+            <span>{chopOpen ? 'Close Chop' : 'Auto-Chop'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               setBuilderOpen((v) => !v);
+              setChopOpen(false);
               setBuilderError(null);
             }}
             className={`px-2.5 py-1 rounded-md border inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${
@@ -269,6 +359,47 @@ export const GraphBuilderPanel: React.FC<GraphBuilderPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Structural Prompt Auto-Chopper Bar */}
+      {chopOpen && (
+        <form
+          onSubmit={handleAutoChopPrompt}
+          className="px-6 py-4 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#09090B]/60 space-y-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+            <span>Structural Prompt Chopper · Disjoint PathLeases (0 planning tokens)</span>
+            <button
+              type="button"
+              disabled={evalBusy}
+              onClick={() => void handleRunEval()}
+              className="px-2.5 py-1 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#111114] text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
+            >
+              {evalBusy ? 'Running Eval…' : 'Run 20-Prompt Benchmark'}
+            </button>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="text"
+              value={chopInput}
+              onChange={(e) => setChopInput(e.target.value)}
+              placeholder="1. Edit core/src/server.rs; 2. Wire src/client/App.tsx; 3. Run cargo test…"
+              className="flex-1 h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#111114] font-mono text-xs text-zinc-950 dark:text-white"
+            />
+            <button
+              type="submit"
+              disabled={busy}
+              className="px-4 h-9 rounded-lg bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 font-mono text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Chop into Disjoint DAG
+            </button>
+          </div>
+          {builderError && (
+            <div className="text-[11px] font-mono text-red-600 dark:text-red-400">
+              {builderError}
+            </div>
+          )}
+        </form>
+      )}
 
       {/* Waiting Human Checkpoint Banner */}
       {waitingCheckpointExec && waitingCheckpointExec.waiting_checkpoint && (
@@ -591,6 +722,119 @@ export const GraphBuilderPanel: React.FC<GraphBuilderPanelProps> = ({
               })}
             </div>
           </div>
+
+          {/* Critical Path Summary & Graph Export Strip */}
+          {criticalPath && (
+            <div className="pt-2 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono tabular-nums">
+              <div className="flex flex-wrap items-center gap-x-2 text-zinc-600 dark:text-zinc-300">
+                <span className="font-semibold text-zinc-950 dark:text-white">
+                  CPM Critical Path
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{criticalPath.wave_count} waves</span>
+                <span aria-hidden="true">·</span>
+                <span>est {(criticalPath.total_est_ms / 1000).toFixed(1)}s</span>
+                <span aria-hidden="true">·</span>
+                <span className="text-indigo-600 dark:text-indigo-400">
+                  {criticalPath.critical_node_ids.join(' → ')}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {(['mermaid', 'dot'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => setExportFormat((prev) => (prev === fmt ? 'none' : fmt))}
+                    className={`px-2 py-1 rounded border transition-colors ${
+                      exportFormat === fmt
+                        ? 'bg-zinc-950 dark:bg-zinc-100 text-white dark:text-zinc-950 border-transparent font-semibold'
+                        : 'border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800'
+                    }`}
+                  >
+                    {fmt === 'mermaid' ? 'Mermaid' : 'DOT'}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  disabled={evalBusy}
+                  onClick={() => void handleRunEval()}
+                  className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                >
+                  {evalBusy ? 'Evaluating…' : '20-Prompt Eval'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {exportFormat !== 'none' && exportedText && (
+            <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] p-3 space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                <span>{exportFormat === 'mermaid' ? 'Mermaid Flowchart' : 'Graphviz DOT'}</span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyExport()}
+                  className="inline-flex items-center gap-1 text-zinc-700 dark:text-zinc-200 hover:underline"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>{copiedExport ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+              <pre className="text-[11px] font-mono text-zinc-800 dark:text-zinc-200 overflow-x-auto whitespace-pre">
+                {exportedText}
+              </pre>
+            </div>
+          )}
+
+          {evalReport && (
+            <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+              <div className="px-4 py-2.5 bg-zinc-50 dark:bg-[#18181B]/70 border-b border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                <span className="font-semibold text-zinc-950 dark:text-white">
+                  Empirical Prompt Chop Benchmark ({evalReport.cases.length} prompts)
+                </span>
+                <span className="text-emerald-600 dark:text-emerald-400">
+                  Recommended default: {evalReport.recommended_default}
+                </span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-[11px] font-mono tabular-nums">
+                  <thead>
+                    <tr className="border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400">
+                      <th className="py-2.5 px-3 font-medium">Strategy</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Gate Pass</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Avg Makespan</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Planner Tokens</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Lease Overlaps</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Auto-Promoted</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800">
+                    {evalReport.strategies.map((st) => (
+                      <tr key={st.strategy}>
+                        <td className="py-2.5 px-3 font-semibold text-zinc-950 dark:text-white">
+                          {st.strategy}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-emerald-600 dark:text-emerald-400">
+                          {Math.round(st.gate_pass_rate * 100)}%
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-zinc-700 dark:text-zinc-200">
+                          {(st.avg_makespan_ms / 1000).toFixed(2)}s
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-zinc-600 dark:text-zinc-300">
+                          {st.total_tokens}
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-zinc-600 dark:text-zinc-300">
+                          {Math.round(st.path_lease_overlap_rate * 100)}%
+                        </td>
+                        <td className="py-2.5 px-3 text-right text-zinc-600 dark:text-zinc-300">
+                          {st.auto_promoted_count}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           {/* Latest Graph Execution Status Bar */}
           {latestExec && !builderOpen && (

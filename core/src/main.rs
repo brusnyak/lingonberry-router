@@ -1,8 +1,10 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use lingonberry_core::agents::{
-    apply_self_config_targets, build_self_config_plan, route_prompt_with_budget,
+    apply_self_config_targets, build_self_config_plan, route_prompt_with_context,
+    shared_http_client,
 };
+use lingonberry_core::chopper::run_chop_eval;
 use lingonberry_core::config::{
     api_token_path, ensure_api_token, load_config, save_config, validate_config,
     write_default_config,
@@ -11,12 +13,16 @@ use lingonberry_core::discovery::{
     configure_pi_rust, recommended_pi_install_cmd, scan_discovery, scan_discovery_with_scope,
 };
 use lingonberry_core::env_scope::{check_workspace_trust, resolve_env_scope, trust_workspace_dir};
+use lingonberry_core::graph_builder::{critical_path_analysis, export_dot, export_mermaid};
 use lingonberry_core::harness::{build_readiness_report_with_store, ensure_mini_harness};
+use lingonberry_core::hermes::{
+    apply_patch_proposal, build_hermes_summary, propose_from_recent_failures,
+};
 use lingonberry_core::hygiene::run_hygiene;
 use lingonberry_core::library::{
     index_skill_catalog, list_prompts, read_cold_skill, render_prompt_template,
 };
-use lingonberry_core::mcp::run_mcp_stdio;
+use lingonberry_core::mcp::{proxy_mcp_stdio_to_daemon, run_mcp_stdio};
 use lingonberry_core::registry::Registry;
 use lingonberry_core::server::{
     build_router, dispatch_fanout_batch, dispatch_run_async, serve, AppState, DispatchOptions,
@@ -27,6 +33,7 @@ use lingonberry_core::types::RunState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::process::Stdio;
 
 #[derive(Parser)]
 #[command(name = "lingonberry-core", version, about = "Lingonberry AI Agent Router")]
@@ -75,6 +82,30 @@ enum PromptsSubcommand {
         #[arg(long)]
         cwd: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum GraphSubcommand {
+    /// Export a stored GraphBuilder DAG as Mermaid or DOT
+    Export {
+        id: String,
+        #[arg(long, default_value = "mermaid")]
+        format: String,
+    },
+    /// Compute two-pass CPM critical path and float slack for a stored DAG
+    CriticalPath { id: String },
+}
+
+#[derive(Subcommand)]
+enum HermesSubcommand {
+    /// Print Hermes learning summary (FTS5 recall, priors, pending proposals)
+    Status,
+    /// Generate a skill/steering patch proposal from repeated recent failures
+    Propose,
+    /// Approve and apply a pending patch proposal safely into ~/.lingonberry/steering/
+    Approve { id: String },
+    /// Reject a pending patch proposal
+    Reject { id: String },
 }
 
 #[derive(Subcommand)]
@@ -204,12 +235,27 @@ enum Commands {
         #[arg(long)]
         vacuum: bool,
     },
+    /// Run the 20-prompt empirical prompt-chopping benchmark (SingleShot vs Structural vs LlmDagPlanner)
+    EvalChop {
+        #[arg(long)]
+        live_api: bool,
+    },
+    /// Export Mermaid/DOT diagrams or critical-path metrics for a GraphBuilder DAG
+    Graph {
+        #[command(subcommand)]
+        action: GraphSubcommand,
+    },
+    /// Inspect or apply Hermes self-improving steering patches and routing priors
+    Hermes {
+        #[command(subcommand)]
+        action: HermesSubcommand,
+    },
     /// Start the loopback HTTP server
     Serve {
         #[arg(default_value = "127.0.0.1:8799")]
         addr: String,
     },
-    /// Run stdio JSON-RPC 2.0 MCP tool server (14 execution, DAG, vault, prompt, and trust tools)
+    /// Run stdio JSON-RPC 2.0 MCP tool server (17 execution, DAG, eval-chop, hermes, vault, prompt, and trust tools)
     Mcp,
 }
 
@@ -396,7 +442,7 @@ async fn main() -> Result<()> {
             };
             let reg = Registry::new(&disc, &cfg);
             let allow_paid = !cfg.paid_keys_require_approval;
-            let receipt = route_prompt_with_budget(
+            let receipt = route_prompt_with_context(
                 &prompt,
                 &phase,
                 caller.as_deref(),
@@ -405,6 +451,8 @@ async fn main() -> Result<()> {
                 worktree,
                 true,
                 allow_paid,
+                Some(&store),
+                cwd_path.as_deref(),
             );
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
@@ -423,9 +471,6 @@ async fn main() -> Result<()> {
             cwd,
             profiles,
         } => {
-            if let Some(m) = model {
-                std::env::set_var("ROUTER_MODEL", m);
-            }
             let cfg = load_config()?;
             let store = SqliteStore::open_default()?;
             let cwd_path = cwd.as_deref().map(PathBuf::from);
@@ -443,6 +488,7 @@ async fn main() -> Result<()> {
                     prompt,
                     caller,
                     worker_id: worker,
+                    model_override: model,
                     phase: "execute".into(),
                     use_worktree: worktree && !read_only,
                     simulate_fault: None,
@@ -503,9 +549,6 @@ async fn main() -> Result<()> {
             cwd,
             profiles,
         } => {
-            if let Some(ref m) = model {
-                std::env::set_var("ROUTER_MODEL", m);
-            }
             let cfg = load_config()?;
             let store = SqliteStore::open_default()?;
             let cwd_path = cwd.as_deref().map(PathBuf::from);
@@ -691,17 +734,130 @@ async fn main() -> Result<()> {
             );
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Commands::EvalChop { live_api } => {
+            let report = run_chop_eval(live_api);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Graph { action } => {
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            match action {
+                GraphSubcommand::Export { id, format } => {
+                    let Some(graph) = store.get_graph(&id) else {
+                        eprintln!("graph '{id}' not found");
+                        std::process::exit(1);
+                    };
+                    let out = if format.eq_ignore_ascii_case("dot")
+                        || format.eq_ignore_ascii_case("graphviz")
+                    {
+                        export_dot(&graph)
+                    } else {
+                        export_mermaid(&graph)
+                    };
+                    println!("{out}");
+                }
+                GraphSubcommand::CriticalPath { id } => {
+                    let Some(graph) = store.get_graph(&id) else {
+                        eprintln!("graph '{id}' not found");
+                        std::process::exit(1);
+                    };
+                    println!("{}", serde_json::to_string_pretty(&critical_path_analysis(&graph))?);
+                }
+            }
+        }
+        Commands::Hermes { action } => {
+            let cfg = load_config().unwrap_or_default();
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            match action {
+                HermesSubcommand::Status => {
+                    let summary = build_hermes_summary(&store, &cfg);
+                    let proposals = store.list_patch_proposals();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "summary": summary,
+                            "proposals": proposals,
+                        }))?
+                    );
+                }
+                HermesSubcommand::Propose => {
+                    let proposal = propose_from_recent_failures(&store);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": proposal.is_some(),
+                            "proposal": proposal,
+                        }))?
+                    );
+                }
+                HermesSubcommand::Approve { id } => {
+                    let prop = apply_patch_proposal(&store, &cfg, &id, true)?;
+                    println!("{}", serde_json::to_string_pretty(&prop)?);
+                }
+                HermesSubcommand::Reject { id } => {
+                    let prop = apply_patch_proposal(&store, &cfg, &id, false)?;
+                    println!("{}", serde_json::to_string_pretty(&prop)?);
+                }
+            }
+        }
         Commands::Serve { addr } => {
             serve(&addr).await?;
         }
         Commands::Mcp => {
             let cfg = load_config().unwrap_or_default();
-            let disc = scan_discovery();
-            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
-            let state = AppState::new(cfg, disc, store);
-            run_mcp_stdio(state).await?;
+            let force_local = std::env::var("LINGONBERRY_MCP_LOCAL").as_deref() == Ok("1");
+            if !force_local && ensure_daemon_running_for_mcp(&cfg).await {
+                if let Err(err) = proxy_mcp_stdio_to_daemon(&cfg).await {
+                    eprintln!("MCP daemon proxy terminated ({err}); shutting down stdio bridge");
+                }
+            } else {
+                let disc = scan_discovery();
+                let store =
+                    SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+                let state = AppState::new(cfg, disc, store);
+                run_mcp_stdio(state).await?;
+            }
         }
     }
     Ok(())
+}
+
+async fn ensure_daemon_running_for_mcp(cfg: &lingonberry_core::config::Config) -> bool {
+    let client = shared_http_client();
+    let health_url = format!("http://127.0.0.1:{}/health", cfg.port);
+    let check_alive = || async {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            client.get(&health_url).send(),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .map(|resp| resp.status().is_success())
+        .unwrap_or(false)
+    };
+
+    if check_alive().await {
+        return true;
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        let addr = format!("127.0.0.1:{}", cfg.port);
+        if std::process::Command::new(exe)
+            .args(["serve", &addr])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            for _ in 0..20 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                if check_alive().await {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 

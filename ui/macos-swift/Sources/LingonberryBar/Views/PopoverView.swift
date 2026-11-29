@@ -86,6 +86,8 @@ struct PopoverView: View {
         }
         .frame(width: store.menuBarLayout == .compact && !store.showSetup ? 440 : 880, height: height, alignment: .top)
         .background(theme.bg)
+        .onAppear { store.setPopoverVisible(true) }
+        .onDisappear { store.setPopoverVisible(false) }
     }
 
     private var content: some View {
@@ -144,6 +146,24 @@ struct HeaderView: View {
                 }
                 .buttonStyle(.plain)
                 .focusable(false)
+            }
+
+            if !store.pendingProposals.isEmpty {
+                Button(action: {
+                    store.setupTab = .learning
+                    store.showSetup = true
+                }) {
+                    Text("\(store.pendingProposals.count) patch")
+                        .font(mono(9.5, .semibold))
+                        .foregroundStyle(theme.card)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(theme.accent)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .help("Hermes learned steering/skill patch proposals awaiting review")
             }
 
             if let error = store.lastError {
@@ -1165,6 +1185,17 @@ struct SessionRowView: View {
                             .foregroundStyle(theme.textDim)
                             .lineLimit(1)
                     }
+                    if let mode = session.cognitive_mode, !mode.isEmpty {
+                        Text("· \(mode)")
+                            .font(mono(9, .medium))
+                            .foregroundStyle(theme.textMuted)
+                            .lineLimit(1)
+                    }
+                    if let stalls = session.stall_count, stalls > 0 {
+                        Text("· \(stalls) stall")
+                            .font(mono(9, .semibold))
+                            .foregroundStyle(theme.warn)
+                    }
                     if let caller = session.caller, !caller.isEmpty {
                         Text("← \(caller)")
                             .font(mono(9.5))
@@ -1253,6 +1284,9 @@ struct SessionRowView: View {
                 }
                 if let esc = session.escalation_from {
                     tag("escalated", esc)
+                }
+                if let hits = session.recall_hits, !hits.isEmpty {
+                    tag("recall", "\(hits.count) hits")
                 }
                 keyValue("tokens", "\(session.tokens_in ?? 0)/\(session.tokens_out ?? 0)")
                 if let rid = session.receipt_id {
@@ -1397,9 +1431,10 @@ struct CompactPopoverBody: View {
     private var isActive: Bool { !store.liveWorkers.isEmpty || !store.waitingCheckpoints.isEmpty }
 
     private var rpmStats: (used: Int, cap: Int) {
-        let used = store.workers.reduce(0) { $0 + $1.calls_24h }
-        let cap = max(store.workers.reduce(0) { $0 + $1.rpm_limit }, 1)
-        return (used, cap)
+        let watchdogUsed = store.watchdog?.provider_rpm_used.values.reduce(0, +) ?? 0
+        let used = watchdogUsed > 0 ? watchdogUsed : (store.rpmCheck?.rpm_used ?? 0)
+        let cap = max(store.workers.reduce(0) { $0 + $1.rpm_limit }, store.rpmCheck?.rpm_limit ?? 1)
+        return (used, max(cap, 1))
     }
 
     var body: some View {
@@ -1491,18 +1526,20 @@ struct CompactPopoverBody: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(theme.text)
                 ForEach(Array(store.discoveredJobs.prefix(4))) { job in
+                    let sched = (job.schedule ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let health = (job.health ?? "idle").trimmingCharacters(in: .whitespacesAndNewlines)
                     HStack(spacing: 8) {
-                        Text(job.schedule.isEmpty ? job.name : "\(job.schedule) · \(job.name)")
+                        Text(sched.isEmpty ? job.name : "\(sched) · \(job.name)")
                             .font(mono(10.5))
                             .foregroundStyle(theme.text)
                             .lineLimit(1)
                         Spacer()
                         Circle()
-                            .fill(job.health == "running" ? theme.ok : theme.textDim)
+                            .fill(health == "running" ? theme.ok : theme.textDim)
                             .frame(width: 6, height: 6)
-                        Text(job.health.capitalized)
+                        Text(health.capitalized)
                             .font(.system(size: 10.5))
-                            .foregroundStyle(job.health == "running" ? theme.ok : theme.textMuted)
+                            .foregroundStyle(health == "running" ? theme.ok : theme.textMuted)
                     }
                 }
                 if store.discoveredJobs.isEmpty {

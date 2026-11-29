@@ -2,7 +2,8 @@ use crate::config::lingonberry_home;
 use crate::cron::{scan_live_cron_processes, scan_os_cron_jobs};
 use crate::types::{
     DispatchEvent, GraphExecutionState, GraphSpec, JobRow, LiveCronProcess, OvernightTicket,
-    Receipt, Run, RunState, SessionStep, SkillIndexEntry, TrustedWorkspace,
+    Receipt, RoutingPrior, Run, RunState, SessionStep, SkillIndexEntry, SkillPatchProposal,
+    TrustedWorkspace,
 };
 use anyhow::Result;
 use rusqlite::{params, Connection};
@@ -23,6 +24,7 @@ fn now_sec() -> f64 {
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     jobs: Arc<Mutex<BTreeMap<String, JobRow>>>,
+    last_live_cron: Arc<Mutex<(f64, Vec<LiveCronProcess>)>>,
 }
 
 impl SqliteStore {
@@ -44,6 +46,9 @@ impl SqliteStore {
     }
 
     fn from_conn(conn: Connection, scan_host: bool) -> Result<Self> {
+        let _ = conn.execute_batch(
+            "PRAGMA cache_size = -512; PRAGMA temp_store = MEMORY; PRAGMA synchronous = NORMAL;",
+        );
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS runs (
@@ -162,6 +167,29 @@ impl SqliteStore {
                 provider TEXT,
                 status TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS routing_priors (
+                key TEXT PRIMARY KEY,
+                cognitive_mode TEXT NOT NULL,
+                task_class TEXT NOT NULL,
+                worker TEXT NOT NULL,
+                model TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                successes INTEGER NOT NULL DEFAULT 0,
+                stalls INTEGER NOT NULL DEFAULT 0,
+                avg_elapsed_ms REAL NOT NULL DEFAULT 0.0,
+                updated_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS skill_patch_proposals (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                target_path TEXT NOT NULL,
+                title TEXT NOT NULL,
+                rationale TEXT NOT NULL,
+                diff_text TEXT NOT NULL,
+                trigger_signature TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
             ",
         )?;
         // FTS5 virtual table for zero-bloat cold skill lookup (porter + unicode61 tokenizer)
@@ -171,6 +199,16 @@ impl SqliteStore {
                 name,
                 description,
                 tags,
+                tokenize='porter unicode61'
+            );
+            CREATE VIRTUAL TABLE IF NOT EXISTS runs_fts USING fts5(
+                run_id UNINDEXED,
+                prompt,
+                cognitive_mode,
+                task_class,
+                worker,
+                error_sig,
+                summary,
                 tokenize='porter unicode61'
             );",
         );
@@ -242,6 +280,7 @@ impl SqliteStore {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             jobs: Arc::new(Mutex::new(jobs)),
+            last_live_cron: Arc::new(Mutex::new((0.0, Vec::new()))),
         })
     }
 
@@ -312,12 +351,56 @@ impl SqliteStore {
     }
 
     pub fn list_runs(&self) -> Vec<Run> {
+        self.list_runs_limited(200)
+    }
+
+    pub fn list_runs_limited(&self, limit: usize) -> Vec<Run> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt =
-            match conn.prepare("SELECT payload_json FROM runs ORDER BY created_at DESC LIMIT 200") {
-                Ok(s) => s,
-                Err(_) => return Vec::new(),
-            };
+        let mut stmt = match conn
+            .prepare("SELECT payload_json FROM runs ORDER BY created_at DESC LIMIT ?1")
+        {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map(params![limit.clamp(1, 500) as i64], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten()
+            .filter_map(|json| serde_json::from_str::<Run>(&json).ok())
+            .collect()
+    }
+
+    /// Lightweight summary projection for `/api/snapshot` and tray UIs (truncates large output & cooked payloads).
+    pub fn list_runs_summary(&self, limit: usize) -> Vec<Run> {
+        let mut runs = self.list_runs_limited(limit);
+        for run in &mut runs {
+            if let Some(out) = &mut run.output {
+                if out.len() > 800 {
+                    out.truncate(800);
+                    out.push_str("…");
+                }
+            }
+            if let Some(cooked) = &mut run.cooked {
+                if cooked.cooked_prompt.len() > 600 {
+                    cooked.cooked_prompt.truncate(600);
+                    cooked.cooked_prompt.push_str("…");
+                }
+            }
+        }
+        runs
+    }
+
+    pub fn list_active_runs(&self) -> Vec<Run> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT payload_json FROM runs WHERE state IN ('running', 'leased', 'queued') ORDER BY created_at DESC LIMIT 100",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
         let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
             Ok(r) => r,
             Err(_) => return Vec::new(),
@@ -325,6 +408,277 @@ impl SqliteStore {
         rows.flatten()
             .filter_map(|json| serde_json::from_str::<Run>(&json).ok())
             .collect()
+    }
+
+    pub fn increment_run_stall_count(&self, id: &str) {
+        if let Some(mut run) = self.get_run(id) {
+            run.stall_count = run.stall_count.saturating_add(1);
+            let _ = self.insert_run(&run);
+        }
+    }
+
+    pub fn index_run_fts(
+        &self,
+        run_id: &str,
+        prompt: &str,
+        cognitive_mode: &str,
+        task_class: &str,
+        worker: &str,
+        error_sig: &str,
+        summary: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("DELETE FROM runs_fts WHERE run_id = ?1", params![run_id]);
+        conn.execute(
+            "INSERT INTO runs_fts (run_id, prompt, cognitive_mode, task_class, worker, error_sig, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                run_id,
+                prompt,
+                cognitive_mode,
+                task_class,
+                worker,
+                error_sig,
+                summary
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn search_runs_fts(&self, query: &str, limit: usize) -> Vec<(String, String, String, String, String)> {
+        let tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| t.len() >= 2)
+            .take(8)
+            .collect();
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let fts_query = tokens
+            .iter()
+            .map(|t| format!("\"{}\"*", t.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT run_id, cognitive_mode, worker, error_sig, summary FROM runs_fts WHERE runs_fts MATCH ?1 ORDER BY bm25(runs_fts) LIMIT ?2",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map(params![fts_query, limit.clamp(1, 20) as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn count_runs_fts(&self) -> usize {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM runs_fts", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize
+    }
+
+    pub fn record_routing_outcome(
+        &self,
+        cognitive_mode: &str,
+        task_class: &str,
+        worker: &str,
+        model: Option<&str>,
+        succeeded: bool,
+        stalled: bool,
+        elapsed_ms: u64,
+    ) -> Result<()> {
+        let key = format!(
+            "{}::{}::{}::{}",
+            cognitive_mode,
+            task_class,
+            worker,
+            model.unwrap_or("default")
+        );
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<(u64, u64, u64, f64)> = conn
+            .query_row(
+                "SELECT attempts, successes, stalls, avg_elapsed_ms FROM routing_priors WHERE key = ?1",
+                params![key],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as u64,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                        r.get::<_, f64>(3)?,
+                    ))
+                },
+            )
+            .ok();
+        let (attempts, successes, stalls, prev_avg) = existing.unwrap_or((0, 0, 0, 0.0));
+        let next_attempts = attempts + 1;
+        let next_successes = successes + u64::from(succeeded);
+        let next_stalls = stalls + u64::from(stalled);
+        let next_avg = if attempts == 0 {
+            elapsed_ms as f64
+        } else {
+            ((prev_avg * attempts as f64) + elapsed_ms as f64) / next_attempts as f64
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO routing_priors (key, cognitive_mode, task_class, worker, model, attempts, successes, stalls, avg_elapsed_ms, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                key,
+                cognitive_mode,
+                task_class,
+                worker,
+                model,
+                next_attempts as i64,
+                next_successes as i64,
+                next_stalls as i64,
+                next_avg,
+                now_sec()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Computes a bounded [-0.12, +0.12] prior adjustment for a worker/task pair.
+    pub fn score_routing_prior(
+        &self,
+        cognitive_mode: &str,
+        task_class: &str,
+        worker: &str,
+        model: Option<&str>,
+    ) -> f64 {
+        let key = format!(
+            "{}::{}::{}::{}",
+            cognitive_mode,
+            task_class,
+            worker,
+            model.unwrap_or("default")
+        );
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(i64, i64, i64)> = conn
+            .query_row(
+                "SELECT attempts, successes, stalls FROM routing_priors WHERE key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        let Some((attempts, successes, stalls)) = row else {
+            return 0.0;
+        };
+        if attempts <= 0 {
+            return 0.0;
+        }
+        let win_rate = (successes as f64) / (attempts as f64);
+        let stall_rate = (stalls as f64) / (attempts as f64);
+        let confidence = (attempts as f64 / 5.0).clamp(0.2, 1.0);
+        let raw = ((win_rate - 0.5) * 0.24 - stall_rate * 0.12) * confidence;
+        raw.clamp(-0.12, 0.12)
+    }
+
+    pub fn list_routing_priors(&self) -> Vec<RoutingPrior> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT key, cognitive_mode, task_class, worker, model, attempts, successes, stalls, avg_elapsed_ms, updated_at
+             FROM routing_priors ORDER BY updated_at DESC LIMIT 64",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |r| {
+            Ok(RoutingPrior {
+                key: r.get(0)?,
+                cognitive_mode: r.get(1)?,
+                task_class: r.get(2)?,
+                worker: r.get(3)?,
+                model: r.get(4)?,
+                attempts: r.get::<_, i64>(5)?.max(0) as u64,
+                successes: r.get::<_, i64>(6)?.max(0) as u64,
+                stalls: r.get::<_, i64>(7)?.max(0) as u64,
+                avg_elapsed_ms: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        }) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn insert_patch_proposal(&self, proposal: &SkillPatchProposal) -> Result<()> {
+        let json = serde_json::to_string(proposal)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO skill_patch_proposals
+             (id, created_at, status, target_path, title, rationale, diff_text, trigger_signature, payload_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                proposal.id,
+                proposal.created_at,
+                proposal.status,
+                proposal.target_path,
+                proposal.title,
+                proposal.rationale,
+                proposal.diff_text,
+                proposal.trigger_signature,
+                json
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_patch_proposal(&self, id: &str) -> Option<SkillPatchProposal> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT payload_json FROM skill_patch_proposals WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn list_patch_proposals(&self) -> Vec<SkillPatchProposal> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT payload_json FROM skill_patch_proposals ORDER BY created_at DESC LIMIT 50",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.flatten()
+            .filter_map(|s| serde_json::from_str::<SkillPatchProposal>(&s).ok())
+            .collect()
+    }
+
+    pub fn update_patch_proposal_status(&self, id: &str, status: &str) -> Option<SkillPatchProposal> {
+        let mut prop = self.get_patch_proposal(id)?;
+        prop.status = status.to_string();
+        let _ = self.insert_patch_proposal(&prop);
+        Some(prop)
+    }
+
+    pub fn count_pending_proposals(&self) -> usize {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM skill_patch_proposals WHERE status = 'pending'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
     }
 
     /// The candidate key used longest ago (never used wins). Each CLI `run` starts with an
@@ -1089,7 +1443,17 @@ impl SqliteStore {
 
     pub fn list_jobs_with_live(&self) -> (Vec<JobRow>, Vec<LiveCronProcess>) {
         let mut guard = self.jobs.lock().unwrap();
-        let live = scan_live_cron_processes(&guard);
+        let now = now_sec();
+        let live = {
+            let mut cache = self.last_live_cron.lock().unwrap();
+            if now - cache.0 >= 5.0 || cache.1.is_empty() && cache.0 == 0.0 {
+                let scanned = scan_live_cron_processes(&guard);
+                *cache = (now, scanned.clone());
+                scanned
+            } else {
+                cache.1.clone()
+            }
+        };
         for job in guard.values_mut() {
             let matching = live.iter().find(|p| p.job_name == job.name);
             job.running_pid = matching.map(|p| p.pid);
@@ -1298,6 +1662,10 @@ mod tests {
             spec_id: None,
             tokens_in: None,
             tokens_out: None,
+            cognitive_mode: Some(crate::types::CognitiveMode::Execute),
+            recall_hits: Vec::new(),
+            patch_proposal_ids: Vec::new(),
+            stall_count: 0,
             artifact_files: Default::default(),
             host: None,
             parent_run_id: None,
@@ -1384,5 +1752,49 @@ mod tests {
             })
             .unwrap();
         assert_eq!(store.list_dispatch_events(10).len(), 1);
+    }
+
+    #[test]
+    fn fts_recall_and_routing_priors_roundtrip() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .index_run_fts(
+                "run-1",
+                "fix rust cargo test failure in storage.rs",
+                "debug_fix",
+                "debug_fix",
+                "pi:nim",
+                "cargo_test_failed",
+                "resolved by adding wal pragma",
+            )
+            .unwrap();
+        let hits = store.search_runs_fts("storage cargo failure", 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "run-1");
+
+        store
+            .record_routing_outcome("execute", "debug_fix", "pi:nim", Some("nemotron"), true, false, 950)
+            .unwrap();
+        store
+            .record_routing_outcome("execute", "debug_fix", "pi:nim", Some("nemotron"), true, false, 1050)
+            .unwrap();
+        let bonus = store.score_routing_prior("execute", "debug_fix", "pi:nim", Some("nemotron"));
+        assert!(bonus > 0.0);
+
+        let prop = SkillPatchProposal {
+            id: "prop-1".into(),
+            created_at: "2026-11-29T12:00:00Z".into(),
+            status: "pending".into(),
+            target_path: ".lingonberry/steering/prop-1.md".into(),
+            title: "Verify WAL pragma on open".into(),
+            rationale: "Recurring test failure".into(),
+            diff_text: "+Ensure WAL enabled".into(),
+            trigger_signature: "cargo_test_failed".into(),
+        };
+        store.insert_patch_proposal(&prop).unwrap();
+        assert_eq!(store.count_pending_proposals(), 1);
+        let updated = store.update_patch_proposal_status("prop-1", "applied").unwrap();
+        assert_eq!(updated.status, "applied");
+        assert_eq!(store.count_pending_proposals(), 0);
     }
 }

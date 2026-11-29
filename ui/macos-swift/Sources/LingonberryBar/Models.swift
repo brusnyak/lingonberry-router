@@ -26,6 +26,7 @@ struct Snapshot: Codable {
     let trusted_workspaces: [TrustedWorkspace]?
     let indexed_skills_count: Int?
     let prompt_templates_count: Int?
+    let hermes: HermesLearningSummary?
 }
 
 struct Overview: Codable {
@@ -102,6 +103,9 @@ struct SessionRow: Codable, Identifiable {
     let sandbox_tier: String?
     let complexity_tier: String?
     let spec_id: String?
+    let cognitive_mode: String?
+    let recall_hits: [String]?
+    let stall_count: Int?
 }
 
 struct SessionStep: Codable, Identifiable {
@@ -233,11 +237,48 @@ struct ReadinessEndpointResponse: Codable {
 struct TrustedWorkspace: Codable, Identifiable {
     let path: String
     let project_hash: String
-    let config_sha256: String
+    let config_sha256: String?
+    let fnox_sha256: String?
+    let manifest_sha256: String?
     let profiles: [String]
     let trusted_at: String
+    let last_verified_at: String?
 
     var id: String { project_hash }
+
+    enum CodingKeys: String, CodingKey {
+        case path, project_hash, config_sha256, fnox_sha256, manifest_sha256, profiles, fnox_profiles, trusted_at, last_verified_at
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        project_hash = try c.decode(String.self, forKey: .project_hash)
+        config_sha256 = try c.decodeIfPresent(String.self, forKey: .config_sha256)
+        fnox_sha256 = try c.decodeIfPresent(String.self, forKey: .fnox_sha256)
+        manifest_sha256 = try c.decodeIfPresent(String.self, forKey: .manifest_sha256)
+        if let p = try c.decodeIfPresent([String].self, forKey: .profiles) {
+            profiles = p
+        } else if let fp = try c.decodeIfPresent([String].self, forKey: .fnox_profiles) {
+            profiles = fp
+        } else {
+            profiles = []
+        }
+        trusted_at = try c.decode(String.self, forKey: .trusted_at)
+        last_verified_at = try c.decodeIfPresent(String.self, forKey: .last_verified_at)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(path, forKey: .path)
+        try c.encode(project_hash, forKey: .project_hash)
+        try c.encodeIfPresent(config_sha256, forKey: .config_sha256)
+        try c.encodeIfPresent(fnox_sha256, forKey: .fnox_sha256)
+        try c.encodeIfPresent(manifest_sha256, forKey: .manifest_sha256)
+        try c.encode(profiles, forKey: .profiles)
+        try c.encode(trusted_at, forKey: .trusted_at)
+        try c.encodeIfPresent(last_verified_at, forKey: .last_verified_at)
+    }
 }
 
 struct WorkspaceTrustCheck: Codable {
@@ -245,7 +286,38 @@ struct WorkspaceTrustCheck: Codable {
     let reason: String
     let project_hash: String
     let config_sha256: String?
+    let status: String?
     let profiles: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case trusted, reason, project_hash, config_sha256, status, profiles, fnox_profiles
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        trusted = try c.decode(Bool.self, forKey: .trusted)
+        reason = try c.decode(String.self, forKey: .reason)
+        project_hash = try c.decode(String.self, forKey: .project_hash)
+        config_sha256 = try c.decodeIfPresent(String.self, forKey: .config_sha256)
+        status = try c.decodeIfPresent(String.self, forKey: .status)
+        if let p = try c.decodeIfPresent([String].self, forKey: .profiles) {
+            profiles = p
+        } else if let fp = try c.decodeIfPresent([String].self, forKey: .fnox_profiles) {
+            profiles = fp
+        } else {
+            profiles = []
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(trusted, forKey: .trusted)
+        try c.encode(reason, forKey: .reason)
+        try c.encode(project_hash, forKey: .project_hash)
+        try c.encodeIfPresent(config_sha256, forKey: .config_sha256)
+        try c.encodeIfPresent(status, forKey: .status)
+        try c.encode(profiles, forKey: .profiles)
+    }
 }
 
 struct DoctorResponse: Codable {
@@ -266,13 +338,45 @@ struct SkillIndexEntry: Codable, Identifiable {
     let id: String
     let name: String
     let description: String
-    let vault_root: String
-    let path: String
-    let source: String
+    let vault_path: String
+    let skill_path: String
+    let source_kind: String
     let tags: [String]
-    let byte_len: Int
-    let token_estimate: Int
+    let est_tokens: Int
     let sha256: String
+    let score: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, vault_path, vault_root, skill_path, path, source_kind, source, tags, est_tokens, token_estimate, sha256, score
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        description = try c.decode(String.self, forKey: .description)
+        vault_path = (try? c.decode(String.self, forKey: .vault_path)) ?? (try? c.decode(String.self, forKey: .vault_root)) ?? ""
+        skill_path = (try? c.decode(String.self, forKey: .skill_path)) ?? (try? c.decode(String.self, forKey: .path)) ?? ""
+        source_kind = (try? c.decode(String.self, forKey: .source_kind)) ?? (try? c.decode(String.self, forKey: .source)) ?? "cold_vault"
+        tags = (try? c.decode([String].self, forKey: .tags)) ?? []
+        est_tokens = (try? c.decode(Int.self, forKey: .est_tokens)) ?? (try? c.decode(Int.self, forKey: .token_estimate)) ?? 0
+        sha256 = (try? c.decode(String.self, forKey: .sha256)) ?? ""
+        score = try? c.decodeIfPresent(Double.self, forKey: .score)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(description, forKey: .description)
+        try c.encode(vault_path, forKey: .vault_path)
+        try c.encode(skill_path, forKey: .skill_path)
+        try c.encode(source_kind, forKey: .source_kind)
+        try c.encode(tags, forKey: .tags)
+        try c.encode(est_tokens, forKey: .est_tokens)
+        try c.encode(sha256, forKey: .sha256)
+        try c.encodeIfPresent(score, forKey: .score)
+    }
 }
 
 struct SkillsSearchResponse: Codable {
@@ -281,20 +385,83 @@ struct SkillsSearchResponse: Codable {
     let results: [SkillIndexEntry]
 }
 
+struct PromptVariable: Codable, Hashable {
+    let name: String
+    let description: String
+    let required: Bool
+    let default_value: String?
+}
+
 struct PromptTemplate: Codable, Identifiable {
     let id: String
     let title: String
     let category: String
     let description: String
-    let variables: [String]
+    let task_class: String?
+    let variables: [PromptVariable]
     let template: String
     let recommended_gate: String
-    let capabilities: [String]
+    let required_capabilities: [String]
     let source: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, category, description, task_class, variables, template, recommended_gate, required_capabilities, capabilities, source
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        category = try c.decode(String.self, forKey: .category)
+        description = try c.decode(String.self, forKey: .description)
+        task_class = try c.decodeIfPresent(String.self, forKey: .task_class)
+        if let vars = try? c.decode([PromptVariable].self, forKey: .variables) {
+            variables = vars
+        } else if let strVars = try? c.decode([String].self, forKey: .variables) {
+            variables = strVars.map { PromptVariable(name: $0, description: "", required: false, default_value: nil) }
+        } else {
+            variables = []
+        }
+        template = try c.decode(String.self, forKey: .template)
+        recommended_gate = try c.decode(String.self, forKey: .recommended_gate)
+        required_capabilities = (try? c.decode([String].self, forKey: .required_capabilities))
+            ?? (try? c.decode([String].self, forKey: .capabilities))
+            ?? []
+        source = try c.decode(String.self, forKey: .source)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encode(category, forKey: .category)
+        try c.encode(description, forKey: .description)
+        try c.encodeIfPresent(task_class, forKey: .task_class)
+        try c.encode(variables, forKey: .variables)
+        try c.encode(template, forKey: .template)
+        try c.encode(recommended_gate, forKey: .recommended_gate)
+        try c.encode(required_capabilities, forKey: .required_capabilities)
+        try c.encode(source, forKey: .source)
+    }
 }
 
 struct PromptsListResponse: Codable {
     let prompts: [PromptTemplate]
+}
+
+struct RenderedPrompt: Codable {
+    let template_id: String
+    let title: String
+    let task_class: String
+    let recommended_gate: String
+    let rendered_prompt: String
+    let missing_variables: [String]
+}
+
+struct RenderedPromptResponse: Codable {
+    let ok: Bool?
+    let rendered: RenderedPrompt?
+    let error: String?
 }
 
 struct HygieneReport: Codable {
@@ -304,6 +471,33 @@ struct HygieneReport: Codable {
     let deduped_memory_lines: Int
     let vacuumed: Bool
     let ran_at: String
+    let vector_index_status: String?
+
+    enum CodingKeys: String, CodingKey {
+        case pruned_runs, deleted_runs, pruned_receipts, deleted_receipts, pruned_worktrees, worktrees_removed, deduped_memory_lines, memory_hashes_tracked, vacuumed, ran_at, vector_index_status
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pruned_runs = (try? c.decode(Int.self, forKey: .pruned_runs)) ?? (try? c.decode(Int.self, forKey: .deleted_runs)) ?? 0
+        pruned_receipts = (try? c.decode(Int.self, forKey: .pruned_receipts)) ?? (try? c.decode(Int.self, forKey: .deleted_receipts)) ?? 0
+        pruned_worktrees = (try? c.decode(Int.self, forKey: .pruned_worktrees)) ?? (try? c.decode(Int.self, forKey: .worktrees_removed)) ?? 0
+        deduped_memory_lines = (try? c.decode(Int.self, forKey: .deduped_memory_lines)) ?? (try? c.decode(Int.self, forKey: .memory_hashes_tracked)) ?? 0
+        vacuumed = (try? c.decode(Bool.self, forKey: .vacuumed)) ?? false
+        ran_at = (try? c.decode(String.self, forKey: .ran_at)) ?? ""
+        vector_index_status = try? c.decodeIfPresent(String.self, forKey: .vector_index_status)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(pruned_runs, forKey: .pruned_runs)
+        try c.encode(pruned_receipts, forKey: .pruned_receipts)
+        try c.encode(pruned_worktrees, forKey: .pruned_worktrees)
+        try c.encode(deduped_memory_lines, forKey: .deduped_memory_lines)
+        try c.encode(vacuumed, forKey: .vacuumed)
+        try c.encode(ran_at, forKey: .ran_at)
+        try c.encodeIfPresent(vector_index_status, forKey: .vector_index_status)
+    }
 }
 
 struct OvernightTicket: Codable, Identifiable {
@@ -681,6 +875,8 @@ struct GraphNode: Codable, Identifiable {
     let gate_cmd: String?
     let nested_graph_id: String?
     let sandbox_tier: String?
+    let path_globs: [String]?
+    let cognitive_mode: String?
     let x: Double?
     let y: Double?
 }
@@ -744,4 +940,131 @@ struct GraphActionResponse: Codable {
     let execution: GraphExecutionState?
     let snapshot: Snapshot?
 }
+
+// MARK: - Lightweight Status Heartbeat, Hermes Learning Loop, Empirical Chop Eval & Critical Path
+
+struct StatusHeartbeat: Codable {
+    let ts: Double
+    let running: Int
+    let live_workers: Int
+    let completed_24h: Int
+    let failed_24h: Int
+    let waiting_checkpoints: Int
+    let pending_tickets: Int
+    let pending_proposals: Int
+    let rpm_used_total: Int
+    let ram_used_pct: Double
+    let rss_mb: Double
+}
+
+struct RoutingPrior: Codable, Identifiable {
+    let key: String
+    let cognitive_mode: String
+    let task_class: String
+    let worker: String
+    let model: String?
+    let attempts: Int
+    let successes: Int
+    let stalls: Int
+    let avg_elapsed_ms: Double
+    let updated_at: Double
+
+    var id: String { key }
+}
+
+struct SkillPatchProposal: Codable, Identifiable {
+    let id: String
+    let created_at: String
+    let status: String
+    let target_path: String
+    let title: String
+    let rationale: String
+    let diff_text: String
+    let trigger_signature: String
+}
+
+struct HermesLearningSummary: Codable {
+    let enabled: Bool
+    let auto_apply_passed: Bool
+    let fts_indexed_runs: Int
+    let priors_count: Int
+    let pending_proposals: Int
+    let applied_proposals: Int
+    let stalled_runs_detected: Int
+    let priors: [RoutingPrior]
+    let proposals: [SkillPatchProposal]
+}
+
+struct HermesActionResponse: Codable {
+    let ok: Bool?
+    let error: String?
+    let proposal: SkillPatchProposal?
+    let snapshot: Snapshot?
+}
+
+struct CriticalPathNodeMetric: Codable, Identifiable {
+    let node_id: String
+    let label: String
+    let est_ms: Int
+    let earliest_start_ms: Int
+    let earliest_finish_ms: Int
+    let latest_start_ms: Int
+    let slack_ms: Int
+    let on_critical_path: Bool
+
+    var id: String { node_id }
+}
+
+struct CriticalPathSummary: Codable {
+    let graph_id: String
+    let total_est_ms: Int
+    let wave_count: Int
+    let critical_node_ids: [String]
+    let waves: [[String]]
+    let nodes: [CriticalPathNodeMetric]
+}
+
+struct GraphExportResponse: Codable {
+    let ok: Bool?
+    let graph_id: String
+    let format: String
+    let content: String
+}
+
+struct ChopEvalMetrics: Codable, Identifiable {
+    let strategy: String
+    let prompts_evaluated: Int
+    let gate_pass_rate: Double
+    let avg_makespan_ms: Double
+    let total_tokens: Int
+    let rpm_calls: Int
+    let path_lease_overlap_rate: Double
+    let valid_dag_rate: Double
+    let auto_promoted_count: Int
+
+    var id: String { strategy }
+}
+
+struct ChopEvalCaseResult: Codable, Identifiable {
+    let id: String
+    let title: String
+    let cognitive_mode: String
+    let auto_promoted: Bool
+    let branch_count: Int
+    let single_shot_ms: Int
+    let structural_ms: Int
+    let llm_planner_ms: Int
+    let structural_overlap_count: Int
+    let llm_overlap_count: Int
+    let gate_passed: Bool
+}
+
+struct ChopEvalReport: Codable {
+    let evaluated_at: String
+    let live_api_used: Bool
+    let recommended_default: String
+    let strategies: [ChopEvalMetrics]
+    let cases: [ChopEvalCaseResult]
+}
+
 

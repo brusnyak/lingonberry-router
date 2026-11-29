@@ -20,6 +20,7 @@ import { WebsiteLanding } from './components/WebsiteLanding';
 import {
   appendMemoryNote,
   applySelfConfigTargets,
+  approveHermesProposal,
   approveKiroSpec,
   checkRpmHeadroom,
   createCronJob,
@@ -32,12 +33,15 @@ import {
   killCronPid,
   killWorkerPid,
   loadRouterState,
+  proposeHermesFromFailures,
+  rejectHermesProposal,
   rescanCronJobs,
   resetKeyCooldown,
   resumeGraphExecution,
   revokeWorkspaceTrust,
   routeDryRun,
   runApprovedSpec,
+  runChopEval,
   runGraphSpec,
   setMenuBarIdlePreview,
   setProviderRpm,
@@ -51,6 +55,7 @@ import {
   triggerGateEscalation,
   triggerRescan,
   trustWorkspace,
+  updateLearningSettings,
   type RouterRuntimeState,
 } from './lib/routerClient';
 import { useTheme, type ThemeMode } from './lib/theme';
@@ -477,6 +482,11 @@ export default function App() {
             onSimulate429={(provider) => runAction(() => simulate429Rotation(provider))}
             onResetKey={(name) => runAction(() => resetKeyCooldown(name))}
             onAdjustProviderRpm={(prov, rpm) => runAction(() => setProviderRpm(prov, rpm))}
+            onRunChopEval={() => runChopEval(false)}
+            onProposeHermes={() => runAction(() => proposeHermesFromFailures())}
+            onApproveProposal={(id) => runAction(() => approveHermesProposal(id))}
+            onRejectProposal={(id) => runAction(() => rejectHermesProposal(id))}
+            onUpdateLearningSettings={(patch) => runAction(() => updateLearningSettings(patch))}
           />
         )}
 
@@ -498,6 +508,7 @@ export default function App() {
             onHealJob={(name) => runAction(() => healCronJob(name))}
             onSimulateCrash={(name) => runAction(() => simulateCronCrash(name))}
             onCreateJob={(params) => runAction(() => createCronJob(params))}
+            onUpdateLearningSettings={(patch) => runAction(() => updateLearningSettings(patch))}
           />
         )}
 

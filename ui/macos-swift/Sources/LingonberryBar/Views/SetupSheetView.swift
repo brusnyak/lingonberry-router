@@ -31,6 +31,24 @@ struct SetupPanelView: View {
     @ViewState private var specGate: String = "test"
     @ViewState private var specSandbox: String = "docker"
 
+    // Vaults & Prompts
+    @ViewState private var vaultPathsText: String = "~/.lingonberry/skills, ~/.claude/skills"
+    @ViewState private var skillQuery: String = ""
+    @ViewState private var selectedPromptId: String = ""
+    @ViewState private var promptTargetVar: String = "core/src/server.rs"
+
+    // Trust & Hygiene
+    @ViewState private var trustPathInput: String = FileManager.default.currentDirectoryPath
+    @ViewState private var trustProfilesInput: String = ""
+    @ViewState private var hygieneVacuum: Bool = false
+
+    // Learning, Anti-Stall & Hermes
+    @ViewState private var autoPromoteDag: Bool = true
+    @ViewState private var hermesAutoPropose: Bool = true
+    @ViewState private var hermesAutoApplyPassed: Bool = false
+    @ViewState private var stallTimeoutText: String = "180"
+    @ViewState private var ownerChannelIdsText: String = ""
+
     private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
 
     var body: some View {
@@ -100,6 +118,12 @@ struct SetupPanelView: View {
                 selfConfigTab
             case .overnight:
                 overnightTab
+            case .vaults:
+                vaultsTab
+            case .trust:
+                trustTab
+            case .learning:
+                learningTab
             }
         }
         .padding(14)
@@ -749,6 +773,454 @@ struct SetupPanelView: View {
             .background(theme.card)
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
+        }
+    }
+
+    // MARK: - Tab 4: Cold Skill Vaults & Prompt Library
+
+    private var vaultsTab: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Cold Skill Vaults & Progressive Disclosure")
+                        .font(mono(11, .semibold))
+                        .foregroundStyle(theme.textMuted)
+                    Spacer()
+                    Text("\(store.snapshot?.indexed_skills_count ?? store.skillSearchResults.count) indexed")
+                        .font(mono(10, .medium))
+                        .foregroundStyle(theme.accent)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Vault directories (comma-separated)", text: $vaultPathsText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(mono(10))
+                    Button("Save Vaults") {
+                        let paths = vaultPathsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                        Task { await store.saveSkillVaults(paths: paths) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .medium))
+                    .foregroundStyle(theme.card)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(theme.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .disabled(store.isBusyAction)
+
+                    Button("Reindex") {
+                        Task { await store.reindexSkills() }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .medium))
+                    .foregroundStyle(theme.text)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(theme.card2)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Search FTS5 skill catalog…", text: $skillQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .font(mono(10))
+                    Button("Search") {
+                        Task { await store.searchSkills(query: skillQuery) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .medium))
+                    .foregroundStyle(theme.text)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(theme.card2)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+
+                ForEach(store.skillSearchResults.prefix(6)) { skill in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(skill.name)
+                                .font(mono(10, .semibold))
+                                .foregroundStyle(theme.text)
+                            Text(skill.description.isEmpty ? skill.skill_path : skill.description)
+                                .font(mono(9))
+                                .foregroundStyle(theme.textDim)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Text("\(skill.source_kind) · ~\(skill.est_tokens) tok")
+                            .font(mono(9))
+                            .foregroundStyle(theme.textMuted)
+                            .monospacedDigit()
+                    }
+                    .padding(6)
+                    .background(theme.card2)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+            }
+            .padding(12)
+            .background(theme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Prompt Templates (\(store.promptTemplates.count))")
+                        .font(mono(11, .semibold))
+                        .foregroundStyle(theme.textMuted)
+                    Spacer()
+                    TextField("target variable", text: $promptTargetVar)
+                        .textFieldStyle(.roundedBorder)
+                        .font(mono(9.5))
+                        .frame(width: 220)
+                }
+
+                ForEach(store.promptTemplates.prefix(6)) { tpl in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(tpl.title) · \(tpl.category)")
+                                .font(mono(10, .medium))
+                                .foregroundStyle(theme.text)
+                            Text(tpl.description)
+                                .font(mono(9))
+                                .foregroundStyle(theme.textDim)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        Button("Render") {
+                            selectedPromptId = tpl.id
+                            var vars: [String: String] = [:]
+                            for v in tpl.variables {
+                                vars[v.name] = v.default_value ?? promptTargetVar
+                            }
+                            Task { await store.renderPrompt(id: tpl.id, variables: vars) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(mono(9, .medium))
+                        .foregroundStyle(theme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(theme.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .padding(6)
+                    .background(theme.card2)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+
+                if let rendered = store.renderedPromptPreview {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Preview: \(rendered.title) (gate: \(rendered.recommended_gate))")
+                                .font(mono(9.5, .semibold))
+                                .foregroundStyle(theme.ok)
+                            Spacer()
+                            Button("Dispatch Template") {
+                                Task {
+                                    _ = await store.runPrompt(rendered.rendered_prompt, caller: "menubar", gate: rendered.recommended_gate)
+                                    store.showSetup = false
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(mono(9, .semibold))
+                            .foregroundStyle(theme.card)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(theme.ok)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        Text(rendered.rendered_prompt)
+                            .font(mono(9.5))
+                            .foregroundStyle(theme.text)
+                            .lineLimit(4)
+                    }
+                    .padding(8)
+                    .background(theme.card2)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+            }
+            .padding(12)
+            .background(theme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
+        }
+    }
+
+    // MARK: - Tab 5: Workspace Trust & Data Hygiene
+
+    private var trustTab: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Workspace Secret Scope & Doctor")
+                        .font(mono(11, .semibold))
+                        .foregroundStyle(theme.textMuted)
+                    Spacer()
+                    if let doc = store.doctorReport {
+                        Text(doc.dispatch_ready ? "dispatch ready" : "needs setup")
+                            .font(mono(9.5, .semibold))
+                            .foregroundStyle(doc.dispatch_ready ? theme.ok : theme.warn)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Workspace directory path", text: $trustPathInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(mono(10))
+                    TextField("fnox profiles", text: $trustProfilesInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(mono(10))
+                        .frame(width: 140)
+                    Button("Trust Path") {
+                        let profs = trustProfilesInput.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                        Task { await store.trustWorkspace(path: trustPathInput, profiles: profs) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .medium))
+                    .foregroundStyle(theme.card)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(theme.ok)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+
+                let workspaces = store.snapshot?.trusted_workspaces ?? []
+                ForEach(workspaces.prefix(8)) { ws in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ws.path)
+                                .font(mono(10, .medium))
+                                .foregroundStyle(theme.text)
+                                .lineLimit(1)
+                            Text("hash \(ws.project_hash.prefix(8)) · profiles: \(ws.profiles.isEmpty ? "default" : ws.profiles.joined(separator: ", "))")
+                                .font(mono(9))
+                                .foregroundStyle(theme.textDim)
+                        }
+                        Spacer()
+                        Button("Revoke") {
+                            Task { await store.revokeWorkspaceTrust(path: ws.path) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(mono(9, .medium))
+                        .foregroundStyle(theme.err)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(theme.err.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+                    .padding(6)
+                    .background(theme.card2)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+            }
+            .padding(12)
+            .background(theme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("SQLite, Worktree & MEMORY.md Hygiene")
+                        .font(mono(11, .semibold))
+                        .foregroundStyle(theme.textMuted)
+                    Spacer()
+                    Toggle("SQLite VACUUM", isOn: $hygieneVacuum)
+                        .toggleStyle(.checkbox)
+                        .font(mono(9.5))
+                    Button("Run Hygiene Sweep") {
+                        Task { await store.runHygieneSweep(vacuum: hygieneVacuum) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .semibold))
+                    .foregroundStyle(theme.card)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(theme.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .disabled(store.isBusyAction)
+                }
+
+                if let report = store.hygieneReport {
+                    HStack(spacing: 14) {
+                        statusPill("Runs Pruned", "\(report.pruned_runs)", theme.text)
+                        statusPill("Receipts Pruned", "\(report.pruned_receipts)", theme.text)
+                        statusPill("Worktrees", "\(report.pruned_worktrees)", theme.ok)
+                        statusPill("Memory Hashes", "\(report.deduped_memory_lines)", theme.accent)
+                        statusPill("Vector Index", report.vector_index_status ?? "none", theme.textMuted)
+                    }
+                } else {
+                    Text("Cleans stale git worktrees, enforces run retention, and deduplicates gateway MEMORY.md lines.")
+                        .font(mono(9.5))
+                        .foregroundStyle(theme.textDim)
+                }
+            }
+            .padding(12)
+            .background(theme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
+        }
+    }
+
+    // MARK: - Tab 6: Hermes Learning Loop, Anti-Stall & Empirical Chop Eval
+
+    private var learningTab: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Hermes Self-Improving Loop & Cognitive Controls")
+                        .font(mono(11, .semibold))
+                        .foregroundStyle(theme.textMuted)
+                    Spacer()
+                    Button("Propose From Failures") {
+                        Task { await store.proposeHermesFromFailures() }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .medium))
+                    .foregroundStyle(theme.text)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(theme.card2)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+
+                    Button("Run 20-Prompt Chop Eval") {
+                        Task { await store.runChopEval(liveApi: false) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .semibold))
+                    .foregroundStyle(theme.card)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(theme.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+
+                if let hermes = store.hermesSummary {
+                    HStack(spacing: 16) {
+                        statusPill("FTS5 Recall", "\(hermes.fts_indexed_runs) runs", theme.accent)
+                        statusPill("Routing Priors", "\(hermes.priors_count)", theme.text)
+                        statusPill("Pending Patches", "\(hermes.pending_proposals)", hermes.pending_proposals > 0 ? theme.warn : theme.ok)
+                        statusPill("Applied", "\(hermes.applied_proposals)", theme.ok)
+                        statusPill("Stalls Broken", "\(hermes.stalled_runs_detected)", theme.warn)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Toggle("Auto-promote DAG", isOn: $autoPromoteDag).toggleStyle(.checkbox).font(mono(9.5))
+                    Toggle("Auto-propose fixes", isOn: $hermesAutoPropose).toggleStyle(.checkbox).font(mono(9.5))
+                    Toggle("Auto-apply steering", isOn: $hermesAutoApplyPassed).toggleStyle(.checkbox).font(mono(9.5))
+                    TextField("Stall s", text: $stallTimeoutText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(mono(9.5))
+                        .frame(width: 56)
+                    TextField("Owner channel IDs", text: $ownerChannelIdsText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(mono(9.5))
+                    Button("Save Policy") {
+                        let owners = ownerChannelIdsText.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                        Task {
+                            await store.updateLearningSettings(
+                                autoPromoteDag: autoPromoteDag,
+                                hermesAutoPropose: hermesAutoPropose,
+                                hermesAutoApplyPassed: hermesAutoApplyPassed,
+                                stallTimeoutS: Int(stallTimeoutText) ?? 180,
+                                ownerChannelIds: owners.isEmpty ? nil : owners
+                            )
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .medium))
+                    .foregroundStyle(theme.card)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(theme.ok)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+            }
+            .padding(12)
+            .background(theme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
+
+            if let proposals = store.hermesSummary?.proposals, !proposals.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Skill & Steering Patch Proposals")
+                        .font(mono(11, .semibold))
+                        .foregroundStyle(theme.textMuted)
+                    ForEach(proposals.prefix(5)) { prop in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("\(prop.title) · \(prop.status)")
+                                    .font(mono(10, .semibold))
+                                    .foregroundStyle(theme.text)
+                                Spacer()
+                                if prop.status == "pending" {
+                                    Button("Approve & Apply") {
+                                        Task { await store.approveHermesProposal(id: prop.id) }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(mono(9, .semibold))
+                                    .foregroundStyle(theme.card)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(theme.ok)
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                                    Button("Reject") {
+                                        Task { await store.rejectHermesProposal(id: prop.id) }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(mono(9, .medium))
+                                    .foregroundStyle(theme.err)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(theme.card)
+                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                }
+                            }
+                            Text(prop.rationale)
+                                .font(mono(9))
+                                .foregroundStyle(theme.textDim)
+                            Text(prop.diff_text)
+                                .font(mono(8.5))
+                                .foregroundStyle(theme.textMuted)
+                                .lineLimit(3)
+                        }
+                        .padding(7)
+                        .background(theme.card2)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+                .padding(12)
+                .background(theme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
+            }
+
+            if let chop = store.chopEvalReport {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Empirical Chop Eval (Recommended: \(chop.recommended_default))")
+                        .font(mono(11, .semibold))
+                        .foregroundStyle(theme.textMuted)
+                    ForEach(chop.strategies) { m in
+                        HStack {
+                            Text(m.strategy)
+                                .font(mono(10, .semibold))
+                                .foregroundStyle(theme.text)
+                                .frame(width: 110, alignment: .leading)
+                            Text(String(format: "pass %.0f%% · %.0fms · %.0f%% overlap · %d tok",
+                                        m.gate_pass_rate * 100, m.avg_makespan_ms, m.path_lease_overlap_rate * 100, m.total_tokens))
+                                .font(mono(9.5))
+                                .foregroundStyle(theme.textMuted)
+                                .monospacedDigit()
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(12)
+                .background(theme.card)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
+            }
         }
     }
 

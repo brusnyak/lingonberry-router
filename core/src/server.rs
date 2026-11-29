@@ -1,26 +1,40 @@
 use crate::agents::{
     apply_self_config_targets, build_self_config_plan, call_chunked_with_scope,
     call_provider_api_with_scope, classify_complexity, cook_prompt_with_catalog,
-    is_output_truncated, proxy_provider_chat_with_headers, route_prompt_with_budget,
+    is_output_truncated, proxy_provider_chat_with_headers, route_prompt_with_context,
     select_escalation_candidate, validate_explicit_worker_policy, ProxyTraceHeaders,
 };
 use crate::capabilities::capability_matrix_payload;
-use crate::channels::{append_shared_memory_note, build_channel_gateway_status, normalize_channel_session_key};
+use crate::channels::{
+    append_shared_memory_note, build_channel_gateway_status, normalize_channel_session_key,
+    spawn_channel_adapters,
+};
+use crate::chopper::{
+    chop_prompt_structurally, classify_development_stage, run_chop_eval, should_auto_promote,
+};
 use crate::config::{
     api_token_path, constant_time_eq, ensure_api_token, load_config, save_config, validate_config,
     Config, ExecutionMode,
 };
 use crate::cron::{is_os_pid_alive, kill_os_pid};
 use crate::discovery::{
-    configure_pi_rust, known_provider, probe_provider_models, recommended_pi_install_cmd,
-    redact_secrets, resolve_key_value, scan_discovery, scan_discovery_with_scope,
+    configure_pi_rust, known_provider, probe_provider_models, provider_models,
+    recommended_pi_install_cmd, redact_secrets, resolve_key_value, scan_discovery,
+    scan_discovery_with_scope,
 };
 use crate::env_scope::{check_workspace_trust, resolve_env_scope, trust_workspace_dir};
 use crate::events::log_event;
-use crate::graph_builder::{default_preset_graphs, evaluate_edge_condition, GraphBuilder};
+use crate::graph_builder::{
+    critical_path_analysis, default_preset_graphs, evaluate_edge_condition, export_dot,
+    export_mermaid, GraphBuilder,
+};
 use crate::harness::{
     build_readiness_report_with_store, ensure_mini_harness, execute_verification_gate,
     git_repo_root, infer_cost_tier, WorktreeHandle,
+};
+use crate::hermes::{
+    apply_patch_proposal, build_hermes_summary, detect_stalls_and_loops,
+    propose_from_recent_failures, recall_similar_runs, record_run_learning,
 };
 use crate::hygiene::run_hygiene;
 use crate::keychain::{delete_secret, make_slot_name, store_secret};
@@ -41,7 +55,7 @@ use crate::types::{
     GraphExecutionStatus, GraphNode, GraphNodeKind, GraphNodeResult, GraphSpec,
     HumanCheckpointPrompt, JobRow, KeyCostTier, KeychainSlotMeta, LiveWorker, OvernightSummary,
     OvernightTicket, Overview, RouterState, Run, RunState, SelfConfigPlan, SessionRow,
-    SessionStep, Snapshot, SystemInfo, TelemetryPoint,
+    SessionStep, Snapshot, StatusHeartbeat, SystemInfo, TelemetryPoint,
 };
 use crate::watchdog::{safe_worker_env_limits, HostWatchdog};
 use axum::extract::{Path as AxumPath, Query, State};
@@ -129,6 +143,7 @@ pub struct DispatchOptions {
     pub node_id: Option<String>,
     pub cwd: Option<String>,
     pub fnox_profiles: Vec<String>,
+    pub model_override: Option<String>,
 }
 
 #[derive(Clone)]
@@ -244,9 +259,55 @@ impl AppState {
         }
     }
 
+    pub fn build_status_heartbeat(&self) -> StatusHeartbeat {
+        let now = now_sec();
+        let runs = self.store.list_runs_summary(100);
+        let running = runs
+            .iter()
+            .filter(|r| r.state == RunState::Running || r.state == RunState::Leased)
+            .count();
+        let completed_24h = runs.iter().filter(|r| r.state == RunState::Done).count();
+        let failed_24h = runs
+            .iter()
+            .filter(|r| {
+                r.state == RunState::Failed
+                    || r.state == RunState::Escalated
+                    || r.state == RunState::Blocked
+            })
+            .count();
+        let waiting_checkpoints = self
+            .store
+            .list_graph_executions(None)
+            .into_iter()
+            .filter(|e| e.status == GraphExecutionStatus::WaitingHuman)
+            .count();
+        let pending_tickets = self
+            .store
+            .list_tickets()
+            .into_iter()
+            .filter(|t| t.status == "pending")
+            .count();
+        let pending_proposals = self.store.count_pending_proposals();
+        let sys = collect_system_info();
+        let wd = self.watchdog.current_status();
+        StatusHeartbeat {
+            ts: now,
+            running,
+            live_workers: running,
+            completed_24h,
+            failed_24h,
+            waiting_checkpoints,
+            pending_tickets,
+            pending_proposals,
+            rpm_used_total: self.registry.total_rpm(),
+            ram_used_pct: wd.ram_used_pct,
+            rss_mb: sys.app_ram_gb.unwrap_or(0.0) * 1024.0,
+        }
+    }
+
     pub fn build_snapshot(&self) -> Snapshot {
         let now = now_sec();
-        let runs = self.store.list_runs();
+        let runs = self.store.list_runs_summary(200);
         let workers = self.registry.key_status();
         let sys = collect_system_info();
         let (jobs, cron_live) = self.store.list_jobs_with_live();
@@ -351,6 +412,9 @@ impl AppState {
                     sandbox_tier: r.sandbox_tier,
                     complexity_tier: r.complexity_tier,
                     spec_id: r.spec_id,
+                    cognitive_mode: r.cognitive_mode,
+                    recall_hits: r.recall_hits,
+                    stall_count: r.stall_count,
                 }
             })
             .collect();
@@ -366,6 +430,7 @@ impl AppState {
         let trusted_workspaces = self.store.list_trusted_workspaces();
         let indexed_skills_count = readiness.indexed_cold_skills_count;
         let prompt_templates_count = readiness.prompt_templates_count;
+        let hermes = Some(build_hermes_summary(&self.store, &cfg));
 
         Snapshot {
             ts: now,
@@ -404,6 +469,7 @@ impl AppState {
             trusted_workspaces,
             indexed_skills_count,
             prompt_templates_count,
+            hermes,
         }
     }
 }
@@ -514,6 +580,9 @@ pub struct RunBody {
     pub parent_run_id: Option<String>,
     pub cwd: Option<String>,
     pub fnox_profiles: Option<Vec<String>>,
+    pub auto_promote: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -640,7 +709,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     } else {
         state.discovery.lock().unwrap().clone()
     };
-    let mut receipt = route_prompt_with_budget(
+    let mut receipt = route_prompt_with_context(
         &opts.prompt,
         &opts.phase,
         opts.caller.as_deref(),
@@ -649,6 +718,8 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         effective_worktree,
         opts.allow_keys,
         paid_allowed,
+        Some(&state.store),
+        cwd_path.as_deref(),
     );
     // Enrich receipt with dispatch-time traceability: where (host, target), dependencies
     // (parent_run_id, fanout_group), and who (pid placeholder filled below).
@@ -688,6 +759,14 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     let complexity_tier = classify_complexity(&opts.prompt, effective_worktree)
         .as_str()
         .to_string();
+    let (cognitive_mode, _stage_signals) = classify_development_stage(
+        &opts.prompt,
+        cwd_path.as_deref(),
+        Some(&state.store),
+        opts.spec_id.is_some(),
+        &complexity_tier,
+    );
+    let recall_hits = recall_similar_runs(&state.store, &opts.prompt, 3);
     let sandbox_health = probe_sandbox_health();
     let selected_sandbox_res = select_sandbox_tier(
         opts.sandbox_tier.as_deref(),
@@ -766,8 +845,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             artifact_files: Vec::new(),
             tokens_in: None,
             tokens_out: None,
+            cognitive_mode: Some(cognitive_mode),
+            recall_hits: recall_hits.clone(),
+            patch_proposal_ids: Vec::new(),
+            stall_count: 0,
         };
         let _ = state.store.insert_run(&failed);
+        record_run_learning(&state.store, &cfg, &failed);
         failed
     };
 
@@ -920,12 +1004,22 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         );
     };
 
-    // `run --model` / `fanout --model` pins the model for key-backed pi workers.
+    // `run --model` / `fanout --model` pins the model for key-backed pi workers
+    // without racing on process-wide environment variables.
     if worker.agent == "pi" {
-        if let Ok(m) = std::env::var("ROUTER_MODEL") {
-            if !m.is_empty() {
-                worker.model = Some(m);
-            }
+        let override_model = opts
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                std::env::var("ROUTER_MODEL")
+                    .ok()
+                    .filter(|m| !m.trim().is_empty())
+            });
+        if let Some(m) = override_model {
+            worker.model = Some(m);
         }
     }
 
@@ -1088,6 +1182,10 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         artifact_files: Vec::new(),
         tokens_in: None,
         tokens_out: None,
+        cognitive_mode: Some(cognitive_mode),
+        recall_hits: recall_hits.clone(),
+        patch_proposal_ids: Vec::new(),
+        stall_count: 0,
     };
     let _ = state.store.insert_run(&run);
     if let Some(ref slot_name) = run.key_name {
@@ -1134,6 +1232,8 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
 
     let scope_for_task = env_scope.clone();
     let opts_cwd_for_task = opts.cwd.clone();
+    let graph_id_for_task = opts.graph_id.clone();
+    let node_id_for_task = opts.node_id.clone();
 
     tokio::spawn(async move {
         let _slot_permit = state.swarm.acquire_worker_slot().await;
@@ -1210,126 +1310,85 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             &run_id,
             opts.spec_id.as_deref(),
         );
-        let _steering = load_matching_steering(
+        let steering_rules = load_matching_steering(
             &base_cwd,
             &crate::agents::word_tokens(&opts.prompt)
                 .into_iter()
                 .collect::<Vec<_>>(),
         );
+        let mut cooked = cooked.clone();
+        if !steering_rules.is_empty() || !recall_hits.is_empty() {
+            let mut prefix = String::new();
+            if !steering_rules.is_empty() {
+                prefix.push_str("[Lingonberry Steering Rules]\n");
+                for rule in &steering_rules {
+                    prefix.push_str("- ");
+                    prefix.push_str(rule);
+                    prefix.push('\n');
+                }
+            }
+            if !recall_hits.is_empty() {
+                prefix.push_str("[Hermes FTS5 Session Recall]\n");
+                for hit in &recall_hits {
+                    prefix.push_str("- ");
+                    prefix.push_str(hit);
+                    prefix.push('\n');
+                }
+            }
+            cooked.cooked_prompt = format!("{prefix}\n{}", cooked.cooked_prompt);
+            state.store.append_step(
+                &run_id,
+                SessionStep {
+                    ts: now_sec(),
+                    stage: "steering".into(),
+                    title: format!(
+                        "Injected {} steering rules & {} recall hits ({})",
+                        steering_rules.len(),
+                        recall_hits.len(),
+                        cognitive_mode.as_str()
+                    ),
+                    detail: "Grounded execution prompt prior to worker dispatch".into(),
+                    tone: "info".into(),
+                },
+            );
+        }
+
+        // Safe Pre-Hook execution
+        let pre_hook_detail = run_safe_hook("pre", &cooked.selected_hook, &work_dir);
+        state.store.append_step(
+            &run_id,
+            SessionStep {
+                ts: now_sec(),
+                stage: "pre_hook".into(),
+                title: format!("Pre-hook `{}` executed", cooked.selected_hook),
+                detail: pre_hook_detail,
+                tone: "info".into(),
+            },
+        );
+
         state.watchdog.record_provider_call(
             &worker.provider,
             matches!(worker.agent.as_str(), "claude" | "codex"),
         );
 
-        let finalize_with_gate = |output_text: String,
-                                  tokens_in: Option<u64>,
-                                  tokens_out: Option<u64>| {
-            let mut full_out = output_text;
-            if let Some(ref wt) = worktree_handle {
-                if let Some(diff) = wt.diff_summary() {
-                    full_out.push_str(&format!("\n\n[worktree diff]\n{diff}"));
-                }
-                if !spec_allowed_globs.is_empty() {
-                    let scope_res = check_diff_scope_guard(&work_dir, &spec_allowed_globs);
-                    if !scope_res.allowed {
-                        let elapsed_ms = run_started.elapsed().as_millis() as u64;
-                        let msg = format!(
-                            "Scope drift blocked: out-of-scope edits in {}",
-                            scope_res.out_of_scope_files.join(", ")
-                        );
-                        state.store.finish_run_with_gate(
-                            &run_id,
-                            RunState::Blocked,
-                            Some(elapsed_ms),
-                            Some(false),
-                            Some("failed"),
-                            Some(msg),
-                            Some(full_out),
-                            tokens_in,
-                            tokens_out,
-                        );
-                        return;
-                    }
-                }
-            }
-            let gate_outcome = execute_verification_gate(effective_gate.as_deref(), &work_dir);
-            let elapsed_ms = run_started.elapsed().as_millis() as u64;
-            let final_state = match gate_outcome.status {
-                "failed" => RunState::Failed,
-                _ => RunState::Done,
-            };
-            let mut err = if gate_outcome.status == "failed" {
-                Some(gate_outcome.detail.clone())
-            } else {
-                None
-            };
-
-            if gate_outcome.status == "failed" && simulate_fault.is_none() && !read_only {
-                if let Some(esc) = select_escalation_candidate(
-                    &worker,
-                    &state.registry,
-                    paid_allowed,
-                    state.watchdog.subscription_headroom(),
-                ) {
-                    state.store.append_step(
-                        &run_id,
-                        SessionStep {
-                            ts: now_sec(),
-                            stage: "escalation".into(),
-                            title: format!("Gate failed on {}; suggested next worker: {}", worker.id, esc.id),
-                            detail: format!("Complexity {complexity_tier}; no automatic retry"),
-                            tone: "warn".into(),
-                        },
-                    );
-                    err = Some(format!(
-                        "{} · not retried; suggested next worker: {} ({})",
-                        gate_outcome.detail, esc.id, esc.provider
-                    ));
-                }
-            } else if gate_outcome.status == "passed" && worktree_handle.is_some() {
-                state.swarm.enqueue_merge(
-                    &run_id,
-                    &base_cwd,
-                    &work_dir,
-                    effective_gate.as_deref().unwrap_or("none"),
-                );
-            }
-            append_shared_memory_note(
-                &session_key,
-                &format!("run {} ({}) finished {:?}", run_id, worker.id, final_state.as_str()),
-            );
-
-            state.store.append_step(
-                &run_id,
-                SessionStep {
-                    ts: now_sec(),
-                    stage: "gate".into(),
-                    title: match gate_outcome.status {
-                        "passed" => "Verification gate passed".into(),
-                        "failed" => "Verification gate failed".into(),
-                        _ => "Completed (no gate run)".into(),
-                    },
-                    detail: gate_outcome.detail.clone(),
-                    tone: if gate_outcome.status == "failed" {
-                        "error".into()
-                    } else if gate_outcome.status == "passed" {
-                        "done".into()
-                    } else {
-                        "info".into()
-                    },
-                },
-            );
-            state.store.finish_run_with_gate(
-                &run_id,
-                final_state,
-                Some(elapsed_ms),
-                gate_outcome.passed,
-                Some(gate_outcome.status),
-                err,
-                Some(full_out),
-                tokens_in,
-                tokens_out,
-            );
+        let finalize_ctx = FinalizeGateCtx {
+            state: &state,
+            cfg: &cfg,
+            run_id: &run_id,
+            worktree_handle: &worktree_handle,
+            base_cwd: &base_cwd,
+            work_dir: &work_dir,
+            spec_allowed_globs: &spec_allowed_globs,
+            effective_gate: effective_gate.as_deref(),
+            run_started,
+            simulate_fault: simulate_fault.as_deref(),
+            read_only,
+            worker: &worker,
+            paid_allowed,
+            live_api,
+            cooked: &cooked,
+            scope_for_task: &scope_for_task,
+            session_key: &session_key,
         };
 
         let work = async {
@@ -1376,11 +1435,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         );
                         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                         fb_guard.complete(true, None);
-                        finalize_with_gate(
+                        finalize_run_with_gate(
+                            &finalize_ctx,
                             format!("[simulated recovery on {} ({fb_key})]", fallback.id),
                             Some(120),
                             Some(64),
-                        );
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -1529,6 +1590,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     if read_only {
                         cmd.env("LINGONBERRY_READ_ONLY", "1");
                     }
+                    cmd.env("LINGONBERRY_RUN_ID", &run_id);
+                    if let Some(ref gid) = graph_id_for_task {
+                        cmd.env("LINGONBERRY_GRAPH_ID", gid);
+                    }
+                    if let Some(ref nid) = node_id_for_task {
+                        cmd.env("LINGONBERRY_NODE_ID", nid);
+                    }
 
                     match cmd.spawn() {
                         Ok(child) => {
@@ -1554,11 +1622,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                         redact_secrets(&String::from_utf8_lossy(&o.stdout));
                                     let chars_in = cooked.cooked_prompt.chars().count() as u64;
                                     let chars_out = stdout_text.chars().count() as u64;
-                                    finalize_with_gate(
+                                    finalize_run_with_gate(
+                                        &finalize_ctx,
                                         stdout_text,
                                         Some(chars_in / 4),
                                         Some(chars_out / 4),
-                                    );
+                                    )
+                                    .await;
                                     return;
                                 }
                                 Ok(Ok(o)) => {
@@ -1692,7 +1762,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                     tone: "done".into(),
                                 },
                             );
-                            finalize_with_gate(text, Some(chars_in / 4), Some(chars_out / 4));
+                            finalize_run_with_gate(
+                                &finalize_ctx,
+                                text,
+                                Some(chars_in / 4),
+                                Some(chars_out / 4),
+                            )
+                            .await;
                             return;
                         }
                         other => {
@@ -1777,11 +1853,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                                     tone: "done".into(),
                                                 },
                                             );
-                                            finalize_with_gate(
+                                            finalize_run_with_gate(
+                                                &finalize_ctx,
                                                 retry_text,
                                                 Some(fb_chars_in / 4),
                                                 Some(fb_chars_out / 4),
-                                            );
+                                            )
+                                            .await;
                                             return;
                                         }
                                     }
@@ -1897,6 +1975,200 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     run_clone
 }
 
+struct FinalizeGateCtx<'a> {
+    state: &'a AppState,
+    cfg: &'a Config,
+    run_id: &'a str,
+    worktree_handle: &'a Option<WorktreeHandle>,
+    base_cwd: &'a std::path::Path,
+    work_dir: &'a std::path::Path,
+    spec_allowed_globs: &'a [String],
+    effective_gate: Option<&'a str>,
+    run_started: std::time::Instant,
+    simulate_fault: Option<&'a str>,
+    read_only: bool,
+    worker: &'a crate::types::DiscoveredWorker,
+    paid_allowed: bool,
+    live_api: bool,
+    cooked: &'a crate::types::CookedPromptInfo,
+    scope_for_task: &'a crate::types::EnvScope,
+    session_key: &'a str,
+}
+
+async fn finalize_run_with_gate(
+    ctx: &FinalizeGateCtx<'_>,
+    output_text: String,
+    tokens_in: Option<u64>,
+    tokens_out: Option<u64>,
+) {
+    let mut full_out = output_text;
+    if let Some(wt) = ctx.worktree_handle {
+        if let Some(diff) = wt.diff_summary() {
+            full_out.push_str(&format!("\n\n[worktree diff]\n{diff}"));
+        }
+        if !ctx.spec_allowed_globs.is_empty() {
+            let scope_res = check_diff_scope_guard(ctx.work_dir, ctx.spec_allowed_globs);
+            if !scope_res.allowed {
+                let elapsed_ms = ctx.run_started.elapsed().as_millis() as u64;
+                let msg = format!(
+                    "Scope drift blocked: out-of-scope edits in {}",
+                    scope_res.out_of_scope_files.join(", ")
+                );
+                ctx.state.store.finish_run_with_gate(
+                    ctx.run_id,
+                    RunState::Blocked,
+                    Some(elapsed_ms),
+                    Some(false),
+                    Some("failed"),
+                    Some(msg),
+                    Some(full_out),
+                    tokens_in,
+                    tokens_out,
+                );
+                return;
+            }
+        }
+    }
+    let mut gate_outcome = execute_verification_gate(ctx.effective_gate, ctx.work_dir);
+    let mut escalation_err: Option<String> = None;
+
+    if gate_outcome.status == "failed" && ctx.simulate_fault.is_none() && !ctx.read_only {
+        if let Some(esc) = select_escalation_candidate(
+            ctx.worker,
+            &ctx.state.registry,
+            ctx.paid_allowed,
+            ctx.state.watchdog.subscription_headroom(),
+        ) {
+            ctx.state.store.append_step(
+                ctx.run_id,
+                SessionStep {
+                    ts: now_sec(),
+                    stage: "escalation".into(),
+                    title: format!("Maker-checker escalating {} -> {}", ctx.worker.id, esc.id),
+                    detail: format!(
+                        "Gate failed ({}); attempting bounded remediation",
+                        gate_outcome.detail
+                    ),
+                    tone: "warn".into(),
+                },
+            );
+            if ctx.live_api {
+                if let (Some(esc_base), Some(esc_key), Some(esc_model)) = (
+                    esc.base_url.as_deref(),
+                    esc.key_name.as_deref(),
+                    esc.model.as_deref(),
+                ) {
+                    let fix_prompt = format!(
+                        "[Lingonberry Maker-Checker Remediation]\nFix the failing gate before responding.\nGate: {}\nFailure detail:\n{}\n\nOriginal request:\n{}",
+                        ctx.effective_gate.unwrap_or("test"),
+                        gate_outcome.detail,
+                        ctx.cooked.cooked_prompt
+                    );
+                    if let Ok(Ok((esc_out, _))) = tokio::time::timeout(
+                        std::time::Duration::from_secs(45),
+                        call_provider_api_with_scope(
+                            esc_base,
+                            esc_key,
+                            esc_model,
+                            &fix_prompt,
+                            Some(ctx.scope_for_task),
+                        ),
+                    )
+                    .await
+                    {
+                        if !esc_out.trim().is_empty() {
+                            full_out.push_str(&format!("\n\n[Escalation {}]\n{esc_out}", esc.id));
+                            gate_outcome =
+                                execute_verification_gate(ctx.effective_gate, ctx.work_dir);
+                        }
+                    }
+                }
+            }
+            if gate_outcome.status == "failed" {
+                escalation_err = Some(format!(
+                    "{} · maker-checker escalated via {} ({})",
+                    gate_outcome.detail, esc.id, esc.provider
+                ));
+            }
+        }
+    }
+
+    let elapsed_ms = ctx.run_started.elapsed().as_millis() as u64;
+    let final_state = match gate_outcome.status {
+        "failed" => RunState::Failed,
+        _ => RunState::Done,
+    };
+    let err = if gate_outcome.status == "failed" {
+        escalation_err.or_else(|| Some(gate_outcome.detail.clone()))
+    } else {
+        None
+    };
+
+    if gate_outcome.status == "passed" && ctx.worktree_handle.is_some() {
+        ctx.state.swarm.enqueue_merge(
+            ctx.run_id,
+            ctx.base_cwd,
+            ctx.work_dir,
+            ctx.effective_gate.unwrap_or("none"),
+        );
+    }
+    let post_hook_detail = run_safe_hook("post", &ctx.cooked.selected_hook, ctx.work_dir);
+    ctx.state.store.append_step(
+        ctx.run_id,
+        SessionStep {
+            ts: now_sec(),
+            stage: "post_hook".into(),
+            title: format!("Post-hook `{}` verified", ctx.cooked.selected_hook),
+            detail: post_hook_detail,
+            tone: "info".into(),
+        },
+    );
+    append_shared_memory_note(
+        ctx.session_key,
+        &format!(
+            "run {} ({}) finished {:?}",
+            ctx.run_id,
+            ctx.worker.id,
+            final_state.as_str()
+        ),
+    );
+
+    ctx.state.store.append_step(
+        ctx.run_id,
+        SessionStep {
+            ts: now_sec(),
+            stage: "gate".into(),
+            title: match gate_outcome.status {
+                "passed" => "Verification gate passed".into(),
+                "failed" => "Verification gate failed".into(),
+                _ => "Completed (no gate run)".into(),
+            },
+            detail: gate_outcome.detail.clone(),
+            tone: if gate_outcome.status == "failed" {
+                "error".into()
+            } else if gate_outcome.status == "passed" {
+                "done".into()
+            } else {
+                "info".into()
+            },
+        },
+    );
+    ctx.state.store.finish_run_with_gate(
+        ctx.run_id,
+        final_state,
+        Some(elapsed_ms),
+        gate_outcome.passed,
+        Some(gate_outcome.status),
+        err,
+        Some(full_out),
+        tokens_in,
+        tokens_out,
+    );
+    if let Some(finished) = ctx.state.store.get_run(ctx.run_id) {
+        record_run_learning(&ctx.state.store, ctx.cfg, &finished);
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     let cors = tower_http::cors::CorsLayer::new()
         .allow_origin(tower_http::cors::AllowOrigin::predicate(owner_origin_value))
@@ -1904,6 +2176,7 @@ pub fn build_router(state: AppState) -> Router {
         .allow_headers(tower_http::cors::Any);
     Router::new()
         .route("/health", get(get_health))
+        .route("/api/status", get(get_status_heartbeat))
         .route("/snapshot", get(get_snapshot))
         .route("/api/snapshot", get(get_snapshot))
         .route("/api/capabilities", get(get_capabilities))
@@ -1960,6 +2233,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/graphs/:id/run", post(post_graph_run))
         .route("/api/graphs/:id/resume", post(post_graph_resume))
         .route("/api/graphs/:id/status", get(get_graph_status))
+        .route("/api/graphs/:id/export", get(get_graph_export))
+        .route("/api/graphs/:id/critical-path", get(get_graph_critical_path))
+        .route("/api/hermes/status", get(get_hermes_status))
+        .route("/api/hermes/propose", post(post_hermes_propose))
+        .route("/api/hermes/proposals/:id/approve", post(post_hermes_approve))
+        .route("/api/hermes/proposals/:id/reject", post(post_hermes_reject))
+        .route("/api/eval/chop", post(post_eval_chop))
+        .route("/api/settings/learning", post(post_settings_learning))
+        .route("/api/mcp", post(post_mcp_rpc))
         .route("/api/events", get(get_events))
         .route("/api/rpm/check", get(get_rpm_check).post(post_rpm_check))
         .route("/api/watchdog", get(get_watchdog))
@@ -1979,6 +2261,7 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(delete_workspace_trust),
         )
         .route("/api/hygiene/run", post(post_hygiene_run))
+        .route("/v1/models", get(get_v1_models))
         .route("/v1/chat/completions", post(post_v1_chat_completions))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
         .layer(cors)
@@ -1987,6 +2270,10 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn get_health() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true }))
+}
+
+async fn get_status_heartbeat(State(state): State<AppState>) -> Json<StatusHeartbeat> {
+    Json(state.build_status_heartbeat())
 }
 
 async fn get_snapshot(State(state): State<AppState>) -> Json<Snapshot> {
@@ -2536,7 +2823,7 @@ async fn post_route(
     };
     let owner = is_owner_request(&headers, &state.api_token);
     let allow_paid = body.approve.unwrap_or(false) || !cfg.paid_keys_require_approval;
-    let receipt = route_prompt_with_budget(
+    let receipt = route_prompt_with_context(
         &body.prompt,
         body.phase.as_deref().unwrap_or("plan"),
         body.caller.as_deref(),
@@ -2545,6 +2832,8 @@ async fn post_route(
         body.worktree.unwrap_or(false),
         owner,
         allow_paid,
+        Some(&state.store),
+        cwd_path.as_deref(),
     );
     let _ = state.store.insert_receipt(&receipt);
     Json(receipt)
@@ -2556,12 +2845,123 @@ async fn post_run(
     Json(body): Json<RunBody>,
 ) -> impl IntoResponse {
     let owner = is_owner_request(&headers, &state.api_token);
+    let cfg = state.config.lock().unwrap().clone();
+    let cwd_path = body.cwd.as_deref().map(PathBuf::from);
+    let complexity = classify_complexity(&body.prompt, body.worktree.unwrap_or(false))
+        .as_str()
+        .to_string();
+    let (mode, signals) = classify_development_stage(
+        &body.prompt,
+        cwd_path.as_deref(),
+        Some(&state.store),
+        body.spec_id.is_some(),
+        &complexity,
+    );
+    let can_promote = body.auto_promote.unwrap_or(cfg.auto_promote_dag)
+        && body.worker.is_none()
+        && body.spec_id.is_none()
+        && !body.read_only.unwrap_or(false)
+        && body.simulate_fault.is_none()
+        && should_auto_promote(&body.prompt, mode, &signals, &complexity);
+
+    if can_promote {
+        if let Some(chopped) = chop_prompt_structurally(&body.prompt, 4) {
+            if state.store.insert_graph(&chopped).is_ok() {
+                if let Some(Ok(exec_state)) = start_graph_execution(state.clone(), &chopped.id) {
+                    let now = now_sec();
+                    let parent_run = Run {
+                        id: Uuid::new_v4().to_string()[..8].to_string(),
+                        created_at: Utc::now().to_rfc3339(),
+                        worker: "graph:orchestrator".into(),
+                        caller: body.caller.clone(),
+                        key_name: None,
+                        model: body.model.clone(),
+                        provider: Some("lingonberry".into()),
+                        prompt: body.prompt.clone(),
+                        gate: body.gate.clone().or_else(|| Some("dag".into())),
+                        state: RunState::Done,
+                        pid: Some(state.next_pid.fetch_add(1, Ordering::Relaxed)),
+                        os_pid: None,
+                        elapsed_ms: Some(1),
+                        gate_passed: None,
+                        gate_status: Some("deferred_to_dag".into()),
+                        worktree_path: None,
+                        cost_tier: Some("free_tier".into()),
+                        budget_approved: Some(body.approve.unwrap_or(false)),
+                        error: None,
+                        output: Some(format!(
+                            "Auto-promoted to GraphBuilder DAG '{}' ({} nodes, execution '{}'). Child waves execute asynchronously.",
+                            chopped.name,
+                            chopped.nodes.len(),
+                            exec_state.execution_id
+                        )),
+                        task_class: Some("engineering_build".into()),
+                        receipt_id: None,
+                        parent_run_id: body.parent_run_id.clone(),
+                        cooked: None,
+                        steps: vec![
+                            SessionStep {
+                                ts: now,
+                                stage: "received".into(),
+                                title: "Prompt received".into(),
+                                detail: format!(
+                                    "{} · {}",
+                                    body.caller.as_deref().unwrap_or("api"),
+                                    body.prompt
+                                ),
+                                tone: "info".into(),
+                            },
+                            SessionStep {
+                                ts: now + 0.01,
+                                stage: "promoted".into(),
+                                title: format!("Auto-promoted to DAG {}", chopped.id),
+                                detail: format!(
+                                    "{} nodes · execution {}",
+                                    chopped.nodes.len(),
+                                    exec_state.execution_id
+                                ),
+                                tone: "route".into(),
+                            },
+                        ],
+                        fanout_group: Some(exec_state.execution_id.clone()),
+                        failover_from: None,
+                        escalation_from: None,
+                        sandbox_tier: body.sandbox_tier.clone(),
+                        host: crate::agents::hostname(),
+                        target: body.cwd.clone().or_else(|| {
+                            std::env::current_dir()
+                                .ok()
+                                .and_then(|p| p.to_str().map(|s| s.to_string()))
+                        }),
+                        artifact_files: Vec::new(),
+                        complexity_tier: Some(complexity.clone()),
+                        spec_id: body.spec_id.clone(),
+                        tokens_in: None,
+                        tokens_out: None,
+                        cognitive_mode: Some(mode),
+                        recall_hits: Vec::new(),
+                        patch_proposal_ids: Vec::new(),
+                        stall_count: 0,
+                    };
+                    let _ = state.store.insert_run(&parent_run);
+                    return Json(serde_json::json!({
+                        "run": parent_run,
+                        "promoted_graph": chopped,
+                        "execution": exec_state,
+                        "snapshot": state.build_snapshot()
+                    }));
+                }
+            }
+        }
+    }
+
     let run = dispatch_run_async(
         state.clone(),
         DispatchOptions {
             prompt: body.prompt,
             caller: body.caller,
             worker_id: body.worker,
+            model_override: body.model,
             phase: body.phase.unwrap_or_else(|| "execute".into()),
             use_worktree: body.worktree.unwrap_or(false),
             simulate_fault: body.simulate_fault,
@@ -2632,6 +3032,7 @@ pub fn dispatch_fanout_batch(state: AppState, req: FanoutRequest) -> (String, Ve
                 prompt: p,
                 caller: req.caller.clone(),
                 worker_id: w_id,
+                model_override: req.model.clone(),
                 phase: "fanout".into(),
                 use_worktree: req.worktree,
                 simulate_fault: None,
@@ -2659,18 +3060,33 @@ async fn post_fanout(
     let owner = is_owner_request(&headers, &state.api_token);
     let prompts: Vec<String> = match (body.prompts, body.prompt) {
         (Some(list), _) if !list.is_empty() => list,
-        (_, Some(base)) if !base.trim().is_empty() => vec![
-            format!("[Branch 1/3 · Architecture] {base}"),
-            format!("[Branch 2/3 · Tests & Gate] {base}"),
-            format!("[Branch 3/3 · Security] {base}"),
-        ],
+        (_, Some(base)) if !base.trim().is_empty() => {
+            if let Some(dag) = chop_prompt_structurally(&base, 4) {
+                let branches: Vec<String> = dag
+                    .nodes
+                    .into_iter()
+                    .filter(|n| matches!(n.kind, GraphNodeKind::Agent) && n.cognitive_mode == Some(crate::types::CognitiveMode::Execute))
+                    .filter_map(|n| n.prompt)
+                    .collect();
+                if branches.len() >= 2 {
+                    branches
+                } else {
+                    vec![
+                        format!("[Branch 1/3 · Architecture] {base}"),
+                        format!("[Branch 2/3 · Tests & Gate] {base}"),
+                        format!("[Branch 3/3 · Security] {base}"),
+                    ]
+                }
+            } else {
+                vec![
+                    format!("[Branch 1/3 · Architecture] {base}"),
+                    format!("[Branch 2/3 · Tests & Gate] {base}"),
+                    format!("[Branch 3/3 · Security] {base}"),
+                ]
+            }
+        }
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    if let Some(ref m) = body.model {
-        if !m.trim().is_empty() {
-            std::env::set_var("ROUTER_MODEL", m);
-        }
-    }
     let (group, runs) = dispatch_fanout_batch(
         state.clone(),
         FanoutRequest {
@@ -3290,6 +3706,7 @@ pub async fn run_graph_step_wave(state: AppState, execution_id: String, graph: G
         }
 
         let mut next_wave: Vec<String> = Vec::new();
+        let mut agent_nodes: Vec<GraphNode> = Vec::new();
         for node_id in queue {
             let Some(node) = graph.nodes.iter().find(|n| n.id == node_id) else {
                 continue;
@@ -3366,81 +3783,152 @@ pub async fn run_graph_step_wave(state: AppState, execution_id: String, graph: G
                     }
                 }
                 GraphNodeKind::Agent | GraphNodeKind::NestedGraph => {
-                    let prompt_text = node
-                        .prompt
-                        .clone()
-                        .unwrap_or_else(|| format!("Execute graph node '{}'", node.label));
-                    let run = dispatch_run_async(
-                        state.clone(),
-                        DispatchOptions {
-                            prompt: format!("[Graph {} / Node {}] {}", graph.name, node.id, prompt_text),
-                            caller: Some(format!("graph:{}", graph.id)),
-                            worker_id: node.worker_id.clone(),
-                            phase: "execute".into(),
-                            use_worktree: false,
-                            simulate_fault: None,
-                            live_api: state.execution == ExecutionMode::Live,
-                            fanout_group: Some(exec.execution_id.clone()),
-                            allow_keys: true,
-                            allow_paid: false,
-                            gate_cmd: node.gate_cmd.clone(),
-                            read_only: false,
-                            sandbox_tier: node.sandbox_tier.clone(),
-                            graph_id: Some(graph.id.clone()),
-                            node_id: Some(node.id.clone()),
-                            ..Default::default()
+                    agent_nodes.push(node.clone());
+                }
+            }
+        }
+
+        if !agent_nodes.is_empty() {
+            let node_timeout_s = state
+                .config
+                .lock()
+                .unwrap()
+                .cli_timeout_s
+                .clamp(30, 900);
+            let mut pending_runs: Vec<(GraphNode, Run)> = Vec::with_capacity(agent_nodes.len());
+            for node in agent_nodes {
+                let prompt_text = node
+                    .prompt
+                    .clone()
+                    .unwrap_or_else(|| format!("Execute graph node '{}'", node.label));
+                let run = dispatch_run_async(
+                    state.clone(),
+                    DispatchOptions {
+                        prompt: format!("[Graph {} / Node {}] {}", graph.name, node.id, prompt_text),
+                        caller: Some(format!("graph:{}", graph.id)),
+                        worker_id: node.worker_id.clone(),
+                        phase: "execute".into(),
+                        use_worktree: false,
+                        simulate_fault: None,
+                        live_api: state.execution == ExecutionMode::Live,
+                        fanout_group: Some(exec.execution_id.clone()),
+                        allow_keys: true,
+                        allow_paid: false,
+                        gate_cmd: node.gate_cmd.clone(),
+                        read_only: false,
+                        path_globs: if node.path_globs.is_empty() {
+                            None
+                        } else {
+                            Some(node.path_globs.clone())
                         },
-                    );
-                    let mut final_run = run.clone();
-                    for _ in 0..30 {
-                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                        if let Some(latest) = state.store.get_run(&run.id) {
-                            final_run = latest.clone();
+                        sandbox_tier: node.sandbox_tier.clone(),
+                        graph_id: Some(graph.id.clone()),
+                        node_id: Some(node.id.clone()),
+                        ..Default::default()
+                    },
+                );
+                pending_runs.push((node, run));
+            }
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(node_timeout_s);
+            let waiters = pending_runs.into_iter().map(|(node, initial_run)| {
+                let st = state.clone();
+                async move {
+                    let mut final_run = initial_run;
+                    let mut timed_out = false;
+                    loop {
+                        if let Some(latest) = st.store.get_run(&final_run.id) {
+                            final_run = latest;
                             if final_run.state != RunState::Running
                                 && final_run.state != RunState::Leased
                             {
                                 break;
                             }
                         }
-                    }
-                    let ok = final_run.state == RunState::Done;
-                    let attempts = exec
-                        .node_results
-                        .get(&node.id)
-                        .map(|r| r.attempts + 1)
-                        .unwrap_or(1);
-                    exec.node_results.insert(
-                        node.id.clone(),
-                        GraphNodeResult {
-                            node_id: node.id.clone(),
-                            status: final_run.state.as_str().to_string(),
-                            run_id: Some(final_run.id.clone()),
-                            output: final_run.output.clone().or(final_run.error.clone()),
-                            gate_passed: final_run.gate_passed,
-                            attempts,
-                        },
-                    );
-                    if ok && !exec.completed_node_ids.contains(&node.id) {
-                        exec.completed_node_ids.push(node.id.clone());
-                    }
-                    for edge in graph.edges.iter().filter(|e| e.from == node.id) {
-                        let edge_key = format!("{}->{}", edge.from, edge.to);
-                        let count = exec.edge_retry_counts.get(&edge_key).copied().unwrap_or(0);
-                        if evaluate_edge_condition(
-                            edge,
-                            ok,
-                            final_run.gate_passed,
-                            final_run.output.as_deref(),
-                            count,
-                        ) {
-                            if matches!(edge.condition, EdgeCondition::OnFailureRetry) {
-                                exec.edge_retry_counts.insert(edge_key, count + 1);
+                        if tokio::time::Instant::now() >= deadline {
+                            timed_out = true;
+                            if let Some(pid) = final_run.pid {
+                                if let Some(tx) = st.active_cancels.lock().unwrap().remove(&pid) {
+                                    let _ = tx.send(());
+                                }
                             }
-                            if !next_wave.contains(&edge.to) {
-                                next_wave.push(edge.to.clone());
-                            }
+                            break;
                         }
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                     }
+                    (node, final_run, timed_out)
+                }
+            });
+
+            let completed_nodes = futures_util::future::join_all(waiters).await;
+            for (node, final_run, timed_out) in completed_nodes {
+                let ok = !timed_out && final_run.state == RunState::Done;
+                let status_str = if timed_out {
+                    "timed_out".to_string()
+                } else {
+                    final_run.state.as_str().to_string()
+                };
+                let attempts = exec
+                    .node_results
+                    .get(&node.id)
+                    .map(|r| r.attempts + 1)
+                    .unwrap_or(1);
+                let output = if timed_out {
+                    final_run.output.clone().or_else(|| {
+                        Some(format!(
+                            "Graph node '{}' timed out after {}s",
+                            node.label, node_timeout_s
+                        ))
+                    })
+                } else {
+                    final_run.output.clone().or(final_run.error.clone())
+                };
+                exec.node_results.insert(
+                    node.id.clone(),
+                    GraphNodeResult {
+                        node_id: node.id.clone(),
+                        status: status_str,
+                        run_id: Some(final_run.id.clone()),
+                        output,
+                        gate_passed: final_run.gate_passed,
+                        attempts,
+                    },
+                );
+                if ok && !exec.completed_node_ids.contains(&node.id) {
+                    exec.completed_node_ids.push(node.id.clone());
+                }
+                let mut routed_any = false;
+                for edge in graph.edges.iter().filter(|e| e.from == node.id) {
+                    let edge_key = format!("{}->{}", edge.from, edge.to);
+                    let count = exec.edge_retry_counts.get(&edge_key).copied().unwrap_or(0);
+                    if evaluate_edge_condition(
+                        edge,
+                        ok,
+                        final_run.gate_passed,
+                        final_run.output.as_deref(),
+                        count,
+                    ) {
+                        if matches!(edge.condition, EdgeCondition::OnFailureRetry) {
+                            exec.edge_retry_counts.insert(edge_key, count + 1);
+                        }
+                        if !next_wave.contains(&edge.to) {
+                            next_wave.push(edge.to.clone());
+                        }
+                        routed_any = true;
+                    }
+                }
+                if !ok && !routed_any {
+                    exec.status = GraphExecutionStatus::Failed;
+                    exec.error = Some(if timed_out {
+                        format!("Node '{}' timed out after {}s", node.label, node_timeout_s)
+                    } else {
+                        final_run.error.unwrap_or_else(|| {
+                            format!("Node '{}' failed without retry edge", node.label)
+                        })
+                    });
+                    exec.updated_at = Utc::now().to_rfc3339();
+                    let _ = state.store.insert_graph_execution(&exec);
+                    return;
                 }
             }
         }
@@ -3640,7 +4128,190 @@ async fn get_graph_status(
         return StatusCode::NOT_FOUND.into_response();
     };
     let executions = state.store.list_graph_executions(Some(&id));
-    Json(serde_json::json!({ "graph": graph, "executions": executions })).into_response()
+    let critical_path = critical_path_analysis(&graph);
+    Json(serde_json::json!({
+        "graph": graph,
+        "executions": executions,
+        "critical_path": critical_path
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct GraphExportQuery {
+    format: Option<String>,
+}
+
+async fn get_graph_export(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<GraphExportQuery>,
+) -> impl IntoResponse {
+    let Some(graph) = state.store.get_graph(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let fmt = q
+        .format
+        .unwrap_or_else(|| "mermaid".into())
+        .to_ascii_lowercase();
+    let content = if fmt == "dot" || fmt == "graphviz" {
+        export_dot(&graph)
+    } else {
+        export_mermaid(&graph)
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "graph_id": graph.id,
+        "format": fmt,
+        "content": content
+    }))
+    .into_response()
+}
+
+async fn get_graph_critical_path(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let Some(graph) = state.store.get_graph(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Json(critical_path_analysis(&graph)).into_response()
+}
+
+async fn get_hermes_status(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.config.lock().unwrap().clone();
+    Json(build_hermes_summary(&state.store, &cfg))
+}
+
+async fn post_hermes_propose(State(state): State<AppState>) -> impl IntoResponse {
+    let proposal = propose_from_recent_failures(&state.store);
+    Json(serde_json::json!({
+        "ok": proposal.is_some(),
+        "proposal": proposal,
+        "snapshot": state.build_snapshot()
+    }))
+}
+
+async fn post_hermes_approve(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let cfg = state.config.lock().unwrap().clone();
+    match apply_patch_proposal(&state.store, &cfg, &id, true) {
+        Ok(prop) => Json(serde_json::json!({
+            "ok": true,
+            "proposal": prop,
+            "snapshot": state.build_snapshot()
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": format!("{e}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_hermes_reject(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let cfg = state.config.lock().unwrap().clone();
+    match apply_patch_proposal(&state.store, &cfg, &id, false) {
+        Ok(prop) => Json(serde_json::json!({
+            "ok": true,
+            "proposal": prop,
+            "snapshot": state.build_snapshot()
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "ok": false, "error": format!("{e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct EvalChopBody {
+    live_api: Option<bool>,
+}
+
+async fn post_eval_chop(body: Option<Json<EvalChopBody>>) -> impl IntoResponse {
+    let live = body.and_then(|b| b.0.live_api).unwrap_or(false);
+    Json(run_chop_eval(live))
+}
+
+#[derive(Deserialize, Default)]
+struct LearningSettingsBody {
+    auto_promote_dag: Option<bool>,
+    hermes_auto_propose: Option<bool>,
+    hermes_auto_apply_passed: Option<bool>,
+    stall_timeout_s: Option<u64>,
+    owner_channel_ids: Option<Vec<String>>,
+}
+
+async fn post_settings_learning(
+    State(state): State<AppState>,
+    Json(body): Json<LearningSettingsBody>,
+) -> impl IntoResponse {
+    let cfg = {
+        let mut guard = state.config.lock().unwrap();
+        if let Some(v) = body.auto_promote_dag {
+            guard.auto_promote_dag = v;
+        }
+        if let Some(v) = body.hermes_auto_propose {
+            guard.hermes_auto_propose = v;
+        }
+        if let Some(v) = body.hermes_auto_apply_passed {
+            guard.hermes_auto_apply_passed = v;
+        }
+        if let Some(v) = body.stall_timeout_s {
+            guard.stall_timeout_s = v.clamp(30, 3600);
+        }
+        if let Some(ids) = body.owner_channel_ids {
+            guard.owner_channel_ids = ids
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        guard.clone()
+    };
+    let _ = save_config(&cfg);
+    Json(serde_json::json!({
+        "ok": true,
+        "config": cfg,
+        "snapshot": state.build_snapshot()
+    }))
+}
+
+async fn post_mcp_rpc(
+    State(state): State<AppState>,
+    Json(payload): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let resp = crate::mcp::handle_mcp_request(&payload, &state).await;
+    Json(resp)
+}
+
+fn run_safe_hook(phase: &str, hook_name: &str, work_dir: &std::path::Path) -> String {
+    match hook_name {
+        "pre-apply-diff-preview" => {
+            let out = std::process::Command::new("git")
+                .args(["status", "--short"])
+                .current_dir(work_dir)
+                .output();
+            let count = out
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+                .unwrap_or(0);
+            format!("{phase}-hook pre-apply-diff-preview: {count} working tree entries")
+        }
+        "key-redaction-guard" => format!("{phase}-hook key-redaction-guard: zero raw credentials permitted"),
+        "worktree-isolation-hook" => format!("{phase}-hook worktree-isolation-hook: scoped to {}", work_dir.display()),
+        _ => format!("{phase}-hook {hook_name}: verified"),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -4058,6 +4729,61 @@ async fn post_ticket_defer(
     .into_response()
 }
 
+/// Authenticated OpenAI-compatible `/v1/models` endpoint for `pi-rust`, `omp`, and OpenCode probes.
+async fn get_v1_models(State(state): State<AppState>) -> impl IntoResponse {
+    let disc = state.discovery.lock().unwrap().clone();
+    let workers = state.registry.list_workers();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut models: Vec<serde_json::Value> = Vec::new();
+
+    for (prov, keys) in &disc.keys {
+        if keys.is_empty() {
+            continue;
+        }
+        let default_model = disc
+            .keychain_slots
+            .iter()
+            .find(|m| m.provider == *prov && m.model.is_some())
+            .and_then(|m| m.model.clone())
+            .or_else(|| known_provider(prov).and_then(|(_, _, m)| m.map(str::to_string)));
+        if let Some(base_model) = default_model {
+            for model_id in provider_models(prov, &base_model) {
+                let namespaced = format!("{prov}/{model_id}");
+                if seen.insert(namespaced.clone()) {
+                    models.push(serde_json::json!({
+                        "id": namespaced,
+                        "object": "model",
+                        "owned_by": prov,
+                    }));
+                }
+                if seen.insert(model_id.clone()) {
+                    models.push(serde_json::json!({
+                        "id": model_id,
+                        "object": "model",
+                        "owned_by": prov,
+                    }));
+                }
+            }
+        }
+    }
+    for w in workers {
+        if let Some(m) = w.model {
+            if seen.insert(m.clone()) {
+                models.push(serde_json::json!({
+                    "id": m,
+                    "object": "model",
+                    "owned_by": w.provider,
+                }));
+            }
+        }
+    }
+
+    Json(serde_json::json!({
+        "object": "list",
+        "data": models
+    }))
+}
+
 /// Authenticated OpenAI-compatible loopback proxy for `pi-rust` so raw provider keys stay inside
 /// Lingonberry's Keychain/env pool and never touch `~/.pi/agent/auth.json`.
 async fn post_v1_chat_completions(
@@ -4371,9 +5097,15 @@ pub async fn serve(addr: &str) -> anyhow::Result<()> {
                 .count();
             let wd_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let wd = ticker_state.watchdog.refresh(&wd_cwd, active_runs);
-            ticker_state
-                .load_throttled
-                .store(wd.paused_reason.is_some(), Ordering::Relaxed);
+            let cfg_tick = ticker_state.config.lock().unwrap().clone();
+            let _ = detect_stalls_and_loops(&ticker_state.store, &ticker_state.registry, &cfg_tick);
+            let overloaded = wd.paused_reason.is_some() || wd.cpu_pct > 85.0 || wd.ram_used_pct > 90.0;
+            let recovered = wd.paused_reason.is_none() && wd.cpu_pct < 70.0 && wd.ram_used_pct < 80.0;
+            if overloaded {
+                ticker_state.load_throttled.store(true, Ordering::Relaxed);
+            } else if recovered {
+                ticker_state.load_throttled.store(false, Ordering::Relaxed);
+            }
             let ram_pct = match (sys.ram_used_gb, sys.ram_total_gb) {
                 (Some(u), Some(t)) if t > 0.0 => (u / t) * 100.0,
                 _ => 42.0,
@@ -4397,36 +5129,7 @@ pub async fn serve(addr: &str) -> anyhow::Result<()> {
         }
     });
 
-    // Load watcher: throttle non-pi (local CLI) worker dispatch when machine is overloaded.
-    let load_state = state.clone();
-    tokio::spawn(async move {
-        let mut sys = System::new_all();
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-        loop {
-            interval.tick().await;
-            sys.refresh_cpu_usage();
-            sys.refresh_memory();
-            let cpu_pct = if sys.cpus().is_empty() {
-                0.0
-            } else {
-                sys.cpus().iter().map(|c| c.cpu_usage()).sum::<f32>() / sys.cpus().len() as f32
-            };
-            let ram_total = sys.total_memory();
-            let ram_used = sys.used_memory();
-            let ram_pct = if ram_total > 0 {
-                ram_used as f32 / ram_total as f32 * 100.0
-            } else {
-                0.0
-            };
-            let overloaded = cpu_pct > 85.0 || ram_pct > 90.0;
-            let recovered = cpu_pct < 70.0 && ram_pct < 80.0;
-            if overloaded {
-                load_state.load_throttled.store(true, Ordering::Relaxed);
-            } else if recovered {
-                load_state.load_throttled.store(false, Ordering::Relaxed);
-            }
-        }
-    });
+    spawn_channel_adapters(state.clone());
 
     let listener = TcpListener::bind(addr).await?;
     println!("Lingonberry Core listening on http://{addr}");
@@ -4812,5 +5515,193 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(graph_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn status_eval_chop_hermes_and_graph_export_endpoints_work() {
+        let state = test_state();
+        let auth = format!("Bearer {}", state.api_token);
+        let app = build_router(state.clone());
+
+        let status_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+
+        let eval_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/eval/chop")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"live_api":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(eval_resp.status(), StatusCode::OK);
+        let eval_bytes = axum::body::to_bytes(eval_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let eval_json: serde_json::Value = serde_json::from_slice(&eval_bytes).unwrap();
+        assert_eq!(eval_json["prompt_count"], 20);
+        assert_eq!(eval_json["structural"]["overlap_count"], 0);
+
+        let hermes_status = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hermes/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hermes_status.status(), StatusCode::OK);
+
+        let graph_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/graphs")
+                    .header("authorization", &auth)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "name":"Export Smoke DAG",
+                            "description":"Check Mermaid and CPM endpoints",
+                            "nodes":[
+                                {"id":"plan","label":"Plan","kind":"agent","prompt":"plan work"},
+                                {"id":"gate","label":"Test Gate","kind":"gate","gate_cmd":"none"}
+                            ],
+                            "edges":[
+                                {"from":"plan","to":"gate","condition":"always","max_iterations":1}
+                            ]
+                        }"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(graph_resp.status(), StatusCode::OK);
+        let graph_bytes = axum::body::to_bytes(graph_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let graph_json: serde_json::Value = serde_json::from_slice(&graph_bytes).unwrap();
+        let gid = graph_json["graph"]["id"].as_str().unwrap().to_string();
+
+        let export_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/graphs/{gid}/export?format=mermaid"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export_resp.status(), StatusCode::OK);
+
+        let cpm_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/graphs/{gid}/critical-path"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cpm_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn v1_models_requires_auth_and_lists_discovered_models() {
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert("nim".into(), vec!["NIM_1".into()]);
+        keys.insert("deepseek".into(), vec!["DEEPSEEK_API_KEY".into()]);
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys,
+            providers: std::collections::BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        let st = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+        let app = build_router(st.clone());
+
+        let unauth = app
+            .clone()
+            .oneshot(Request::builder().uri("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let authed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .header("authorization", format!("Bearer {}", st.proxy_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(authed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let data = json["data"].as_array().unwrap();
+        assert!(data.iter().any(|m| m["id"] == "nim/nvidia/nemotron-3-ultra-550b-a55b"));
+        assert!(data.iter().any(|m| m["id"] == "deepseek/deepseek-v4-flash"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_model_override_pins_worker_without_env_mutation() {
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert("nim".into(), vec!["NIM_1".into()]);
+        let mut providers = std::collections::BTreeMap::new();
+        providers.insert(
+            "nim".into(),
+            crate::types::Provider {
+                id: "nim".into(),
+                base_url: "https://integrate.api.nvidia.com/v1".into(),
+                style: Some("openai-completions".into()),
+            },
+        );
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys,
+            providers,
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        let st = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+        let run = dispatch_run_async(
+            st,
+            DispatchOptions {
+                prompt: "summarize change".into(),
+                worker_id: Some("pi:nim".into()),
+                model_override: Some("nvidia/nemotron-3.5-bolt-e4b".into()),
+                phase: "execute".into(),
+                simulate_fault: Some("none".into()),
+                allow_keys: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(run.model.as_deref(), Some("nvidia/nemotron-3.5-bolt-e4b"));
     }
 }

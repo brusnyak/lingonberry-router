@@ -1,64 +1,93 @@
-# Lingonberry Router — Current Architecture & Handoff
+# Lingonberry Router — Temporary Operational Handoff
 
-## Scope & Canonical Stack (Mac-First)
-- **Canonical Runtime**:
-  - `core/` — Rust backend (`axum` loopback server on `127.0.0.1:8799`, SQLite WAL, macOS Keychain secret storage, `pi-rust` OpenAI proxy at `/v1/chat/completions`, real `git worktree` isolation, verification gates, Overnight ticket queue).
-  - `ui/macos-swift/` — Native macOS SwiftUI `MenuBarExtra` (`LingonberryBar`), built with zero Swift macros and zero external SwiftPM dependencies.
-- **Deferred / Non-Canonical**: `src/` (web dashboard), `tray/` (Tauri), `ui/linux/`, and `ui/windows/` are deferred to post-Mac phases and are not modified in this pass.
+> **Note**: This is a temporary operational handoff document tracking post-compaction audit fixes and verification status. Product-facing documentation lives in `README.md`, `AGENTS.md`, and `docs/`.
 
 ---
 
-## Security & Reliability Hardening Implemented
+## 1. Verified Fixes Applied in This Pass
 
-1. **Loopback Bearer Auth & Origin Guard (`core/src/config.rs`, `core/src/server.rs`, `ui/macos-swift/Sources/LingonberryBar/RouterClient.swift`)**
-   - `ensure_api_token()` creates a 256-bit per-user token at `~/.lingonberry/api.token` (`0600`).
-   - All `POST`/`PUT`/`DELETE` routes and `/v1/chat/completions` require `Authorization: Bearer <token>` (constant-time comparison) plus loopback `Host` and non-browser `Origin` checks.
-   - `POST /api/jobs/kill/:pid` is `403 Forbidden` unless the PID belongs to an active Lingonberry child run or a Lingonberry-managed job.
-
-2. **Read-Only Host Cron Monitoring (`core/src/cron.rs`, `core/src/storage.rs`, `core/src/server.rs`)**
-   - Discovered host jobs (`launchd`, `crontab`, `systemd`, `schtasks`) are marked `scope = "discovered"` and `read_only = true`.
-   - The 5-second ticker and `POST /api/jobs/:name/run` strictly skip discovered jobs — they are never dispatched as LLM calls or external shells.
-   - Seeded fake `launchd` mock entries were removed; only the local `doctor-health-sweep` watchdog is seeded (`managed`).
-
-3. **`pi-rust` Execution Layer & Zero-Key-Leak Proxy (`core/src/discovery.rs`, `core/src/keychain.rs`, `core/src/server.rs`)**
-   - Raw provider API keys stay in macOS Keychain (`service = "lingonberry-router"`, slots `kc:<provider>:<label>`) or user `.env` files — never written to `~/.pi/agent/auth.json`, snapshots, or SQLite.
-   - `configure_pi_rust()` points `pi` at `http://127.0.0.1:8799/v1` using only the local session token; `POST /v1/chat/completions` leases keys inside the provider boundary and enforces paid-tier approval.
-   - Readiness modes (`full`, `mini_harness`, `bare_minimum`) and one-click `POST /api/install/pi` allow clean onboarding with zero external harness prerequisites (`~/.lingonberry/harness/skills`).
-
-4. **Real Isolation, Gates & Cost Tiers (`core/src/harness.rs`, `core/src/agents.rs`, `core/src/server.rs`)**
-   - `--worktree` creates an actual isolated `git worktree` under `~/.lingonberry/worktrees/<run_id>` (removed on completion).
-   - `--gate` executes real verification (`test`, `build`, `gitleaks`, `git-clean`, or custom command); `gate_passed = true` is set only when a real gate ran and exited `0` (otherwise `gate_status = "not_run"` or `"failed"`).
-   - `--read-only` prevents write-capable execution and worktree mutations.
-   - `--approve` is required before routing to `metered_paid` providers when `paid_keys_require_approval` is `true` (default).
-   - CLI runs enforce `cli_timeout_s` (default `180s`), capture up to 2000 chars of secret-redacted stderr, pass `-C <cwd> --skip-git-repo-check` to `codex exec`, and check `is_os_pid_alive(os_pid)` before marking orphan runs.
-
-5. **Overnight Proposal Queue (`core/src/storage.rs`, `core/src/server.rs`, `ui/macos-swift/`)**
-   - Scans local git repos and queues `pending_approval` tickets instead of spending keys unattended.
-   - Owner approves (`POST /api/overnight/tickets/:id/approve` -> runs in isolated worktree + `--gate test`) or defers via the menu bar Setup panel or macOS notification actions (when bundled).
-
-6. **macOS Menu Bar UX (`ui/macos-swift/Sources/LingonberryBar/`)**
-   - Reactive `@Environment(\.colorScheme)` (`ThemePalette`).
-   - Idle collapses `GraphView` to a compact status strip and hides `WorkersCard`; active dispatches show horizontal `Caller -> Router -> Worker` curves with `.fixedSize()` pills, valid SF Symbols, live `TimelineView` timers, and Stop controls.
-   - `JobsCard` separates `Managed` vs `Host Discovered (Read-Only)`.
-   - Inline 3-tab `SetupPanelView` (`Keys`, `Self-Config & pi`, `Overnight`) avoids `MenuBarExtra` modal dismissal bugs.
+1. **Compilation Breakage Fixed (`core/src/agents.rs`)**:
+   - Resolved the undefined `crate::harness::load_matching_steering` call by wiring `crate::spec_engine::load_matching_steering` with token hints and workspace `cwd`.
+2. **GraphBuilder DAG Wave Timeout & Concurrent Wave Execution (`core/src/server.rs`)**:
+   - Replaced the hardcoded 3.6-second (`30 × 120ms`) polling cap with `cli_timeout_s` deadline polling (default 180s, clamp 30–900s).
+   - Implemented concurrent node execution in waves (`futures_util::future::join_all`), propagated `path_globs` to graph nodes, and added explicit `timed_out` handling with PID cancellation.
+   - Fixed silent graph completion when an `Agent` or `NestedGraph` node failed without a downstream retry edge.
+3. **OpenAI-Compatible `/v1/models` Proxy Route (`core/src/server.rs`, `core/src/discovery.rs`)**:
+   - Added `GET /v1/models` on the `/v1/*` proxy layer returning OpenAI-formatted models from all configured and discovered providers (`nim`, `google`, `deepseek`, `groq`, etc.).
+   - Added `provider_models` catalog helper in `discovery.rs` and unit tests in `server.rs`.
+4. **Eliminated `ROUTER_MODEL` Global Env Race (`core/src/server.rs`, `core/src/mcp.rs`, `core/src/main.rs`)**:
+   - Replaced process-wide `std::env::set_var("ROUTER_MODEL", ...)` with explicit `model_override: Option<String>` in `DispatchOptions` and `RunBody.model`.
+   - Thread-safe and race-free during concurrent `fanout` or multi-client MCP requests.
+5. **Fixed Auto-Promotion Double-Dispatch (`core/src/server.rs`)**:
+   - When a complex prompt is auto-promoted to a DAG, `post_run` starts the DAG asynchronously and returns a clean coordination `Run` record linked to the graph execution (`fanout_group: exec.execution_id`).
+   - Removed the conflicting secondary `read_only: true` worker dispatch that triggered Seatbelt denial errors.
+6. **Orchestrator → Fast/Cheap Executor Model Probing (`core/src/capabilities.rs`)**:
+   - Tagged strong orchestrators (`gemini-4-neon`, `gemini-2.5-pro`, `nemotron-3-ultra-550b`, `deepseek-reasoner`) and fast/cheap executors (`deepseek-v4-flash`, `nemotron-3.5-bolt-e4b`, `groq`).
+   - Injected non-interactive execution directives into cooked prompts to prevent conversational preamble ("Hi there!...") in `pi -p` and direct API calls.
+7. **Anti-Drift Self-Config Guardrails (`core/src/agents.rs`)**:
+   - Upgraded generated `lingonberry-router/SKILL.md`, `CONSTITUTION.md`, and light-pointer snippets for `claude`, `codex`, and `opencode` to mandate tool/schema inspection before execution and require passing gates before claiming success.
 
 ---
 
-## Config Defaults (`~/.lingonberry/config.json`)
-- `port`: `8799`
-- `execution`: `Live` (override with `LINGONBERRY_SIMULATE=1`)
-- `default_worker`: `pi`
-- `max_inflight_per_key`: `3`
-- `rpm_per_key`: `30` (provider override: `nim: 40`)
-- `cooldown_s`: `60`
-- `lease_wait_s`: `30`
-- `cli_timeout_s`: `180`
-- `paid_keys_require_approval`: `true`
-- `overnight_enabled`: `false`, `overnight_budget_usd`: `0.0`, `overnight_max_runs_per_night`: `5`
+## 2. Web Suite Verification (Host Environment)
 
-## Verification Commands (Run on macOS)
+The following tests run and pass in the current Linux Node.js environment:
+- `npx vitest run`: **13/13 passing across 4 test suites** (`chopEval.test.ts`, `MenuBarGiga.test.tsx`, `SetupLibraryPage.test.tsx`, `routerClient.test.ts`).
+- `npm run build`: Succeeded (`vite build` production bundle).
+- `npx tsc --noEmit`: Clean (0 type or syntax errors).
+
+---
+
+## 3. Green Light: Local macOS Verification Commands
+
+The repository is synchronized and ready for local testing on macOS:
+
 ```sh
-cd core && cargo test --locked
-cd core && cargo build --release --locked
-cd ui/macos-swift && swift build -c release
+# 1. Verify Rust Core compiles and passes unit + e2e tests
+cd core
+cargo test --locked
+cargo build --release --locked
+
+# 2. Verify SwiftUI Menu Bar compiles and tests pass
+cd ../ui/macos-swift
+swift test
+swift build -c release
+
+# 3. Test installation
+cd ../scripts
+./build_mac_app.sh --install
+
+# 4. Initialize and run strict health check
+lingonberry-core init --yes
+lingonberry-core doctor --strict
+
+# 5. Start loopback daemon and test proxy
+lingonberry-core serve 127.0.0.1:8799
 ```
+
+In a separate terminal, test the new `/v1/models` endpoint:
+```sh
+TOKEN=$(cat ~/.lingonberry/api.token)
+curl -s http://127.0.0.1:8799/v1/models -H "Authorization: Bearer $TOKEN" | jq .
+```
+
+---
+
+## 4. Cross-Platform Scope: Windows & Linux Roadmap
+
+While macOS testing proceeds locally, the following architectural items are scoped for Linux and Windows parity:
+
+### Linux:
+- **Sandbox**: Add Bubblewrap (`bwrap`) isolation as an alternative to `seatbelt` for unprivileged sandboxing of CLI workers (`--ro-bind / / --bind <worktree> <worktree> --tmpfs /tmp`).
+- **Secrets**: Current fallback uses `~/.lingonberry/secrets.env` (`0600`). Integrate optional `secret-service` / FreeDesktop Secret Service API via `libsecret` when available.
+- **System Monitoring**: `sysinfo` already handles CPU, RAM, and disk metrics on Linux.
+- **System Jobs**: `core/src/cron.rs` already supports `systemctl --user list-timers` and user `crontab`.
+- **UI**: Tauri v2 (`tray/`) packaging with `libayatana-appindicator3-dev` / SNI tray.
+
+### Windows:
+- **Sandbox**: Job Objects for CPU/memory confinement; Docker Desktop / Windows Containers for process isolation.
+- **Secrets**: Windows DPAPI (`CryptProtectData`) or Credential Manager for user-scoped encrypted key storage.
+- **Path Confinement**: Normalize Windows backslashes `\` to standard Unix-style paths in glob matching (`matches_any_glob`).
+- **System Jobs**: `core/src/cron.rs` already queries `schtasks /query /fo csv`.
+- **UI**: Tauri v2 (`tray/`) with Windows notification area (`NotifyIcon`).
+

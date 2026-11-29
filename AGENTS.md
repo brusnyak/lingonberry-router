@@ -3,7 +3,7 @@
 ## Project Overview
 **Lingonberry Router** — One local reasoning router for coding agents and free/local model pools on macOS.
 - Core: Rust (`core/`), static binary `lingonberry-core`
-- UI: SwiftUI Menu Bar (`ui/macos-swift/`)
+- Active macOS UI: SwiftUI Menu Bar (`ui/macos-swift/` → `LingonberryBar.app`, built via `./scripts/build_mac_app.sh --install`; note `tray/` is legacy Tauri and archived)
 - Port: 8799 (loopback only, bearer token auth)
 - Database: SQLite WAL (`~/.lingonberry/router.db`)
 - Secrets: macOS Keychain + fnox
@@ -31,19 +31,17 @@ cd ~/Developer/lingonberry-router/core
 
 ## Workers (Auto-Discovered)
 ```
-pi:nim         → NVIDIA NIM pool (5 keys), model via --model flag
-pi:google      → gemini-2.5-flash
-pi:groq        → llama-3.3-70b-versatile
+pi:nim         → NVIDIA NIM pool, model via --model flag
+pi:google      → gemini-2.5-flash / gemini-2.5-pro / gemini-4-neon
+pi:deepseek    → deepseek-chat / deepseek-v4-flash / deepseek-reasoner
+pi:groq        → llama-3.3-70b-versatile / llama-3.1-8b-instant
 pi:openrouter  → openrouter/auto (metered_paid, needs --approve)
 claude, codex, opencode, kilo, omp  → Local CLIs (own auth)
 ```
 
-## NIM Models (use with `pi:nim --model <id>`)
-- `nvidia/nemotron-3-ultra-550b-a55b` — planning, architecture
-- `nvidia/nemotron-3.5-bolt-e4b` — code generation, refactoring
-- `nvidia/nemotron-3.5-super-vl-120b-a12b` — vision, default
-- `nvidia/nemotron-3.5-lightning-30b-a3b` — fast reasoning
-- `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` — step-by-step debugging
+## Recommended Orchestrator → Fast/Cheap Executor Pairs
+- **Orchestrator** (planning, decomposition, spec verification): `claude`, `pi:google --model gemini-4-neon` (or `gemini-2.5-pro`), or `pi:nim --model nvidia/nemotron-3-ultra-550b-a55b`
+- **Executors** (parallel fanout / DAG branches with disjoint `path_globs` + gate checks): `pi:deepseek --model deepseek-v4-flash`, `pi:nim --model nvidia/nemotron-3.5-bolt-e4b`, `pi:nim --model nvidia/nemotron-3.5-super-vl-120b-a12b`, or `pi:groq`
 
 ## Task Classes (Auto-Detected, Maps to Skill + Gate)
 - `engineering_build` → skill: architecture-first-build, gate: build

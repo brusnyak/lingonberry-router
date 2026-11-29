@@ -110,20 +110,23 @@ impl HostWatchdog {
 
     /// Probes host RAM, macOS `memory_pressure` (if present), and workspace free disk space.
     pub fn refresh(&self, workspace_root: &Path, active_workers: usize) -> WatchdogStatus {
-        let mut sys = System::new_all();
-        sys.refresh_cpu_usage();
-        sys.refresh_memory();
-
-        let ram_total = sys.total_memory().max(1) as f64;
-        let ram_used = sys.used_memory() as f64;
-        let ram_used_pct = ((ram_used / ram_total) * 100.0 * 10.0).round() / 10.0;
-
-        let cpu_pct = if sys.cpus().is_empty() {
-            0.0
-        } else {
-            let avg = sys.cpus().iter().map(|c| c.cpu_usage() as f64).sum::<f64>()
-                / sys.cpus().len() as f64;
-            (avg * 10.0).round() / 10.0
+        static SYS_CELL: std::sync::OnceLock<Mutex<System>> = std::sync::OnceLock::new();
+        let cell = SYS_CELL.get_or_init(|| Mutex::new(System::new()));
+        let (ram_used_pct, cpu_pct) = {
+            let mut sys = cell.lock().unwrap();
+            sys.refresh_cpu_usage();
+            sys.refresh_memory();
+            let ram_total = sys.total_memory().max(1) as f64;
+            let ram_used = sys.used_memory() as f64;
+            let ram_pct = ((ram_used / ram_total) * 100.0 * 10.0).round() / 10.0;
+            let cpu = if sys.cpus().is_empty() {
+                0.0
+            } else {
+                let avg = sys.cpus().iter().map(|c| c.cpu_usage() as f64).sum::<f64>()
+                    / sys.cpus().len() as f64;
+                (avg * 10.0).round() / 10.0
+            };
+            (ram_pct, cpu)
         };
 
         let disks = Disks::new_with_refreshed_list();

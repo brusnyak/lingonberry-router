@@ -118,6 +118,21 @@ pub struct Config {
     /// Data hygiene age cutoff in days for pruning inactive git worktrees.
     #[serde(default = "default_hygiene_worktree_days")]
     pub hygiene_worktree_days: u64,
+    /// Allowlisted owner channel user/chat IDs authorized to control Lingonberry remotely.
+    #[serde(default)]
+    pub owner_channel_ids: Vec<String>,
+    /// Automatically propose skill/steering patches on recurring failures or stalls.
+    #[serde(default = "default_true")]
+    pub hermes_auto_propose: bool,
+    /// Automatically apply verified low-risk steering patches when enabled.
+    #[serde(default)]
+    pub hermes_auto_apply_passed: bool,
+    /// Seconds without progress or dead PID before marking a run stalled and pivoting mode.
+    #[serde(default = "default_stall_timeout_s")]
+    pub stall_timeout_s: u64,
+    /// Auto-promote complex/critical prompts with disjoint targets into multi-branch DAGs.
+    #[serde(default = "default_true")]
+    pub auto_promote_dag: bool,
 }
 
 fn default_hygiene_retention_days() -> u64 {
@@ -126,6 +141,10 @@ fn default_hygiene_retention_days() -> u64 {
 
 fn default_hygiene_worktree_days() -> u64 {
     7
+}
+
+fn default_stall_timeout_s() -> u64 {
+    120
 }
 
 fn default_provider_rpm() -> BTreeMap<String, usize> {
@@ -161,6 +180,11 @@ impl Default for Config {
             capabilities_config_path: None,
             hygiene_retention_days: default_hygiene_retention_days(),
             hygiene_worktree_days: default_hygiene_worktree_days(),
+            owner_channel_ids: Vec::new(),
+            hermes_auto_propose: true,
+            hermes_auto_apply_passed: false,
+            stall_timeout_s: default_stall_timeout_s(),
+            auto_promote_dag: true,
         }
     }
 }

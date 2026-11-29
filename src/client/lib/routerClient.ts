@@ -1,7 +1,9 @@
 import type {
   CapabilitiesInfo,
   ChannelBridgeStatus,
+  ChopEvalReport,
   CookedPromptInfo,
+  CriticalPathSummary,
   DiscoveredWorker,
   DiscoveryData,
   DispatchEvent,
@@ -11,10 +13,12 @@ import type {
   GraphExecutionState,
   GraphNode,
   GraphSpec,
+  HermesLearningSummary,
   HygieneReport,
   JobRow,
   KeyRpmMetric,
   KiroSpecManifest,
+  LearningSettings,
   LiveCronProcess,
   MergeQueueItem,
   OvernightSummary,
@@ -23,6 +27,7 @@ import type {
   ReadinessReport,
   Receipt,
   RenderedPrompt,
+  RoutingPrior,
   RpmCheckResult,
   Run,
   SandboxHealth,
@@ -30,12 +35,24 @@ import type {
   SessionStep,
   SkillDocument,
   SkillIndexEntry,
+  SkillPatchProposal,
   Snapshot,
+  StatusHeartbeat,
   SwarmSummary,
   TelemetryPoint,
   TrustedWorkspace,
   WatchdogStatus,
 } from '../../types';
+import {
+  chopPromptStructurally,
+  classifyDevelopmentStage,
+  computeCriticalPath,
+  exportGraphDot,
+  exportGraphMermaid,
+  runChopEval as runLocalChopEval,
+  shouldAutoPromote,
+  validateGraphCycles,
+} from './chopEval';
 
 export interface DiscoverResponse extends DiscoveryData {
   workers: DiscoveredWorker[];
@@ -350,6 +367,66 @@ class StaticSandbox {
     ['NIM_1', [Date.now() / 1000 - 28]],
   ]);
   private observedRateLimits = new Map<string, { limit: number; remaining: number }>();
+  private stalledRunsDetected = 1;
+  private learningSettings: LearningSettings = {
+    auto_promote_dag: true,
+    hermes_auto_propose: true,
+    hermes_auto_apply_passed: false,
+    stall_timeout_s: 120,
+    owner_channel_ids: ['tg:owner', 'slack:#ops'],
+  };
+  private hermesPriors: RoutingPrior[] = [
+    {
+      key: 'verify:security_audit:pi:KILO_FREE',
+      cognitive_mode: 'verify',
+      task_class: 'security_audit',
+      worker: 'pi:KILO_FREE',
+      model: 'qwen/qwen3-coder:free',
+      attempts: 14,
+      successes: 13,
+      stalls: 0,
+      avg_elapsed_ms: 2140,
+      updated_at: Date.now() / 1000 - 120,
+    },
+    {
+      key: 'execute:engineering_build:pi:NIM_1',
+      cognitive_mode: 'execute',
+      task_class: 'engineering_build',
+      worker: 'pi:NIM_1',
+      model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+      attempts: 11,
+      successes: 10,
+      stalls: 0,
+      avg_elapsed_ms: 2890,
+      updated_at: Date.now() / 1000 - 240,
+    },
+    {
+      key: 'gather:debug_fix:groq:GROQ_API_KEY',
+      cognitive_mode: 'gather',
+      task_class: 'debug_fix',
+      worker: 'groq:GROQ_API_KEY',
+      model: 'llama-3.3-70b-versatile',
+      attempts: 6,
+      successes: 5,
+      stalls: 1,
+      avg_elapsed_ms: 1420,
+      updated_at: Date.now() / 1000 - 600,
+    },
+  ];
+  private hermesProposals: SkillPatchProposal[] = [
+    {
+      id: 'prop-429guard',
+      created_at: new Date(Date.now() - 420_000).toISOString(),
+      status: 'pending',
+      target_path: 'steering/prop-429guard.md',
+      title: 'Guardrail for recurring HTTP 429 burst in debug_fix',
+      rationale:
+        'Observed 2 recent 429 bursts on NIM_1 under tight fanouts; pivots pre-flight routing to check 60s sliding headroom & LRU sibling slot.',
+      diff_text:
+        '--- /dev/null\n+++ ~/.lingonberry/steering/prop-429guard.md\n@@ -0,0 +1,5 @@\n+# Hermes Learned Guardrail (debug_fix)\n+\n+- Trigger signature: `http_429_rate_limit_exceeded` (2x observed)\n+- Pre-flight action: check /api/rpm/check before dispatching >2 parallel fanout branches\n+- Preferred fallback slot: pi:OPENCODE_FREE or groq:GROQ_API_KEY',
+      trigger_signature: 'http_429_rate_limit_exceeded',
+    },
+  ];
 
   private jobs: JobRow[] = [
     {
@@ -888,8 +965,11 @@ class StaticSandbox {
       cooked,
       tokens_in: 980,
       tokens_out: 1410,
+      cognitive_mode: 'verify',
+      recall_hits: ['[recall seed-auth | verify | pi:KILO_FREE] Seatbelt SBPL verified cleanly'],
+      stall_count: 0,
       steps: [
-        { ts: baseTs, stage: 'received', title: 'Prompt received (tg:owner)', detail: 'complexity=tier2_standard (<1ms)', tone: 'info' },
+        { ts: baseTs, stage: 'received', title: 'Prompt received (tg:owner)', detail: 'complexity=tier2_standard (<1ms) · mode=verify', tone: 'info' },
         { ts: baseTs + 0.1, stage: 'cooked', title: 'BM25 matched secure-review-constitution', detail: `Hook ${cooked.selected_hook} · Loop ${cooked.workflow_loop}`, tone: 'route' },
         { ts: baseTs + 0.4, stage: 'routed', title: 'Router leased pi:KILO_FREE', detail: 'Sandbox: seatbelt (SBPL) · $0.00 free tier', tone: 'active' },
         { ts: baseTs + 2.1, stage: 'gate', title: 'Diff scope & gate passed', detail: '14/14 assertions · zero secret leak', tone: 'done' },
@@ -1135,6 +1215,9 @@ class StaticSandbox {
         gate_status: r.gate_status ?? null,
         tokens_in: r.tokens_in ?? null,
         tokens_out: r.tokens_out ?? null,
+        cognitive_mode: r.cognitive_mode ?? null,
+        recall_hits: r.recall_hits ?? [],
+        stall_count: r.stall_count ?? 0,
       })),
       jobs: this.jobs.map((j) => {
         const live = this.cronLive.find((p) => p.job_name === j.name);
@@ -1154,7 +1237,7 @@ class StaticSandbox {
         disk_used_gb: Math.round((512 - watchdog.free_disk_gb) * 10) / 10,
         disk_total_gb: 512.0,
         app_cpu_pct: 0.4,
-        app_ram_gb: 0.04,
+        app_ram_gb: 0.024,
       },
       telemetry: [...this.telemetry],
       readiness,
@@ -1178,6 +1261,21 @@ class StaticSandbox {
       trusted_workspaces: this.trustedWorkspaces.map((w) => ({ ...w })),
       indexed_skills_count: this.coldSkills.length,
       prompt_templates_count: this.promptTemplates.length,
+      hermes: {
+        enabled: this.learningSettings.hermes_auto_propose,
+        auto_apply_passed: this.learningSettings.hermes_auto_apply_passed,
+        fts_indexed_runs: this.runs.length,
+        priors_count: this.hermesPriors.length,
+        pending_proposals: this.hermesProposals.filter((p) => p.status === 'pending').length,
+        applied_proposals: this.hermesProposals.filter((p) => p.status === 'applied').length,
+        stalled_runs_detected: this.stalledRunsDetected,
+        priors: this.hermesPriors.map((p) => ({ ...p })),
+        proposals: this.hermesProposals.map((p) => ({ ...p })),
+      },
+      learning_settings: {
+        ...this.learningSettings,
+        owner_channel_ids: [...this.learningSettings.owner_channel_ids],
+      },
     };
 
     return {
@@ -1487,7 +1585,30 @@ class StaticSandbox {
     }
     const now = Date.now() / 1000;
     const complexity = this.classifyComplexity(prompt);
+    const { mode: cognitiveMode, signals } = classifyDevelopmentStage(prompt, {
+      complexityTier: complexity === 'tier3_architect' ? 'critical' : 'moderate',
+      hasActiveSpec: Boolean(specId),
+    });
+    const recallHits = this.runs
+      .filter((r) => {
+        const q = prompt.toLowerCase().split(/\s+/).find((w) => w.length > 4);
+        return q ? r.prompt.toLowerCase().includes(q) : false;
+      })
+      .slice(0, 2)
+      .map((r) => `[recall ${r.id} | ${r.cognitive_mode ?? 'execute'} | ${r.worker}] ${r.prompt.slice(0, 72)}`);
+
     const cooked = this.cook(prompt, fanoutGroup ? 'fanout' : 'execute', worktree);
+    if (
+      this.learningSettings.auto_promote_dag &&
+      !specId &&
+      shouldAutoPromote(prompt, cognitiveMode, signals, complexity === 'tier3_architect' ? 'critical' : 'moderate')
+    ) {
+      const autoGraph = chopPromptStructurally(prompt, 4);
+      if (autoGraph && !this.graphs.some((g) => g.description === autoGraph.description)) {
+        this.graphs.unshift(autoGraph);
+      }
+    }
+
     const chosen =
       (workerId ? this.discovery.workers.find((w) => w.id === workerId) : undefined) ??
       this.leaseLruFreeWorker();
@@ -1520,7 +1641,7 @@ class StaticSandbox {
         model: chosen.model,
         effort: complexity === 'tier3_architect' ? 'high' : 'standard',
         gate: cooked.gate_policy,
-        reason: `bm25=0.95 · tier=${complexity} · skill=${cooked.selected_skill}`,
+        reason: `bm25=0.95 · mode=${cognitiveMode} · tier=${complexity} · skill=${cooked.selected_skill}`,
       },
       alternatives: [
         {
@@ -1568,14 +1689,14 @@ class StaticSandbox {
         ts: now,
         stage: 'received',
         title: `Prompt received (${caller})`,
-        detail: `Stage 1 complexity=${complexity} (<1ms)`,
+        detail: `Stage 1 complexity=${complexity} · mode=${cognitiveMode} (<1ms)`,
         tone: 'info',
       },
       {
         ts: now + 0.12,
         stage: 'cooked',
         title: `BM25 matched ${cooked.selected_skill}`,
-        detail: `Hook ${cooked.selected_hook} · Loop ${cooked.workflow_loop ?? 'fast-gate'}`,
+        detail: `Hook ${cooked.selected_hook} · Loop ${cooked.workflow_loop ?? 'fast-gate'} · ${recallHits.length} FTS recall hits`,
         tone: 'route',
       },
       {
@@ -1618,9 +1739,13 @@ class StaticSandbox {
       fanout_group: fanoutGroup,
       failover_from: null,
       escalation_from: null,
+      cognitive_mode: cognitiveMode,
+      recall_hits: recallHits,
+      stall_count: 0,
     };
     this.runs.unshift(run);
     if (this.runs.length > 80) this.runs.length = 80;
+    this.recordRoutingOutcome(cognitiveMode, cooked.task_class, chosen.id, chosen.model ?? null, true, 1950);
 
     if (simulateFault === 'gate-escalate') {
       setTimeout(() => {
@@ -2402,6 +2527,99 @@ class StaticSandbox {
     });
     return exec;
   }
+
+  private recordRoutingOutcome(
+    cognitiveMode: string,
+    taskClass: string,
+    worker: string,
+    model: string | null,
+    succeeded: boolean,
+    elapsedMs: number
+  ) {
+    const key = `${cognitiveMode}:${taskClass}:${worker}`;
+    const existing = this.hermesPriors.find((p) => p.key === key);
+    if (existing) {
+      existing.attempts += 1;
+      if (succeeded) existing.successes += 1;
+      existing.avg_elapsed_ms = Math.round((existing.avg_elapsed_ms * 0.7) + (elapsedMs * 0.3));
+      existing.updated_at = Date.now() / 1000;
+    } else {
+      this.hermesPriors.unshift({
+        key,
+        cognitive_mode: cognitiveMode,
+        task_class: taskClass,
+        worker,
+        model,
+        attempts: 1,
+        successes: succeeded ? 1 : 0,
+        stalls: 0,
+        avg_elapsed_ms: elapsedMs,
+        updated_at: Date.now() / 1000,
+      });
+    }
+  }
+
+  proposeHermesFromFailures(): SkillPatchProposal[] {
+    const id = `prop-${Math.random().toString(16).slice(2, 8)}`;
+    const newProposal: SkillPatchProposal = {
+      id,
+      created_at: new Date().toISOString(),
+      status: this.learningSettings.hermes_auto_apply_passed ? 'applied' : 'pending',
+      target_path: `steering/${id}.md`,
+      title: 'Anti-Stall & Worktree Scope Pre-Flight Guardrail',
+      rationale:
+        'Synthesized from recent execution telemetry: injects explicit path-lease check and compile gate verification prior to edit handoff.',
+      diff_text: `--- /dev/null\n+++ ~/.lingonberry/steering/${id}.md\n@@ -0,0 +1,5 @@\n+# Hermes Pre-Flight Guardrail\n+\n+- Enforce disjoint globs prior to fanout launch\n+- Break identical failure signature loops after 2 retries into \`gather\` diagnostics\n+- Escalate only when local gate fails after free-pool failover`,
+      trigger_signature: `stall_timeout_${this.learningSettings.stall_timeout_s}s`,
+    };
+    this.hermesProposals.unshift(newProposal);
+    if (newProposal.status === 'applied') {
+      this.memoryNotes.unshift(
+        `[${new Date().toISOString().slice(0, 16)}Z] hermes:auto — Applied steering patch ${newProposal.target_path}`
+      );
+    }
+    return this.hermesProposals;
+  }
+
+  approveHermesProposal(id: string): SkillPatchProposal {
+    const p = this.hermesProposals.find((x) => x.id === id);
+    if (!p) throw new Error(`Proposal ${id} not found`);
+    p.status = 'applied';
+    this.memoryNotes.unshift(
+      `[${new Date().toISOString().slice(0, 16)}Z] hermes:apply — Approved & wrote ~/.lingonberry/${p.target_path}`
+    );
+    return p;
+  }
+
+  rejectHermesProposal(id: string): SkillPatchProposal {
+    const p = this.hermesProposals.find((x) => x.id === id);
+    if (!p) throw new Error(`Proposal ${id} not found`);
+    p.status = 'rejected';
+    return p;
+  }
+
+  updateLearningSettings(patch: Partial<LearningSettings>): LearningSettings {
+    this.learningSettings = {
+      ...this.learningSettings,
+      ...patch,
+      owner_channel_ids: patch.owner_channel_ids
+        ? patch.owner_channel_ids.map((s) => s.trim()).filter(Boolean)
+        : this.learningSettings.owner_channel_ids,
+    };
+    return this.learningSettings;
+  }
+
+  getCriticalPath(graphId: string): CriticalPathSummary {
+    const graph = this.graphs.find((g) => g.id === graphId);
+    if (!graph) throw new Error(`Graph ${graphId} not found`);
+    return computeCriticalPath(graph);
+  }
+
+  exportGraph(graphId: string, format: 'mermaid' | 'dot'): string {
+    const graph = this.graphs.find((g) => g.id === graphId);
+    if (!graph) throw new Error(`Graph ${graphId} not found`);
+    return format === 'dot' ? exportGraphDot(graph) : exportGraphMermaid(graph);
+  }
 }
 
 const sandbox = new StaticSandbox();
@@ -2917,10 +3135,115 @@ export async function runHygieneSweep(vacuum = false): Promise<HygieneReport> {
   if (detectedMode === 'static-preview') {
     return sandbox.runHygieneSweep(vacuum);
   }
-  const res = await fetchJson<{ ok: boolean; report: HygieneReport }>('/api/hygiene/run', {
+  const res = await fetchJson<{ ok: boolean; report: Record<string, unknown> }>('/api/hygiene/run', {
     method: 'POST',
     body: JSON.stringify({ vacuum, dedup_memory: true }),
   });
-  return res.report;
+  const r = res.report ?? {};
+  return {
+    pruned_runs: Number(r.pruned_runs ?? r.deleted_runs ?? 0),
+    pruned_receipts: Number(r.pruned_receipts ?? r.deleted_receipts ?? 0),
+    pruned_worktrees: Number(r.pruned_worktrees ?? r.worktrees_removed ?? 0),
+    deduped_memory_lines: Number(r.deduped_memory_lines ?? r.memory_hashes_tracked ?? 0),
+    vacuumed: Boolean(r.vacuumed ?? vacuum),
+    ran_at: String(r.ran_at ?? new Date().toISOString()),
+  };
 }
+
+export async function fetchStatusHeartbeat(): Promise<StatusHeartbeat> {
+  if (detectedMode === 'static-preview') {
+    const s = sandbox.getState().snapshot;
+    return {
+      ts: s.ts,
+      running: s.overview.running,
+      live_workers: s.overview.live_workers,
+      completed_24h: s.overview.completed_24h,
+      failed_24h: s.overview.failed_24h,
+      waiting_checkpoints: (s.graph_executions ?? []).filter((e) => e.status === 'waiting_human').length,
+      pending_tickets: s.overnight?.tickets.length ?? 0,
+      pending_proposals: s.hermes?.pending_proposals ?? 0,
+      rpm_used_total: Object.values(s.watchdog?.provider_rpm_used ?? {}).reduce((a, b) => a + b, 0),
+      ram_used_pct: s.watchdog?.ram_used_pct ?? 54.2,
+      rss_mb: 24,
+    };
+  }
+  return fetchJson<StatusHeartbeat>('/api/status');
+}
+
+export async function getGraphCriticalPath(graphId: string): Promise<CriticalPathSummary> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.getCriticalPath(graphId);
+  }
+  return fetchJson<CriticalPathSummary>(`/api/graphs/${encodeURIComponent(graphId)}/critical-path`);
+}
+
+export async function exportGraphFormat(
+  graphId: string,
+  format: 'mermaid' | 'dot'
+): Promise<{ graph_id: string; format: string; content: string }> {
+  if (detectedMode === 'static-preview') {
+    return { graph_id: graphId, format, content: sandbox.exportGraph(graphId, format) };
+  }
+  return fetchJson(`/api/graphs/${encodeURIComponent(graphId)}/export?format=${format}`);
+}
+
+export async function runChopEval(liveApi = false): Promise<ChopEvalReport> {
+  if (detectedMode === 'static-preview') {
+    return runLocalChopEval(false);
+  }
+  return fetchJson<ChopEvalReport>('/api/eval/chop', {
+    method: 'POST',
+    body: JSON.stringify({ live_api: liveApi }),
+  });
+}
+
+export async function fetchHermesStatus(): Promise<HermesLearningSummary> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.getState().snapshot.hermes!;
+  }
+  return fetchJson<HermesLearningSummary>('/api/hermes/status');
+}
+
+export async function proposeHermesFromFailures(): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    sandbox.proposeHermesFromFailures();
+    return sandbox.getState();
+  }
+  await fetchJson('/api/hermes/propose', { method: 'POST' });
+  return loadRouterState();
+}
+
+export async function approveHermesProposal(id: string): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    sandbox.approveHermesProposal(id);
+    return sandbox.getState();
+  }
+  await fetchJson(`/api/hermes/proposals/${encodeURIComponent(id)}/approve`, { method: 'POST' });
+  return loadRouterState();
+}
+
+export async function rejectHermesProposal(id: string): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    sandbox.rejectHermesProposal(id);
+    return sandbox.getState();
+  }
+  await fetchJson(`/api/hermes/proposals/${encodeURIComponent(id)}/reject`, { method: 'POST' });
+  return loadRouterState();
+}
+
+export async function updateLearningSettings(
+  patch: Partial<LearningSettings>
+): Promise<RouterRuntimeState> {
+  if (detectedMode === 'static-preview') {
+    sandbox.updateLearningSettings(patch);
+    return sandbox.getState();
+  }
+  await fetchJson('/api/settings/learning', {
+    method: 'POST',
+    body: JSON.stringify(patch),
+  });
+  return loadRouterState();
+}
+
+export { validateGraphCycles };
 

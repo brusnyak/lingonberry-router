@@ -399,6 +399,7 @@ pub fn cook_prompt_with_catalog(
         "[Task Ledger · Mode: {phase} · Complexity: {} · Loop: {workflow_loop} · Class: {task_class}]\n\
          [Skills: {} · Planned Gate: {gate_policy}]\n\
          [Context Roots: {}]{skill_block}\n\
+         [Execution Directive: Non-interactive automated run. Do not greet or ask open questions; execute cleanly, inspect real files/symbols before claiming anything, and return concise verifiable results.]\n\
          Objective: {sanitized}",
         complexity.as_str(),
         selected_skills.join(", "),
@@ -559,6 +560,33 @@ pub fn route_prompt_with_budget(
     allow_keys: bool,
     allow_paid: bool,
 ) -> Receipt {
+    route_prompt_with_context(
+        prompt,
+        phase,
+        caller,
+        discovery,
+        registry,
+        use_worktree,
+        allow_keys,
+        allow_paid,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn route_prompt_with_context(
+    prompt: &str,
+    phase: &str,
+    caller: Option<&str>,
+    discovery: &DiscoveryData,
+    registry: &Registry,
+    use_worktree: bool,
+    allow_keys: bool,
+    allow_paid: bool,
+    store: Option<&crate::storage::SqliteStore>,
+    cwd: Option<&std::path::Path>,
+) -> Receipt {
     let workers = registry.list_workers();
     let mut exclusions = Vec::new();
     let mut candidates: Vec<DiscoveredWorker> = workers.clone();
@@ -711,6 +739,29 @@ pub fn route_prompt_with_budget(
     }
 
     let cooked = cook_prompt(prompt, discovery, phase, use_worktree);
+    let complexity_tier = if cooked.task_class == "engineering_build" {
+        "complex"
+    } else if cooked.task_class == "security_audit" {
+        "critical"
+    } else {
+        "moderate"
+    };
+    let (cognitive_mode, _stage_signals) = crate::chopper::classify_development_stage(
+        prompt,
+        cwd,
+        store,
+        false,
+        complexity_tier,
+    );
+    let mut steering_hints: Vec<String> = prompt_tokens.iter().cloned().collect();
+    steering_hints.push(cooked.task_class.clone());
+    let steering_rules = crate::spec_engine::load_matching_steering(
+        cwd.unwrap_or_else(|| std::path::Path::new(".")),
+        &steering_hints,
+    )
+    .into_iter()
+    .map(|l| l.lines().next().unwrap_or("").chars().take(80).collect::<String>())
+    .collect::<Vec<_>>();
     let (req_caps, pref_caps) =
         crate::capabilities::derive_task_capabilities(&cooked.task_class, prompt);
 
@@ -816,6 +867,8 @@ pub fn route_prompt_with_budget(
                 tokens_in: None,
                 tokens_out: None,
             },
+            cognitive_mode: Some(cognitive_mode),
+            steering_rules,
         };
     }
 
@@ -844,8 +897,20 @@ pub fn route_prompt_with_budget(
                 };
                 let (cap_score, missing) =
                     crate::capabilities::evaluate_worker_capabilities(&w, &req_caps, &pref_caps);
-                let total_score =
-                    0.55 * preference_score(&w) + 0.35 * cap_score + 0.10 * headroom_norm;
+                let prior_bonus = store
+                    .map(|st| {
+                        st.score_routing_prior(
+                            cognitive_mode.as_str(),
+                            &cooked.task_class,
+                            &w.id,
+                            w.model.as_deref(),
+                        )
+                    })
+                    .unwrap_or(0.0);
+                let total_score = 0.55 * preference_score(&w)
+                    + 0.35 * cap_score
+                    + 0.10 * headroom_norm
+                    + prior_bonus;
                 EvaluatedCandidate {
                     total_score,
                     cap_score,
@@ -983,6 +1048,8 @@ pub fn route_prompt_with_budget(
             tokens_in: None,
             tokens_out: None,
         },
+        cognitive_mode: Some(cognitive_mode),
+        steering_rules,
     }
 }
 
@@ -1097,13 +1164,14 @@ pub fn build_self_config_plan(
 
     let skill_body = "---\n\
 name: lingonberry-router\n\
-description: Delegate parallel coding/audit subtasks and lazy skill/prompt lookups through lingonberry-core MCP & CLI.\n\
+description: Route parallel coding/audit subtasks, orchestrator-to-executor DAGs, and lazy skill/prompt lookups through lingonberry-core MCP & CLI.\n\
 ---\n\
-# Mandatory Delegation Rules\n\
+# Mandatory Anti-Drift & Delegation Rules\n\
 1. NEVER spawn internal subagents (Agent/Task/Explore tools). Route subtasks through `lingonberry_run`, `lingonberry_fanout`, or `lingonberry_graph_run`.\n\
-2. When 2+ independent subtasks exist, batch them in ONE `lingonberry_fanout` call (or GraphBuilder DAG) so Lingonberry rotates across your entire free/local key pool concurrently.\n\
-3. Keep session context clean: query cold skills lazily via `lingonberry_skills_search` -> `lingonberry_skills_read`, and render prompt templates via `lingonberry_prompts_list` -> `lingonberry_prompts_render`.\n\
-4. Before inspecting project secrets or `fnox.toml`, verify workspace trust with `lingonberry_trust_status` (or `lingonberry-core trust`).\n";
+2. Verify tools, workers, and CLI flags via `lingonberry_discover` / `lingonberry_snapshot` (or inspect source files) before invoking commands—never invent flags, files, or model IDs.\n\
+3. Orchestrator-to-Executor Split: plan architecture and disjoint `path_globs` with a strong orchestrator (`claude`, `gemini`, or `nemotron-3-ultra`), then dispatch parallel execution waves to fast/cheap workers (`deepseek-v4-flash`, `nemotron-3.5-bolt-e4b`, `groq`) via ONE `lingonberry_fanout` or `lingonberry_graph_run` call.\n\
+4. Stay strictly inside worktrees / approved file globs, and finish changes with a real gate (`cargo test --locked`, `npm run build`, or `--gate test|build`). Never report success without running and observing exit-0 verification.\n\
+5. Keep session context clean: query cold skills lazily via `lingonberry_skills_search` -> `lingonberry_skills_read`, render prompts via `lingonberry_prompts_list` -> `lingonberry_prompts_render`, and verify project secrets with `lingonberry_trust_status`.\n";
 
     let mut targets = vec![
         SelfConfigTarget {
@@ -1115,7 +1183,7 @@ description: Delegate parallel coding/audit subtasks and lazy skill/prompt looku
             } else {
                 "ready".into()
             },
-            reason: "Mandates parallel fanout, bans internal subagent loops, and enforces lazy FTS5 skill/prompt retrieval.".into(),
+            reason: "Mandates parallel fanout, orchestrator/executor split, schema verification, and lazy FTS5 skill/prompt retrieval.".into(),
             snippet: skill_body.into(),
         },
         SelfConfigTarget {
@@ -1127,8 +1195,8 @@ description: Delegate parallel coding/audit subtasks and lazy skill/prompt looku
             } else {
                 "ready".into()
             },
-            reason: "Defines prompt-cooking rules, workspace trust boundaries, and key isolation across all callers.".into(),
-            snippet: "# Lingonberry Constitution Pointer\nAlways use MCP tools (`lingonberry_fanout`, `lingonberry_graph_run`, `lingonberry_skills_search`, `lingonberry_prompts_render`) or `ROUTER_CALLER=<agent> lingonberry-core` (127.0.0.1:8799).".into(),
+            reason: "Defines anti-drift verification rules, workspace trust boundaries, and key isolation across all callers.".into(),
+            snippet: "# Lingonberry Constitution Pointer\n1. Use MCP tools (`lingonberry_fanout`, `lingonberry_graph_run`, `lingonberry_skills_search`, `lingonberry_prompts_render`) or `ROUTER_CALLER=<agent> lingonberry-core` (127.0.0.1:8799).\n2. Verify real flags/paths before calling, isolate writes with worktrees/path_globs, and require passing gates before completion.".into(),
         },
         SelfConfigTarget {
             target: "MCP Tool Bridge Manifest (lingonberry-core mcp)".into(),
@@ -1211,17 +1279,17 @@ description: Delegate parallel coding/audit subtasks and lazy skill/prompt looku
         (
             "claude",
             home.join(".claude").join("CLAUDE.md"),
-            "<!-- lingonberry:start -->\nNEVER spawn internal Agent/Task subagents. Always batch >=2 parallel subtasks with MCP `lingonberry_fanout` (or `lingonberry_graph_run`) and retrieve cold skills via `lingonberry_skills_search`. See `~/.agent-skills/lingonberry-router/SKILL.md`.\n<!-- lingonberry:end -->",
+            "<!-- lingonberry:start -->\nNEVER spawn internal Agent/Task subagents. Plan architecture & disjoint globs first, verify CLI/schema via `lingonberry_discover`, then batch >=2 parallel subtasks with MCP `lingonberry_fanout` (or `lingonberry_graph_run`) and confirm a passing gate before finishing. Lazy-load skills via `lingonberry_skills_search`. See `~/.agent-skills/lingonberry-router/SKILL.md`.\n<!-- lingonberry:end -->",
         ),
         (
             "codex",
             home.join(".codex").join("AGENTS.md"),
-            "<!-- lingonberry:start -->\nNEVER spawn redundant internal loops for parallel tasks. Batch >=2 subtasks via MCP `lingonberry_fanout` or `lingonberry-core fanout`, and search cold skills with `lingonberry_skills_search`. See `~/.agent-skills/lingonberry-router/SKILL.md`.\n<!-- lingonberry:end -->",
+            "<!-- lingonberry:start -->\nNEVER spawn redundant internal loops for parallel tasks. Verify tools via `lingonberry_discover`, batch >=2 subtasks via MCP `lingonberry_fanout` or `lingonberry-core fanout`, keep changes inside target globs, and confirm exit-0 gates. Search cold skills with `lingonberry_skills_search`. See `~/.agent-skills/lingonberry-router/SKILL.md`.\n<!-- lingonberry:end -->",
         ),
         (
             "opencode",
             home.join(".config").join("opencode").join("AGENTS.md"),
-            "<!-- lingonberry:start -->\nRoute multi-branch work through MCP `lingonberry_fanout` / `lingonberry_run` (no internal subagent storms). Lazy-load skills via `lingonberry_skills_search` -> `lingonberry_skills_read`.\n<!-- lingonberry:end -->",
+            "<!-- lingonberry:start -->\nRoute multi-branch work through MCP `lingonberry_fanout` / `lingonberry_run` (no internal subagent storms). Verify paths/commands before executing and lazy-load skills via `lingonberry_skills_search` -> `lingonberry_skills_read`.\n<!-- lingonberry:end -->",
         ),
     ] {
         let path_str = p.to_string_lossy().into_owned();
@@ -1385,6 +1453,18 @@ pub async fn call_provider_api(
     call_provider_api_with_scope(base_url, key_name, model, cooked_prompt, None).await
 }
 
+pub fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .timeout(std::time::Duration::from_secs(240))
+            .user_agent("lingonberry-router/0.1")
+            .build()
+            .expect("reqwest client build")
+    })
+}
+
 pub async fn call_provider_api_with_scope(
     base_url: &str,
     key_name: &str,
@@ -1403,12 +1483,10 @@ pub async fn call_provider_api_with_scope(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8192);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(timeout_s))
-        .user_agent("lingonberry-router/0.1")
-        .build()?;
+    let client = shared_http_client();
     let resp = client
         .post(&endpoint)
+        .timeout(std::time::Duration::from_secs(timeout_s))
         .bearer_auth(api_key)
         .json(&serde_json::json!({
             "model": model,
@@ -1582,10 +1660,7 @@ pub async fn proxy_provider_chat_with_scope(
     }
     force_non_stream(&mut payload);
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(240))
-        .user_agent("lingonberry-router-proxy/0.1")
-        .build()?;
+    let client = shared_http_client();
     let mut req = client.post(&endpoint).bearer_auth(api_key).json(&payload);
     if let Some(ref g) = trace.graph_id {
         req = req.header("x-lingonberry-graph", g);

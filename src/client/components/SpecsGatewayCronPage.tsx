@@ -11,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { RouterRuntimeState } from '../lib/routerClient';
+import type { LearningSettings } from '../../types';
 
 interface SpecsGatewayCronPageProps {
   state: RouterRuntimeState;
@@ -43,6 +44,7 @@ interface SpecsGatewayCronPageProps {
     prompt: string;
     auto_restart: boolean;
   }) => Promise<void> | void;
+  onUpdateLearningSettings?: (patch: Partial<LearningSettings>) => Promise<void> | void;
 }
 
 export const SpecsGatewayCronPage: React.FC<SpecsGatewayCronPageProps> = ({
@@ -62,6 +64,7 @@ export const SpecsGatewayCronPage: React.FC<SpecsGatewayCronPageProps> = ({
   onHealJob,
   onSimulateCrash,
   onCreateJob,
+  onUpdateLearningSettings,
 }) => {
   const snap = state.snapshot;
   const [subTab, setSubTab] = useState<'specs' | 'gateway' | 'cron'>('specs');
@@ -78,6 +81,9 @@ export const SpecsGatewayCronPage: React.FC<SpecsGatewayCronPageProps> = ({
   );
 
   const [memoryInput, setMemoryInput] = useState('');
+  const [ownerChannelsInput, setOwnerChannelsInput] = useState(
+    (snap.learning_settings?.owner_channel_ids ?? ['tg:owner', 'slack:#ops']).join(', ')
+  );
 
   const [expandedJobLogs, setExpandedJobLogs] = useState<string | null>(null);
   const [jobName, setJobName] = useState('');
@@ -400,6 +406,46 @@ export const SpecsGatewayCronPage: React.FC<SpecsGatewayCronPageProps> = ({
                   </button>
                 </div>
               ))}
+            </div>
+
+            <div className="p-5 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-[#09090B]/60 space-y-3">
+              <div>
+                <div className="text-xs font-semibold text-zinc-950 dark:text-white">
+                  Owner Channel IDs &amp; Remote Dispatch Commands
+                </div>
+                <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  Only allowlisted chat/user IDs can dispatch runs, approve checkpoints, or send SIGTERM.
+                </div>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={ownerChannelsInput}
+                  onChange={(e) => setOwnerChannelsInput(e.target.value)}
+                  placeholder="tg:owner, slack:#ops, discord:123456"
+                  className="flex-1 h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#111114] font-mono text-xs text-zinc-950 dark:text-white"
+                />
+                {onUpdateLearningSettings && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      const ids = ownerChannelsInput
+                        .split(',')
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      void onUpdateLearningSettings({ owner_channel_ids: ids });
+                      onShowToast(`Saved ${ids.length} owner channel ID(s)`);
+                    }}
+                    className="px-3.5 h-9 rounded-lg bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Save Allowlist
+                  </button>
+                )}
+              </div>
+              <div className="text-[10.5px] font-mono text-zinc-500 dark:text-zinc-400">
+                Commands: /status · /run &lt;prompt&gt; · /fanout &lt;p1 | p2&gt; · /approve &lt;exec_id&gt; · /reject &lt;exec_id&gt; · /kill &lt;pid&gt; · /confirm
+              </div>
             </div>
           </section>
 

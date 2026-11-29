@@ -197,9 +197,15 @@ export const MenuBarGiga: React.FC<MenuBarGigaProps> = ({
   const gateway = snap.gateway;
   const specs: KiroSpecManifest[] = snap.specs ?? [];
   const rpmCheck = state.rpmCheck;
-  const rpmTotalCap = rpmCheck?.rpm_limit ?? snap.workers.reduce((s, w) => s + (w.rpm_limit ?? 40), 0);
-  const rpmHeadroom = rpmCheck?.headroom ?? rpmTotalCap;
-  const rpmPct = rpmTotalCap > 0 ? Math.min(100, Math.round((rpmHeadroom / rpmTotalCap) * 100)) : 100;
+  const rpmTotalCap =
+    rpmCheck?.rpm_limit ?? snap.workers.reduce((s, w) => s + (w.rpm_limit ?? 40), 0);
+  const liveRpmUsed =
+    rpmCheck?.rpm_used ??
+    Object.values(watchdog?.provider_rpm_used ?? {}).reduce((a, b) => a + b, 0);
+  const rpmHeadroom = rpmCheck?.headroom ?? Math.max(0, rpmTotalCap - liveRpmUsed);
+  const rpmPct =
+    rpmTotalCap > 0 ? Math.min(100, Math.round((rpmHeadroom / rpmTotalCap) * 100)) : 100;
+  const pendingProposalsCount = snap.hermes?.pending_proposals ?? 0;
   const ramPct = watchdog?.ram_used_pct ?? 40;
   const ramUsedGb = snap.system.ram_used_gb ?? 8.1;
   const ramTotalGb = snap.system.ram_total_gb ?? 20.0;
@@ -410,6 +416,7 @@ export const MenuBarGiga: React.FC<MenuBarGigaProps> = ({
                   }
                 >
                   {hasActive ? `${running.length} active` : 'idle'}
+                  {pendingProposalsCount > 0 ? ` · ${pendingProposalsCount} patch` : ''}
                 </span>
                 <button
                   type="button"
@@ -949,6 +956,11 @@ export const MenuBarGiga: React.FC<MenuBarGigaProps> = ({
                                 {s.prompt}
                               </span>
                               <span className="flex items-center gap-2 shrink-0 text-[10.5px]">
+                                {s.cognitive_mode && (
+                                  <span className="text-zinc-400 dark:text-zinc-500">
+                                    {s.cognitive_mode}
+                                  </span>
+                                )}
                                 <span className="text-zinc-400">{ago(s.ts)}</span>
                                 <span
                                   className={
@@ -1187,10 +1199,26 @@ export const MenuBarGiga: React.FC<MenuBarGigaProps> = ({
                                   <span className="font-semibold text-zinc-700 dark:text-zinc-300">
                                     {s.worker}
                                   </span>
+                                  {s.cognitive_mode && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="text-indigo-600 dark:text-indigo-400">
+                                        {s.cognitive_mode}
+                                      </span>
+                                    </>
+                                  )}
                                   {s.sandbox_tier && (
                                     <>
                                       <span aria-hidden="true">·</span>
                                       <span>{s.sandbox_tier}</span>
+                                    </>
+                                  )}
+                                  {(s.stall_count ?? 0) > 0 && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="text-amber-600 dark:text-amber-400">
+                                        {s.stall_count} stall
+                                      </span>
                                     </>
                                   )}
                                   {s.escalation_from && (
