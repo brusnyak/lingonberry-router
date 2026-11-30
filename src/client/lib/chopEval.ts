@@ -151,10 +151,35 @@ export function splitStructuralClauses(prompt: string): string[] {
   return clauses;
 }
 
+export function globsOverlap(a: string, b: string): boolean {
+  const aClean = a.trim();
+  const bClean = b.trim();
+  if (!aClean || !bClean) return false;
+  if (aClean === bClean) return true;
+  if (aClean === '*' || aClean === '**' || aClean === '**/*') return true;
+  if (bClean === '*' || bClean === '**' || bClean === '**/*') return true;
+
+  const norm = (g: string): [string, boolean] => {
+    if (g.endsWith('/**')) return [g.slice(0, -3).replace(/\/+$/, ''), true];
+    if (g.endsWith('/*')) return [g.slice(0, -2).replace(/\/+$/, ''), true];
+    if (g.endsWith('*')) return [g.slice(0, -1).replace(/\/+$/, ''), true];
+    return [g.replace(/\/+$/, ''), false];
+  };
+
+  const [prefixA, wildA] = norm(aClean);
+  const [prefixB, wildB] = norm(bClean);
+
+  if (prefixA === prefixB) return true;
+  if (wildA && (prefixB.startsWith(`${prefixA}/`) || prefixA === '')) return true;
+  if (wildB && (prefixA.startsWith(`${prefixB}/`) || prefixB === '')) return true;
+
+  return false;
+}
+
 export function enforceDisjointPathGlobs(
   branches: Array<{ prompt: string; globs: string[] }>
 ): number {
-  const claimed = new Set<string>();
+  const claimed: string[] = [];
   let overlapFixes = 0;
   const fallbackNamespaces = [
     'core/**',
@@ -167,21 +192,25 @@ export function enforceDisjointPathGlobs(
   branches.forEach((b, idx) => {
     const unique: string[] = [];
     for (const g of b.globs) {
-      if (!claimed.has(g)) {
-        claimed.add(g);
+      if (!claimed.some((c) => globsOverlap(c, g))) {
+        claimed.push(g);
         unique.push(g);
       } else {
         overlapFixes += 1;
       }
     }
     if (unique.length === 0) {
-      const ns = fallbackNamespaces[idx % fallbackNamespaces.length];
-      if (!claimed.has(ns)) {
-        claimed.add(ns);
-        unique.push(ns);
-      } else {
-        unique.push(`branch-${idx}/**`);
+      let resolved: string | null = null;
+      for (let offset = 0; offset < fallbackNamespaces.length; offset++) {
+        const ns = fallbackNamespaces[(idx + offset) % fallbackNamespaces.length];
+        if (!claimed.some((c) => globsOverlap(c, ns))) {
+          resolved = ns;
+          break;
+        }
       }
+      const ns = resolved ?? `branch-${idx}/**`;
+      claimed.push(ns);
+      unique.push(ns);
     }
     b.globs = unique;
   });
@@ -189,14 +218,17 @@ export function enforceDisjointPathGlobs(
 }
 
 export function countPathGlobOverlaps(nodes: GraphNode[]): number {
-  const seen = new Set<string>();
+  const seen: string[] = [];
   let overlaps = 0;
   for (const n of nodes) {
     if (n.kind !== 'agent') continue;
     if (n.cognitive_mode === 'plan') continue;
     for (const g of n.path_globs ?? []) {
-      if (seen.has(g)) overlaps += 1;
-      else seen.add(g);
+      if (seen.some((prev) => globsOverlap(prev, g))) {
+        overlaps += 1;
+      } else {
+        seen.push(g);
+      }
     }
   }
   return overlaps;

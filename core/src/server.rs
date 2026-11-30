@@ -13,8 +13,8 @@ use crate::chopper::{
     chop_prompt_structurally, classify_development_stage, run_chop_eval, should_auto_promote,
 };
 use crate::config::{
-    api_token_path, constant_time_eq, ensure_api_token, load_config, save_config, validate_config,
-    Config, ExecutionMode,
+    api_token_path, constant_time_eq, ensure_api_token, ensure_proxy_token, load_config,
+    save_config, validate_config, Config, ExecutionMode,
 };
 use crate::cron::{is_os_pid_alive, kill_os_pid};
 use crate::discovery::{
@@ -41,8 +41,8 @@ use crate::keychain::{delete_secret, make_slot_name, store_secret};
 use crate::library::{index_skill_catalog, list_prompts, read_cold_skill, render_prompt_template};
 use crate::registry::{now_sec, LeaseGuard, Registry};
 use crate::sandbox::{
-    build_docker_sandbox_args, probe_sandbox_health, select_sandbox_tier, write_seatbelt_profile,
-    SandboxTier,
+    build_docker_sandbox_args, build_linux_bwrap_args, probe_sandbox_health, select_sandbox_tier,
+    write_seatbelt_profile, SandboxTier,
 };
 use crate::spec_engine::{
     check_diff_scope_guard, create_draft_spec, load_matching_steering,
@@ -209,6 +209,8 @@ impl AppState {
 
         let api_token = ensure_api_token()
             .unwrap_or_else(|_| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
+        let proxy_token = ensure_proxy_token()
+            .unwrap_or_else(|_| format!("px_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
 
         if store.list_graphs().is_empty() {
             for preset in default_preset_graphs() {
@@ -231,7 +233,7 @@ impl AppState {
             shutdown_tx: Arc::new(Mutex::new(None)),
             load_throttled: Arc::new(AtomicBool::new(false)),
             api_token,
-            proxy_token: format!("lbp-{}", uuid::Uuid::new_v4().simple()),
+            proxy_token,
             watchdog: HostWatchdog::new(6),
             swarm: SwarmCoordinator::new(6),
         }
@@ -1264,16 +1266,32 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 },
             );
         } else if effective_worktree {
+            let err_msg = format!(
+                "Worktree isolation failed or base directory is not a git repository: {}",
+                base_cwd.display()
+            );
             state.store.append_step(
                 &run_id,
                 SessionStep {
                     ts: now_sec(),
                     stage: "worktree".into(),
-                    title: "Worktree skipped (not a git repo)".into(),
-                    detail: format!("Running directly in {}", base_cwd.display()),
+                    title: "Worktree creation failed (fail-closed)".into(),
+                    detail: err_msg.clone(),
                     tone: "warn".into(),
                 },
             );
+            state.store.finish_run_with_gate(
+                &run_id,
+                RunState::Blocked,
+                Some(run_started.elapsed().as_millis() as u64),
+                Some(false),
+                Some("not_run"),
+                Some(err_msg),
+                None,
+                None,
+                None,
+            );
+            return;
         }
 
         let work_dir = worktree_handle
@@ -1540,6 +1558,26 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             c.args(&args);
                             c
                         }
+                    } else if selected_sandbox == SandboxTier::Bubblewrap
+                        && which::which("bwrap").is_ok()
+                    {
+                        if let Some(home) = dirs::home_dir() {
+                            let mut full_worker_cmd = vec![bin_path.to_string()];
+                            full_worker_cmd.extend(args.clone());
+                            let b_args = build_linux_bwrap_args(
+                                &home,
+                                &work_dir,
+                                read_only,
+                                &full_worker_cmd,
+                            );
+                            let mut c = TokioCommand::new("bwrap");
+                            c.args(&b_args);
+                            c
+                        } else {
+                            let mut c = TokioCommand::new(bin_path);
+                            c.args(&args);
+                            c
+                        }
                     } else if selected_sandbox == SandboxTier::Docker
                         && effective_worktree
                         && which::which("docker").is_ok()
@@ -1561,8 +1599,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         c.args(&args);
                         c
                     };
-                    // Fail closed: only the Seatbelt command above can enforce read-only.
-                    if read_only && cmd.as_std().get_program() != "/usr/bin/sandbox-exec" {
+                    // Fail closed: only verified sandbox runners can enforce read-only.
+                    let prog_name = cmd.as_std().get_program().to_string_lossy();
+                    if read_only
+                        && prog_name != "/usr/bin/sandbox-exec"
+                        && prog_name != "bwrap"
+                        && prog_name != "docker"
+                    {
                         if let Some(g) = guard.take() {
                             g.cancel();
                         }
@@ -1587,6 +1630,32 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     for (k, v) in safe_worker_env_limits() {
                         cmd.env(k, v);
                     }
+                    // Strip the privileged owner token and provider secrets from child worker processes:
+                    cmd.env_remove("LINGONBERRY_API_TOKEN");
+                    for key in [
+                        "OPENAI_API_KEY",
+                        "ANTHROPIC_API_KEY",
+                        "GEMINI_API_KEY",
+                        "GOOGLE_API_KEY",
+                        "NVIDIA_API_KEY",
+                        "NIM_API_KEY",
+                        "DEEPSEEK_API_KEY",
+                        "GROQ_API_KEY",
+                        "OPENROUTER_API_KEY",
+                        "MISTRAL_API_KEY",
+                        "COHERE_API_KEY",
+                        "GITHUB_TOKEN",
+                        "GH_TOKEN",
+                        "AWS_ACCESS_KEY_ID",
+                        "AWS_SECRET_ACCESS_KEY",
+                    ] {
+                        cmd.env_remove(key);
+                    }
+                    // Inject strictly scoped worker proxy credentials pointing at Lingonberry's local loopback proxy:
+                    cmd.env("LINGONBERRY_PROXY_TOKEN", &state.proxy_token);
+                    cmd.env("OPENAI_API_KEY", &state.proxy_token);
+                    cmd.env("OPENAI_BASE_URL", format!("http://127.0.0.1:{server_port}/v1"));
+                    cmd.env("OPENAI_API_BASE", format!("http://127.0.0.1:{server_port}/v1"));
                     if read_only {
                         cmd.env("LINGONBERRY_READ_ONLY", "1");
                     }
@@ -3740,7 +3809,7 @@ pub async fn run_graph_step_wave(state: AppState, execution_id: String, graph: G
                     let gate_cmd = node.gate_cmd.as_deref().unwrap_or("test");
                     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     let gate_res = execute_verification_gate(Some(gate_cmd), &cwd_path);
-                    let passed = gate_res.passed.unwrap_or(gate_res.status != "failed");
+                    let passed = gate_res.passed == Some(true) && gate_res.status == "passed";
                     let attempts = exec
                         .node_results
                         .get(&node.id)
@@ -3808,7 +3877,7 @@ pub async fn run_graph_step_wave(state: AppState, execution_id: String, graph: G
                         caller: Some(format!("graph:{}", graph.id)),
                         worker_id: node.worker_id.clone(),
                         phase: "execute".into(),
-                        use_worktree: false,
+                        use_worktree: !node.path_globs.is_empty() || node.sandbox_tier.is_some(),
                         simulate_fault: None,
                         live_api: state.execution == ExecutionMode::Live,
                         fanout_group: Some(exec.execution_id.clone()),

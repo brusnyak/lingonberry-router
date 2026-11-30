@@ -281,6 +281,7 @@ export interface WatchdogStatus {
 
 export interface SandboxHealth {
   seatbelt_available: boolean;
+  bwrap_available?: boolean;
   docker_available: boolean;
   docker_runtime: string | null;
   default_local_tier: string;

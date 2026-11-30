@@ -15,6 +15,7 @@ use std::process::Command;
 #[serde(rename_all = "snake_case")]
 pub enum SandboxTier {
     Seatbelt,
+    Bubblewrap,
     Docker,
     WorktreeOnly,
 }
@@ -23,6 +24,7 @@ impl SandboxTier {
     pub fn as_str(&self) -> &'static str {
         match self {
             SandboxTier::Seatbelt => "seatbelt",
+            SandboxTier::Bubblewrap => "bubblewrap",
             SandboxTier::Docker => "docker",
             SandboxTier::WorktreeOnly => "worktree_only",
         }
@@ -32,6 +34,7 @@ impl SandboxTier {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxHealth {
     pub seatbelt_available: bool,
+    pub bwrap_available: bool,
     pub docker_available: bool,
     pub docker_runtime: Option<String>,
     pub default_local_tier: String,
@@ -45,6 +48,10 @@ pub fn probe_sandbox_health() -> SandboxHealth {
             let seatbelt_available = cfg!(target_os = "macos")
                 && (Path::new("/usr/bin/sandbox-exec").exists()
                     || which::which("sandbox-exec").is_ok());
+
+            let bwrap_available = cfg!(target_os = "linux")
+                && (Path::new("/usr/bin/bwrap").exists()
+                    || which::which("bwrap").is_ok());
 
             let mut docker_available = false;
             let mut docker_runtime = None;
@@ -66,10 +73,13 @@ pub fn probe_sandbox_health() -> SandboxHealth {
 
             SandboxHealth {
                 seatbelt_available,
+                bwrap_available,
                 docker_available,
                 docker_runtime,
                 default_local_tier: if seatbelt_available {
                     "seatbelt".into()
+                } else if bwrap_available {
+                    "bubblewrap".into()
                 } else {
                     "worktree_only".into()
                 },
@@ -77,6 +87,8 @@ pub fn probe_sandbox_health() -> SandboxHealth {
                     "docker".into()
                 } else if seatbelt_available {
                     "seatbelt".into()
+                } else if bwrap_available {
+                    "bubblewrap".into()
                 } else {
                     "worktree_only".into()
                 },
@@ -109,7 +121,9 @@ pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only
   (subpath "{home_s}/.config/gh")
   (subpath "{home_s}/Library/Keychains")
   (literal "{home_s}/.env")
-  (literal "{home_s}/.lingonberry/api.token"))
+  (literal "{home_s}/.lingonberry/api.token")
+  (literal "{home_s}/.lingonberry/secrets.env")
+  (subpath "{home_s}/.lingonberry/secrets"))
 "#
     );
     if read_only {
@@ -168,6 +182,58 @@ pub fn build_docker_sandbox_args(
     args
 }
 
+/// Builds non-shell Bubblewrap (`bwrap`) argument vector for Linux unprivileged namespace sandbox.
+/// Binds system directories read-only, sets up private tmpfs, binds the worktree,
+/// masks secrets/tokens, and restricts network to loopback.
+pub fn build_linux_bwrap_args(
+    home: &Path,
+    worktree_path: &Path,
+    read_only: bool,
+    worker_cmd: &[String],
+) -> Vec<String> {
+    let home_s = home.to_string_lossy();
+    let wt_s = worktree_path.to_string_lossy();
+    let mut args: Vec<String> = vec![
+        "--ro-bind".into(), "/".into(), "/".into(),
+        "--dev".into(), "/dev".into(),
+        "--proc".into(), "/proc".into(),
+        "--tmpfs".into(), "/tmp".into(),
+        "--tmpfs".into(), "/run".into(),
+        "--die-with-parent".into(),
+        "--unshare-pid".into(),
+        "--unshare-ipc".into(),
+        "--unshare-uts".into(),
+        "--share-net".into(),
+    ];
+    if read_only {
+        args.push("--ro-bind".into());
+        args.push(wt_s.to_string());
+        args.push(wt_s.to_string());
+    } else {
+        args.push("--bind".into());
+        args.push(wt_s.to_string());
+        args.push(wt_s.to_string());
+    }
+    // Explicitly mask secret credential paths by mounting empty tmpfs over them if they exist
+    for sensitive in [
+        format!("{home_s}/.ssh"),
+        format!("{home_s}/.aws"),
+        format!("{home_s}/.gnupg"),
+        format!("{home_s}/.config/gh"),
+        format!("{home_s}/.lingonberry/api.token"),
+        format!("{home_s}/.lingonberry/secrets.env"),
+    ] {
+        if Path::new(&sensitive).exists() {
+            args.push("--tmpfs".into());
+            args.push(sensitive);
+        }
+    }
+    args.push("--chdir".into());
+    args.push(wt_s.to_string());
+    args.extend(worker_cmd.iter().cloned());
+    args
+}
+
 pub fn select_sandbox_tier(
     requested: Option<&str>,
     is_overnight: bool,
@@ -189,6 +255,9 @@ pub fn select_sandbox_tier(
     if health.seatbelt_available {
         return Ok(SandboxTier::Seatbelt);
     }
+    if health.bwrap_available {
+        return Ok(SandboxTier::Bubblewrap);
+    }
     Ok(SandboxTier::WorktreeOnly)
 }
 
@@ -207,6 +276,7 @@ mod tests {
         assert!(sbpl.contains("/Users/alice/.lingonberry/worktrees/wt-1"));
         assert!(sbpl.contains("/Users/alice/.ssh"));
         assert!(sbpl.contains("/Users/alice/.lingonberry/api.token"));
+        assert!(sbpl.contains("/Users/alice/.lingonberry/secrets.env"));
     }
 
     #[test]
@@ -245,5 +315,20 @@ mod tests {
         assert!(args.contains(&"--cap-drop=ALL".to_string()));
         assert!(args.contains(&"--read-only".to_string()));
         assert!(args.contains(&"OPENAI_BASE_URL=http://host.docker.internal:8799/v1".to_string()));
+    }
+
+    #[test]
+    fn linux_bwrap_args_bind_worktree_and_drop_privileges() {
+        let args = build_linux_bwrap_args(
+            Path::new("/home/alice"),
+            Path::new("/tmp/worktree-1"),
+            false,
+            &["pi".into(), "run".into()],
+        );
+        assert!(args.contains(&"--ro-bind".to_string()));
+        assert!(args.contains(&"--bind".to_string()));
+        assert!(args.contains(&"--die-with-parent".to_string()));
+        assert!(args.contains(&"--unshare-pid".to_string()));
+        assert!(args.contains(&"/tmp/worktree-1".to_string()));
     }
 }

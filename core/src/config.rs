@@ -209,6 +209,10 @@ pub fn api_token_path() -> PathBuf {
     lingonberry_home().join("api.token")
 }
 
+pub fn proxy_token_path() -> PathBuf {
+    lingonberry_home().join("proxy.token")
+}
+
 /// Ensures an owner-only (`0600`) loopback bearer token exists in `~/.lingonberry/api.token`
 /// (or `$LINGONBERRY_API_TOKEN` when overridden in controlled tests).
 pub fn ensure_api_token() -> Result<String> {
@@ -240,6 +244,40 @@ pub fn ensure_api_token() -> Result<String> {
     }
     Ok(tok)
 }
+
+/// Ensures an unprivileged worker proxy bearer token exists in `~/.lingonberry/proxy.token` (0600).
+/// Child worker processes (such as Pi or subagents) receive this token rather than the owner's `api.token`.
+/// The server restricts this proxy token strictly to `/v1/*` proxy calls and rejects admin/dispatch endpoints.
+pub fn ensure_proxy_token() -> Result<String> {
+    if let Ok(env_tok) = std::env::var("LINGONBERRY_PROXY_TOKEN") {
+        let t = env_tok.trim();
+        if !t.is_empty() {
+            return Ok(t.to_string());
+        }
+    }
+    let home = lingonberry_home();
+    fs::create_dir_all(&home)?;
+    let path = proxy_token_path();
+    if let Ok(existing) = fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 16 {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let tok = format!(
+        "px_{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    );
+    fs::write(&path, format!("{tok}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(tok)
+}
+
 
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -375,4 +413,11 @@ mod tests {
         assert!(!constant_time_eq("abc123", "abc124"));
         assert!(!constant_time_eq("abc", "abcd"));
     }
+
+    #[test]
+    fn proxy_token_path_is_scoped() {
+        let p = proxy_token_path();
+        assert!(p.ends_with("proxy.token"));
+    }
 }
+

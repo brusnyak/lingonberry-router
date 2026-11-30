@@ -6,7 +6,7 @@ use lingonberry_core::agents::{
 };
 use lingonberry_core::chopper::run_chop_eval;
 use lingonberry_core::config::{
-    api_token_path, ensure_api_token, load_config, save_config, validate_config,
+    api_token_path, ensure_api_token, ensure_proxy_token, load_config, save_config, validate_config,
     write_default_config,
 };
 use lingonberry_core::discovery::{
@@ -275,6 +275,7 @@ async fn main() -> Result<()> {
         Commands::Init { force, yes, wizard } => {
             let cfg_path = write_default_config(force)?;
             let _ = ensure_api_token()?;
+            let _ = ensure_proxy_token()?;
             let _ = ensure_mini_harness();
             let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
             let mut cfg = load_config()?;

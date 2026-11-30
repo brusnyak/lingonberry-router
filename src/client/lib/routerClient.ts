@@ -298,6 +298,7 @@ class StaticSandbox {
 
   private sandboxHealth: SandboxHealth = {
     seatbelt_available: true,
+    bwrap_available: true,
     docker_available: true,
     docker_runtime: 'orbstack / docker-desktop',
     default_local_tier: 'seatbelt',

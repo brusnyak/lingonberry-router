@@ -5,6 +5,7 @@ use crate::config::lingonberry_home;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -132,22 +133,42 @@ pub struct DiffGuardResult {
     pub diff_hash: String,
 }
 
-/// Deterministic zero-token anti-drift verification inspecting `git diff --name-only HEAD`
-/// against a spec's declared `allowed_path_globs`.
+/// Deterministic zero-token anti-drift verification inspecting both `git diff --name-only HEAD`
+/// and untracked new files (`git ls-files --others --exclude-standard`) against declared `allowed_path_globs`.
 pub fn check_diff_scope_guard(worktree_path: &Path, allowed_globs: &[String]) -> DiffGuardResult {
-    let out = Command::new("git")
+    let mut files = BTreeSet::new();
+
+    if let Ok(o) = Command::new("git")
         .args(["diff", "--name-only", "HEAD"])
         .current_dir(worktree_path)
-        .output();
-    let changed_files: Vec<String> = match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
-    };
+        .output()
+    {
+        if o.status.success() {
+            for l in String::from_utf8_lossy(&o.stdout).lines() {
+                let trimmed = l.trim();
+                if !trimmed.is_empty() {
+                    files.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    if let Ok(o) = Command::new("git")
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .current_dir(worktree_path)
+        .output()
+    {
+        if o.status.success() {
+            for l in String::from_utf8_lossy(&o.stdout).lines() {
+                let trimmed = l.trim();
+                if !trimmed.is_empty() {
+                    files.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    let changed_files: Vec<String> = files.into_iter().collect();
 
     let mut out_of_scope_files = Vec::new();
     for f in &changed_files {

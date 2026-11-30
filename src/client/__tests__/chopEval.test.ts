@@ -7,6 +7,7 @@ import {
   countPathGlobOverlaps,
   exportGraphDot,
   exportGraphMermaid,
+  globsOverlap,
   runChopEval as runChopEvalLocal,
   shouldAutoPromote,
   validateGraphCycles,
@@ -89,6 +90,15 @@ describe('chopEval cognitive modes, DAG chopper, CPM, and benchmark', () => {
     const dot = exportGraphDot(graph);
     expect(dot).toContain('digraph');
     expect(dot).toContain('rankdir=LR');
+  });
+
+  it('detects nested prefix and wildcard glob overlaps accurately', () => {
+    expect(globsOverlap('core/**', 'core/src/**')).toBe(true);
+    expect(globsOverlap('core/src/**', 'core/**')).toBe(true);
+    expect(globsOverlap('core/Cargo.toml', 'core/**')).toBe(true);
+    expect(globsOverlap('**', 'src/**')).toBe(true);
+    expect(globsOverlap('core/**', 'src/**')).toBe(false);
+    expect(globsOverlap('scripts/build.sh', 'scripts/test.sh')).toBe(false);
   });
 
   it('evaluates the 20-prompt corpus and validates structural chopping as the default', () => {

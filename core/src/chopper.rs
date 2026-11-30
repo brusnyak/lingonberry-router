@@ -241,9 +241,51 @@ fn split_structural_clauses(prompt: &str) -> Vec<String> {
     clauses
 }
 
+/// Returns true if two path globs overlap (exact match, wildcard match, or prefix containment).
+pub fn globs_overlap(a: &str, b: &str) -> bool {
+    let a_clean = a.trim();
+    let b_clean = b.trim();
+    if a_clean.is_empty() || b_clean.is_empty() {
+        return false;
+    }
+    if a_clean == b_clean {
+        return true;
+    }
+    if a_clean == "*" || a_clean == "**" || a_clean == "**/*" {
+        return true;
+    }
+    if b_clean == "*" || b_clean == "**" || b_clean == "**/*" {
+        return true;
+    }
+    let norm = |g: &str| -> (&str, bool) {
+        if let Some(p) = g.strip_suffix("/**") {
+            (p.trim_end_matches('/'), true)
+        } else if let Some(p) = g.strip_suffix("/*") {
+            (p.trim_end_matches('/'), true)
+        } else if let Some(p) = g.strip_suffix('*') {
+            (p.trim_end_matches('/'), true)
+        } else {
+            (g.trim_end_matches('/'), false)
+        }
+    };
+    let (prefix_a, wild_a) = norm(a_clean);
+    let (prefix_b, wild_b) = norm(b_clean);
+
+    if prefix_a == prefix_b {
+        return true;
+    }
+    if wild_a && (prefix_b.starts_with(&format!("{prefix_a}/")) || prefix_a.is_empty()) {
+        return true;
+    }
+    if wild_b && (prefix_a.starts_with(&format!("{prefix_b}/")) || prefix_b.is_empty()) {
+        return true;
+    }
+    false
+}
+
 /// Ensures parallel branches hold disjoint `path_globs` so `PathLease` conflicts never occur.
 pub fn enforce_disjoint_path_globs(branches: &mut [(String, Vec<String>)]) -> usize {
-    let mut claimed: BTreeSet<String> = BTreeSet::new();
+    let mut claimed: Vec<String> = Vec::new();
     let mut overlap_fixes = 0usize;
     let fallback_namespaces = [
         "core/**",
@@ -256,19 +298,25 @@ pub fn enforce_disjoint_path_globs(branches: &mut [(String, Vec<String>)]) -> us
     for (idx, (_prompt, globs)) in branches.iter_mut().enumerate() {
         let mut unique = Vec::new();
         for g in globs.drain(..) {
-            if claimed.insert(g.clone()) {
-                unique.push(g);
-            } else {
+            if claimed.iter().any(|c| globs_overlap(c, &g)) {
                 overlap_fixes += 1;
+            } else {
+                claimed.push(g.clone());
+                unique.push(g);
             }
         }
         if unique.is_empty() {
-            let ns = fallback_namespaces[idx % fallback_namespaces.len()];
-            if claimed.insert(ns.to_string()) {
-                unique.push(ns.to_string());
-            } else {
-                unique.push(format!("branch-{idx}/**"));
+            let mut resolved = None;
+            for offset in 0..fallback_namespaces.len() {
+                let ns = fallback_namespaces[(idx + offset) % fallback_namespaces.len()];
+                if !claimed.iter().any(|c| globs_overlap(c, ns)) {
+                    resolved = Some(ns.to_string());
+                    break;
+                }
             }
+            let ns = resolved.unwrap_or_else(|| format!("branch-{idx}/**"));
+            claimed.push(ns.clone());
+            unique.push(ns);
         }
         *globs = unique;
     }
@@ -276,7 +324,7 @@ pub fn enforce_disjoint_path_globs(branches: &mut [(String, Vec<String>)]) -> us
 }
 
 pub fn count_path_glob_overlaps(nodes: &[GraphNode]) -> usize {
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut seen: Vec<&str> = Vec::new();
     let mut overlaps = 0usize;
     for n in nodes {
         if !matches!(n.kind, GraphNodeKind::Agent) {
@@ -286,8 +334,10 @@ pub fn count_path_glob_overlaps(nodes: &[GraphNode]) -> usize {
             continue;
         }
         for g in &n.path_globs {
-            if !seen.insert(g.as_str()) {
+            if seen.iter().any(|prev| globs_overlap(prev, g.as_str())) {
                 overlaps += 1;
+            } else {
+                seen.push(g.as_str());
             }
         }
     }
@@ -809,5 +859,15 @@ mod tests {
         assert!(structural.gate_pass_rate >= single.gate_pass_rate);
         assert!(structural.avg_makespan_ms < single.avg_makespan_ms);
         assert_eq!(structural.path_lease_overlap_rate, 0.0);
+    }
+
+    #[test]
+    fn globs_overlap_catches_nested_and_exact_prefixes() {
+        assert!(globs_overlap("core/**", "core/src/**"));
+        assert!(globs_overlap("core/src/**", "core/**"));
+        assert!(globs_overlap("core/Cargo.toml", "core/**"));
+        assert!(globs_overlap("**", "src/**"));
+        assert!(!globs_overlap("core/**", "src/**"));
+        assert!(!globs_overlap("scripts/build.sh", "scripts/test.sh"));
     }
 }

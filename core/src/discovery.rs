@@ -1,4 +1,4 @@
-use crate::config::{ensure_api_token, load_config};
+use crate::config::{ensure_api_token, ensure_proxy_token, load_config};
 use crate::harness::{ensure_mini_harness, infer_cost_tier, mini_harness_skills_dir};
 use crate::keychain::{load_keychain_index, resolve_keychain_secret};
 use crate::types::{Agent, DiscoveredWorker, DiscoveryData, KeyCostTier, Provider};
@@ -707,7 +707,7 @@ pub fn configure_pi_rust(home: &Path, disc: &DiscoveryData) -> Result<(), Box<dy
     std::fs::create_dir_all(&pi_agent_dir)?;
 
     let cfg = load_config().unwrap_or_default();
-    let local_token = ensure_api_token()?;
+    let local_token = ensure_proxy_token()?;
     let proxy_base = format!("http://127.0.0.1:{}/v1", cfg.port);
 
     let mut auth: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
