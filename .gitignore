@@ -10,3 +10,5 @@ dist/
 dist-server/
 tray/binaries/
 tray/target/
+.vercel
+.env*
