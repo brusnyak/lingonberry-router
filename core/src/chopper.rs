@@ -257,15 +257,15 @@ pub fn globs_overlap(a: &str, b: &str) -> bool {
     if b_clean == "*" || b_clean == "**" || b_clean == "**/*" {
         return true;
     }
-    let norm = |g: &str| -> (&str, bool) {
+    let norm = |g: &str| -> (String, bool) {
         if let Some(p) = g.strip_suffix("/**") {
-            (p.trim_end_matches('/'), true)
+            (p.trim_end_matches('/').to_string(), true)
         } else if let Some(p) = g.strip_suffix("/*") {
-            (p.trim_end_matches('/'), true)
+            (p.trim_end_matches('/').to_string(), true)
         } else if let Some(p) = g.strip_suffix('*') {
-            (p.trim_end_matches('/'), true)
+            (p.trim_end_matches('/').to_string(), true)
         } else {
-            (g.trim_end_matches('/'), false)
+            (g.trim_end_matches('/').to_string(), false)
         }
     };
     let (prefix_a, wild_a) = norm(a_clean);

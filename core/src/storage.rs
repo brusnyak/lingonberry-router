@@ -1068,31 +1068,29 @@ impl SqliteStore {
         let _ = conn.execute("DELETE FROM rpm_windows WHERE ts < ?1", params![cutoff]);
         let mut counts = BTreeMap::new();
         if let Some(prov) = provider.filter(|p| !p.is_empty() && *p != "all") {
-            let mut stmt = match conn.prepare(
+            if let Ok(mut stmt) = conn.prepare(
                 "SELECT key_name, COUNT(*) FROM rpm_windows WHERE ts >= ?1 AND provider = ?2 GROUP BY key_name",
             ) {
-                Ok(s) => s,
-                Err(_) => return counts,
-            };
-            if let Ok(rows) = stmt.query_map(params![cutoff, prov], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            }) {
-                for (k, c) in rows.flatten() {
-                    counts.insert(k, c.max(0) as usize);
+                if let Ok(rows) = stmt.query_map(params![cutoff, prov], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                }) {
+                    let results: Vec<(String, i64)> = rows.flatten().collect();
+                    for (k, c) in results {
+                        counts.insert(k, c.max(0) as usize);
+                    }
                 }
             }
         } else {
-            let mut stmt = match conn.prepare(
+            if let Ok(mut stmt) = conn.prepare(
                 "SELECT key_name, COUNT(*) FROM rpm_windows WHERE ts >= ?1 GROUP BY key_name",
             ) {
-                Ok(s) => s,
-                Err(_) => return counts,
-            };
-            if let Ok(rows) = stmt.query_map(params![cutoff], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            }) {
-                for (k, c) in rows.flatten() {
-                    counts.insert(k, c.max(0) as usize);
+                if let Ok(rows) = stmt.query_map(params![cutoff], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                }) {
+                    let results: Vec<(String, i64)> = rows.flatten().collect();
+                    for (k, c) in results {
+                        counts.insert(k, c.max(0) as usize);
+                    }
                 }
             }
         }

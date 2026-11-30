@@ -6,7 +6,7 @@
 use crate::config::{lingonberry_home, Config};
 use crate::discovery::redact_secrets;
 use crate::hermes::apply_patch_proposal;
-use crate::keychain::{load_keychain_index, resolve_secret};
+use crate::keychain::{load_keychain_index, resolve_keychain_secret};
 use crate::server::{
     dispatch_fanout_batch, dispatch_run_async, resume_graph_execution, AppState, DispatchOptions,
     FanoutRequest, GraphResumeBody,
@@ -144,7 +144,7 @@ fn resolve_channel_token(env_key: &str, provider_hint: &str) -> Option<String> {
         if slot.provider.eq_ignore_ascii_case(provider_hint)
             || slot.slot.to_ascii_lowercase().contains(&provider_hint.to_ascii_lowercase())
         {
-            if let Ok(Some(sec)) = resolve_secret(&slot.slot) {
+            if let Some(sec) = resolve_keychain_secret(&slot.slot) {
                 if !sec.trim().is_empty() {
                     return Some(sec);
                 }

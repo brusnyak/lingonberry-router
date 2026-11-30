@@ -29,7 +29,7 @@ use crate::graph_builder::{
     export_mermaid, GraphBuilder,
 };
 use crate::harness::{
-    build_readiness_report_with_store, ensure_mini_harness, execute_verification_gate,
+    build_readiness_report, build_readiness_report_with_store, ensure_mini_harness, execute_verification_gate,
     git_repo_root, infer_cost_tier, WorktreeHandle,
 };
 use crate::hermes::{
@@ -5016,8 +5016,11 @@ async fn post_v1_chat_completions(
                     );
                     if wants_stream {
                         let sse = crate::agents::completion_to_sse(&json);
-                        ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], sse)
-                            .into_response()
+                        return (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            sse,
+                        )
+                            .into_response();
                     } else {
                         return Json(json).into_response();
                     }

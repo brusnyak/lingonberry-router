@@ -7,7 +7,7 @@
 use crate::config::{lingonberry_home, Config};
 use crate::cron::is_os_pid_alive;
 use crate::discovery::redact_secrets;
-use crate::registry::RuntimeRegistry;
+use crate::registry::Registry;
 use crate::storage::SqliteStore;
 use crate::types::{
     CognitiveMode, HermesLearningSummary, Run, RunState, SessionStep, SkillPatchProposal,
@@ -160,7 +160,7 @@ pub fn record_run_learning(store: &SqliteStore, cfg: &Config, run: &Run) -> Vec<
 /// Marks stalled runs as failed with `stall_count += 1`, updates priors/FTS5, and releases stale leases.
 pub fn detect_stalls_and_loops(
     store: &SqliteStore,
-    registry: &RuntimeRegistry,
+    registry: &Registry,
     cfg: &Config,
 ) -> usize {
     let active = store.list_active_runs();
@@ -230,7 +230,7 @@ pub fn detect_stalls_and_loops(
                 run.tokens_out,
             );
             if let Some(key) = run.key_name.as_deref() {
-                registry.release(key);
+                registry.release_key(key, false, None);
             }
             if let Some(updated) = store.get_run(&run.id) {
                 record_run_learning(store, cfg, &updated);
