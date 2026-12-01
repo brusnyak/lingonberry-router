@@ -61,7 +61,11 @@ enum SkillsSubcommand {
         #[arg(long, default_value_t = 12000)]
         max_bytes: usize,
     },
-}
+    /// Show verified recipe for a skill: invocation pattern, inputs, gate, output contract
+    Recipe {
+        name: String,
+    },
+ }
 
 #[derive(Subcommand)]
 enum PromptsSubcommand {
@@ -234,6 +238,10 @@ enum Commands {
     Hygiene {
         #[arg(long)]
         vacuum: bool,
+    },
+    /// Brief(task): skill + recipe + past failure ≤1.5 KB for planning context
+    Brief {
+        task: String,
     },
     /// Run the 20-prompt empirical prompt-chopping benchmark (SingleShot vs Structural vs LlmDagPlanner)
     EvalChop {
@@ -663,14 +671,55 @@ async fn main() -> Result<()> {
                         let _ = index_skill_catalog(&cfg, &disc, None, &store);
                     }
                     let hits = store.search_skills_fts(&query, limit);
+                    let results: Vec<serde_json::Value> = hits
+                        .into_iter()
+                        .map(|r| {
+                            serde_json::json!({
+                                "id": r.id,
+                                "name": r.name,
+                                "description": r.description,
+                                "score": r.score,
+                                "source_kind": r.source_kind,
+                            })
+                        })
+                        .collect();
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "query": query,
                             "total_indexed": store.count_skills(),
-                            "results": hits,
+                            "results": results,
                         }))?
                     );
+                }
+                SkillsSubcommand::Recipe { name } => {
+                    if store.count_skills() == 0 {
+                        let _ = index_skill_catalog(&cfg, &disc, None, &store);
+                    }
+                    match store.get_skill_by_id_or_name(&name) {
+                        Some(entry) => {
+                            let recipe = serde_json::json!({
+                                "skill": entry.name,
+                                "id": entry.id,
+                                "source_kind": entry.source_kind,
+                                "description": entry.description,
+                                "invocation": format!("lingonberry-core skills read {} --max-bytes 12000", entry.name),
+                                "inputs": format!("skill id or name: '{}'", entry.name),
+                                "gate": "read-only",
+                                "output": "skill body (redacted), truncated to max_bytes",
+                                "est_tokens": entry.est_tokens,
+                                "tags": entry.tags,
+                            });
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&recipe)?
+                            );
+                        }
+                        None => {
+                            eprintln!("skill '{name}' not found");
+                            std::process::exit(1);
+                        }
+                    }
                 }
                 SkillsSubcommand::Read { skill, max_bytes } => {
                     if store.count_skills() == 0 {
@@ -734,6 +783,51 @@ async fn main() -> Result<()> {
                 vacuum,
             );
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Brief { task } => {
+            let cfg = load_config()?;
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            if store.count_skills() == 0 {
+                let disc = scan_discovery();
+                let _ = index_skill_catalog(&cfg, &disc, None, &store);
+            }
+            let hits = store.search_skills_fts(&task, 5);
+            // Past failures: check recent runs for similar prompts.
+            let runs = store.list_runs_limited(20);
+            let failures: Vec<&lingonberry_core::types::Run> = runs
+                .iter()
+                .filter(|f| matches!(f.state, lingonberry_core::types::RunState::Failed))
+                .take(5)
+                .collect();
+            let brief = serde_json::json!({
+                "task": task,
+                "skill": hits.first().map(|e| e.id.clone()).unwrap_or_default(),
+                "skill_name": hits.first().map(|e| e.name.clone()).unwrap_or_default(),
+                "description": hits.first().map(|e| {
+                    let d = e.description.clone();
+                    if d.len() > 120 { d[..120].to_string() + "…" } else { d }
+                }).unwrap_or_default(),
+                "score": hits.first().map(|e| e.score).unwrap_or(0.0),
+                "source_kind": hits.first().map(|e| e.source_kind.clone()).unwrap_or_default(),
+                "invocation": hits.first().map(|e| format!("skills read {} --max-bytes 800", e.name)).unwrap_or_default(),
+                "gate": "read-only (no model call)",
+                "recent_failures": failures.iter().take(3).map(|f| {
+                    let err = f.error.as_deref().unwrap_or("");
+                    let err = if err.len() > 80 { &err[..80] } else { err };
+                    serde_json::json!({
+                        "run_id": f.id,
+                        "worker": f.worker,
+                        "error": err,
+                        "elapsed_ms": f.elapsed_ms,
+                    })
+                }).collect::<Vec<_>>(),
+            });
+            let brief_str = serde_json::to_string_pretty(&brief)?;
+            if brief_str.len() > 1500 {
+                eprintln!("brief exceeds 1.5 KB ({} bytes)", brief_str.len());
+                std::process::exit(1);
+            }
+            println!("{}", brief_str);
         }
         Commands::EvalChop { live_api } => {
             let report = run_chop_eval(live_api);

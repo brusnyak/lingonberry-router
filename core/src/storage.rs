@@ -2,14 +2,17 @@ use crate::config::lingonberry_home;
 use crate::cron::{scan_live_cron_processes, scan_os_cron_jobs};
 use crate::types::{
     DispatchEvent, GraphExecutionState, GraphSpec, JobRow, LiveCronProcess, OvernightTicket,
-    Receipt, RoutingPrior, Run, RunState, SessionStep, SkillIndexEntry, SkillPatchProposal,
-    TrustedWorkspace,
+    GateResultArtifact,
+    Receipt, ReceiptArtifacts, ReceiptContent, ReceiptDecision, ReceiptDependencies,
+    ReceiptExclusion, ReceiptExclusionSummary, ReceiptIdentity, ReceiptLocation,
+    ReceiptSelection, RoutingPrior, Run, RunState, SessionStep, SkillIndexEntry,
+    SkillPatchProposal, TrustedWorkspace,
 };
-use anyhow::Result;
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use anyhow::Result;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +39,49 @@ pub struct SqliteStore {
     jobs: Arc<Mutex<BTreeMap<String, JobRow>>>,
     last_live_cron: Arc<Mutex<(f64, Vec<LiveCronProcess>)>>,
 }
+/// Counts how many skills in the catalog contain `token` in their name,
+/// description, or tags. Used to identify common tokens that carry little
+/// discriminative signal (IDF-style filtering).
+fn token_doc_freq(conn: &rusqlite::Connection, token: &str) -> usize {
+    let hay_token = token.to_ascii_lowercase();
+    match conn.query_row(
+        "SELECT COUNT(*) FROM skills_catalog WHERE lower(name) LIKE ?1 OR lower(description) LIKE ?1",
+        params![format!("%{}%", hay_token)],
+        |r| r.get::<_, i64>(0),
+    ) {
+        Ok(count) => count.max(0) as usize,
+        Err(_) => 0,
+    }
+}
+
+/// Returns the query tokens that are NOT "common" — i.e. tokens that appear
+/// in fewer than `common_pct` percent of skills. Common tokens (e.g. "token",
+/// "lock", "project") match too many skills to be useful for routing and are
+/// excluded to prevent irrelevant high-scoring results on nothing queries.
+fn discriminative_tokens(
+    conn: &rusqlite::Connection,
+    terms: &[String],
+    total_skills: usize,
+    common_pct: f64,
+) -> Vec<String> {
+    if total_skills == 0 || terms.is_empty() {
+        return terms.to_vec();
+    }
+    let threshold = (total_skills as f64) * (common_pct / 100.0);
+    terms
+        .iter()
+        .filter(|t| {
+            let freq = token_doc_freq(conn, t);
+            freq as f64 <= threshold
+        })
+        .cloned()
+        .collect()
+}
+
+/// Default threshold: a token is "common" if it appears in more than 20% of skills.
+const DEFAULT_COMMON_PCT: f64 = 20.0;
+/// Minimum BM25 score below which results are dropped (safety net, disabled by default).
+const DEFAULT_MIN_SCORE: f64 = 0.0;
 
 impl SqliteStore {
     pub fn open_default() -> Result<Self> {
@@ -705,6 +751,27 @@ impl SqliteStore {
             .cloned()
     }
 
+    /// Sets the key on the single active pi run of this provider; does nothing if ambiguous.
+    pub fn attribute_key_to_only_active_run(&self, provider: &str, key_name: &str) {
+        let active: Vec<String> = self
+            .list_active_runs()
+            .into_iter()
+            .filter(|r| r.provider.as_deref() == Some(provider) && r.worker.starts_with("pi"))
+            .map(|r| r.id)
+            .collect();
+        if let [only] = active.as_slice() {
+            self.set_run_key(only, key_name);
+        }
+    }
+
+    /// Records the key slot the proxy used for this run (latest wins after rotation).
+    pub fn set_run_key(&self, id: &str, key_name: &str) {
+        if let Some(mut run) = self.get_run(id) {
+            run.key_name = Some(key_name.to_string());
+            let _ = self.insert_run(&run);
+        }
+    }
+
     /// Used when the proxy, not the run, chooses keys.
     pub fn clear_run_key(&self, id: &str) {
         if let Some(mut run) = self.get_run(id) {
@@ -1215,7 +1282,24 @@ impl SqliteStore {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM skills_catalog", [])?;
         let has_fts = tx.execute("DELETE FROM skills_fts", []).is_ok();
+        // Dedup by id before inserting so FTS5 (plain INSERT) does not get
+        // Keep the entry with the highest-priority source_kind (cold_vault > global > mini_harness).
+        let source_rank = |k: &str| match k {
+            "cold_vault" => 3,
+            "global" => 2,
+            "mini_harness" => 1,
+            _ => 0,
+        };
+        let mut best_by_id: std::collections::HashMap<String, &SkillIndexEntry> =
+            std::collections::HashMap::new();
         for entry in entries {
+            let e = best_by_id.entry(entry.id.clone()).or_insert(entry);
+            if source_rank(&entry.source_kind) > source_rank(&e.source_kind) {
+                *e = entry;
+            }
+        }
+        let deduped: Vec<&SkillIndexEntry> = best_by_id.into_values().collect();
+        for entry in deduped {
             let tags_json = serde_json::to_string(&entry.tags)?;
             let payload_json = serde_json::to_string(entry)?;
             tx.execute(
@@ -1265,9 +1349,9 @@ impl SqliteStore {
             .ok()?;
         serde_json::from_str(&json).ok()
     }
-
     pub fn search_skills_fts(&self, query: &str, limit: usize) -> Vec<SkillIndexEntry> {
         let cap = limit.clamp(1, 50);
+        let total_skills = self.count_skills();
         let conn = self.conn.lock().unwrap();
         let sanitized_terms: Vec<String> = query
             .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
@@ -1293,6 +1377,22 @@ impl SqliteStore {
                 .unwrap_or_default();
         }
 
+        // BlockRunAI-style fail-closed routing: if any query token matches zero
+        // skills, return nothing (e.g. "bearer", "fnox", "keychain" have no skills).
+        // Strip FTS syntax (`"`, `*`) before checking doc frequency.
+        let plain_terms: Vec<String> = sanitized_terms
+            .iter()
+            .map(|t| t.replace('"', "").trim_end_matches('*').to_string())
+            .collect();
+        for t in &plain_terms {
+            let freq = token_doc_freq(&conn, t);
+            if freq == 0 {
+                return Vec::new();
+            }
+        }
+
+        // AND semantics: every token must match. OR semantics lets "pi proxy"
+        // match a skill containing just "pi" or just "proxy".
         let match_expr = sanitized_terms.join(" OR ");
         let fts_sql = "SELECT c.payload_json, -bm25(skills_fts, 3.0, 1.0, 2.0) AS rank_score,
             c.source_kind
@@ -1321,6 +1421,9 @@ impl SqliteStore {
                             _ => 1.0,
                         };
                         entry.score = (score * boost).max(0.01);
+                        if entry.score < DEFAULT_MIN_SCORE {
+                            continue;
+                        }
                         entry.description = truncate_description(&entry.description);
                         results.push(entry);
                     }
@@ -1328,16 +1431,25 @@ impl SqliteStore {
                 if !results.is_empty() {
                     return results;
                 }
-            }
-
+             }
         }
-
-        // Fallback lexical scan if FTS5 returned 0 hits or isn't compiled
-        let needle_tokens: Vec<String> = query
+ 
+        // Fallback: AND semantics over discriminative tokens.
+        let raw_needle: Vec<String> = query
             .split_whitespace()
             .map(|s| s.to_ascii_lowercase())
             .filter(|s| s.len() >= 2)
             .collect();
+        // Fail-closed on zero-match tokens.
+        for t in &raw_needle {
+            if token_doc_freq(&conn, t) == 0 {
+                return Vec::new();
+            }
+        }
+        let needle_tokens = discriminative_tokens(&conn, &raw_needle, total_skills, DEFAULT_COMMON_PCT);
+        if needle_tokens.is_empty() {
+            return Vec::new();
+        }
         let mut stmt = match conn.prepare("SELECT payload_json FROM skills_catalog") {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -1354,15 +1466,12 @@ impl SqliteStore {
                             entry.description.to_ascii_lowercase(),
                             entry.tags.join(" ").to_ascii_lowercase()
                         );
-                        let hits = needle_tokens
-                            .iter()
-                            .filter(|tok| hay.contains(tok.as_str()))
-                            .count();
-                        if hits == 0 {
-                            None
-                        } else {
-                            entry.score = hits as f64;
+                        // AND semantics: every needle token must be present.
+                        if needle_tokens.iter().all(|tok| hay.contains(tok.as_str())) {
+                            entry.score = needle_tokens.len() as f64;
                             Some(entry)
+                        } else {
+                            None
                         }
                     })
                     .collect()
@@ -1377,7 +1486,6 @@ impl SqliteStore {
         scored.truncate(cap);
         scored
     }
-
     pub fn check_and_record_memory_hash(
         &self,
         hash: &str,

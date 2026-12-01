@@ -68,7 +68,8 @@ final class RouterStore: ObservableObject {
     private let client = RouterClient()
     private var timer: Timer?
     private let activePollInterval: TimeInterval = 3.0
-    private let idlePollInterval: TimeInterval = 25.0
+    // The menu bar count must appear soon after a run starts; the idle poll is a ~150B heartbeat.
+    private let idlePollInterval: TimeInterval = 4.0
     private var currentPollInterval: TimeInterval = 3.0
     private var retryCount: Int = 0
     private var isInitialStartup: Bool = true

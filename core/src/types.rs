@@ -1145,6 +1145,7 @@ impl PromptChopStrategy {
 pub struct ChopEvalMetrics {
     pub strategy: String,
     pub prompts_evaluated: usize,
+    pub overlap_count: usize,
     pub gate_pass_rate: f64,
     pub avg_makespan_ms: f64,
     pub total_tokens: u64,
@@ -1173,8 +1174,10 @@ pub struct ChopEvalCaseResult {
 pub struct ChopEvalReport {
     pub evaluated_at: String,
     pub live_api_used: bool,
+    pub prompt_count: usize,
     pub recommended_default: String,
-    pub strategies: Vec<ChopEvalMetrics>,
+    #[serde(flatten)]
+    pub strategies: BTreeMap<String, ChopEvalMetrics>,
     pub cases: Vec<ChopEvalCaseResult>,
 }
 
@@ -1235,6 +1238,7 @@ pub struct CriticalPathNodeMetric {
 pub struct CriticalPathSummary {
     pub graph_id: String,
     pub total_est_ms: u64,
+    pub makespan_weight: u64,
     pub wave_count: usize,
     pub critical_node_ids: Vec<String>,
     pub waves: Vec<Vec<String>>,

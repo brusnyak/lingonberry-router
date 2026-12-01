@@ -354,7 +354,7 @@ async fn call_mcp_tool(tool_name: &str, args: &Value, state: &AppState) -> Value
                 state.clone(),
                 DispatchOptions {
                     prompt,
-                    caller: args["caller"].as_str().map(str::to_string).or_else(|| Some("mcp".into())),
+                    caller: args["caller"].as_str().map(str::to_string).or_else(|| Some(crate::server::derive_caller_from_parent())),
                     worker_id: args["worker"].as_str().map(str::to_string),
                     model_override,
                     phase: "execute".into(),
@@ -419,7 +419,7 @@ async fn call_mcp_tool(tool_name: &str, args: &Value, state: &AppState) -> Value
                 state.clone(),
                 FanoutRequest {
                     prompts,
-                    caller: args["caller"].as_str().map(str::to_string).or_else(|| Some("mcp".into())),
+                    caller: args["caller"].as_str().map(str::to_string).or_else(|| Some(crate::server::derive_caller_from_parent())),
                     model,
                     gate: args["gate"].as_str().map(str::to_string),
                     worktree: args["worktree"].as_bool().unwrap_or(false),
@@ -868,8 +868,8 @@ mod tests {
         .await;
         let eval_payload: Value =
             serde_json::from_str(eval_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(eval_payload["prompt_count"], 20);
-        assert_eq!(eval_payload["structural"]["overlap_count"], 0);
+        assert_eq!(eval_payload["single_shot"]["prompts_evaluated"], 20);
+        assert_eq!(eval_payload["structural"]["path_lease_overlap_rate"], 0.0);
 
         let hermes_resp = handle_mcp_request(
             &json!({

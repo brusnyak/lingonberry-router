@@ -349,6 +349,7 @@ pub fn critical_path_analysis(graph: &GraphSpec) -> CriticalPathSummary {
     CriticalPathSummary {
         graph_id: graph.id.clone(),
         total_est_ms,
+        makespan_weight: total_est_ms,
         wave_count: waves.len(),
         critical_node_ids,
         waves,

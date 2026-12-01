@@ -8,7 +8,7 @@ use crate::types::{
     EdgeCondition, GraphEdge, GraphNode, GraphNodeKind, GraphSpec, PromptChopStrategy,
 };
 use chrono::Utc;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -783,47 +783,49 @@ pub fn run_chop_eval(live_api_used: bool) -> ChopEvalReport {
             gate_passed: struct_ok,
         });
     }
-
     let n = corpus.len().max(1) as f64;
-    let strategies = vec![
-        ChopEvalMetrics {
-            strategy: PromptChopStrategy::SingleShot.as_str().into(),
-            prompts_evaluated: corpus.len(),
-            gate_pass_rate: (ss_pass as f64 / n * 100.0).round() / 100.0,
-            avg_makespan_ms: (ss_ms_sum as f64 / n).round(),
-            total_tokens: 0,
-            rpm_calls: corpus.len(),
-            path_lease_overlap_rate: 0.0,
-            valid_dag_rate: 1.0,
-            auto_promoted_count: 0,
-        },
-        ChopEvalMetrics {
-            strategy: PromptChopStrategy::Structural.as_str().into(),
-            prompts_evaluated: corpus.len(),
-            gate_pass_rate: (st_pass as f64 / n * 100.0).round() / 100.0,
-            avg_makespan_ms: (st_ms_sum as f64 / n).round(),
-            total_tokens: 0,
-            rpm_calls: corpus.len() + st_auto,
-            path_lease_overlap_rate: (st_overlaps as f64 / n * 100.0).round() / 100.0,
-            valid_dag_rate: (st_valid_dags as f64 / n * 100.0).round() / 100.0,
-            auto_promoted_count: st_auto,
-        },
-        ChopEvalMetrics {
-            strategy: PromptChopStrategy::LlmDagPlanner.as_str().into(),
-            prompts_evaluated: corpus.len(),
-            gate_pass_rate: (lm_pass as f64 / n * 100.0).round() / 100.0,
-            avg_makespan_ms: (lm_ms_sum as f64 / n).round(),
-            total_tokens: lm_tokens,
-            rpm_calls: corpus.len() + lm_rpm_calls,
-            path_lease_overlap_rate: (lm_overlaps as f64 / n * 100.0).round() / 100.0,
-            valid_dag_rate: (lm_valid_dags as f64 / n * 100.0).round() / 100.0,
-            auto_promoted_count: lm_auto,
-        },
-    ];
+    let mut strategies: BTreeMap<String, ChopEvalMetrics> = BTreeMap::new();
+    strategies.insert(PromptChopStrategy::SingleShot.as_str().into(), ChopEvalMetrics {
+        strategy: PromptChopStrategy::SingleShot.as_str().into(),
+        prompts_evaluated: corpus.len(),
+        overlap_count: 0,
+        gate_pass_rate: (ss_pass as f64 / n * 100.0).round() / 100.0,
+        avg_makespan_ms: (ss_ms_sum as f64 / n).round(),
+        total_tokens: 0,
+        rpm_calls: corpus.len(),
+        path_lease_overlap_rate: 0.0,
+        valid_dag_rate: 1.0,
+        auto_promoted_count: 0,
+    });
+    strategies.insert(PromptChopStrategy::Structural.as_str().into(), ChopEvalMetrics {
+        strategy: PromptChopStrategy::Structural.as_str().into(),
+        prompts_evaluated: corpus.len(),
+        overlap_count: st_overlaps,
+        gate_pass_rate: (st_pass as f64 / n * 100.0).round() / 100.0,
+        avg_makespan_ms: (st_ms_sum as f64 / n).round(),
+        total_tokens: 0,
+        rpm_calls: corpus.len() + st_auto,
+        path_lease_overlap_rate: (st_overlaps as f64 / n * 100.0).round() / 100.0,
+        valid_dag_rate: (st_valid_dags as f64 / n * 100.0).round() / 100.0,
+        auto_promoted_count: st_auto,
+    });
+    strategies.insert(PromptChopStrategy::LlmDagPlanner.as_str().into(), ChopEvalMetrics {
+        strategy: PromptChopStrategy::LlmDagPlanner.as_str().into(),
+        prompts_evaluated: corpus.len(),
+        overlap_count: lm_overlaps,
+        gate_pass_rate: (lm_pass as f64 / n * 100.0).round() / 100.0,
+        avg_makespan_ms: (lm_ms_sum as f64 / n).round(),
+        total_tokens: lm_tokens,
+        rpm_calls: corpus.len() + lm_rpm_calls,
+        path_lease_overlap_rate: (lm_overlaps as f64 / n * 100.0).round() / 100.0,
+        valid_dag_rate: (lm_valid_dags as f64 / n * 100.0).round() / 100.0,
+        auto_promoted_count: lm_auto,
+    });
 
     ChopEvalReport {
         evaluated_at: Utc::now().to_rfc3339(),
         live_api_used,
+        prompt_count: corpus.len(),
         recommended_default: "structural".into(),
         strategies,
         cases,
@@ -854,8 +856,8 @@ mod tests {
         let report = run_chop_eval(false);
         assert_eq!(report.cases.len(), 20);
         assert_eq!(report.recommended_default, "structural");
-        let structural = &report.strategies[1];
-        let single = &report.strategies[0];
+        let structural = &report.strategies["structural"];
+        let single = &report.strategies["single_shot"];
         assert!(structural.gate_pass_rate >= single.gate_pass_rate);
         assert!(structural.avg_makespan_ms < single.avg_makespan_ms);
         assert_eq!(structural.path_lease_overlap_rate, 0.0);

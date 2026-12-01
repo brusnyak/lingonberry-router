@@ -765,8 +765,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn channel_commands_enforce_owner_allowlist_and_confirm_sensitive_dispatch() {
+    #[tokio::test]
+    async fn channel_commands_enforce_owner_allowlist_and_confirm_sensitive_dispatch() {
         let store = SqliteStore::open_in_memory().unwrap();
         let mut keys = BTreeMap::new();
         keys.insert("nim".into(), vec!["NIM_1".into()]);

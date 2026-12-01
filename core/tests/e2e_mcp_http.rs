@@ -109,7 +109,7 @@ async fn http_bearer_guard_and_doctor_trust_flow() {
     assert_eq!(trust_resp.status(), StatusCode::OK);
     let trust_body = response_json(trust_resp).await;
     assert_eq!(trust_body["ok"], true);
-    assert_eq!(trust_body["workspace"]["profiles"][0], "staging");
+    assert_eq!(trust_body["workspace"]["fnox_profiles"][0], "staging");
 
     // Doctor now reports trusted workspace
     let doc_after = response_json(

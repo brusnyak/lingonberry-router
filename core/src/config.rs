@@ -161,7 +161,7 @@ impl Default for Config {
             provider_rpm: default_provider_rpm(),
             cooldown_s: 60,
             lease_wait_s: 30,
-            excluded_agents: vec!["cline".to_string()],
+            excluded_agents: vec!["cline".to_string(), "claude".to_string()],
             execution: ExecutionMode::Live,
             paid_keys_require_approval: true,
             cli_timeout_s: default_cli_timeout_s(),

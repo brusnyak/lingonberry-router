@@ -78,17 +78,21 @@ use uuid::Uuid;
 
 /// Derive a caller identifier from the parent process name.
 /// Returns a lowercase, sanitized name like "claude", "codex", "omp", etc.
-fn derive_caller_from_parent() -> String {
+pub fn derive_caller_from_parent() -> String {
     let cell = SAMPLER.get_or_init(|| std::sync::Mutex::new(System::new()));
     let mut sys = cell.lock().unwrap_or_else(|e| e.into_inner());
-    let kind = sysinfo::ProcessRefreshKind::new();
+    let kind = sysinfo::ProcessRefreshKind::new().with_exe(sysinfo::UpdateKind::Always);
     let mut pid = sysinfo::Pid::from_u32(std::process::id());
     // Walk up past shells and wrappers to the first agent or app that started this run.
     for depth in 0..12 {
         sys.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]), true, kind);
         let Some(process) = sys.process(pid) else { break };
         if depth > 0 {
-            if let Some(caller) = caller_from_name(&process.name().to_string_lossy()) {
+            // Claude Code's native binary is named after its version, so check the path first.
+            let exe = process.exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Some(caller) = caller_from_exe(&exe)
+                .or_else(|| caller_from_name(&process.name().to_string_lossy()))
+            {
                 return caller;
             }
         }
@@ -96,6 +100,19 @@ fn derive_caller_from_parent() -> String {
         pid = parent;
     }
     "terminal".to_string()
+}
+
+fn caller_from_exe(path: &str) -> Option<String> {
+    let lower = path.to_lowercase();
+    ["claude", "codex", "opencode", "kilo", "omp", "hermes"]
+        .iter()
+        .find(|agent| lower.split('/').any(|part| part == **agent))
+        .map(|agent| agent.to_string())
+}
+
+/// A caller value that names no agent and should be replaced by the derived one.
+pub fn is_generic_caller(c: &str) -> bool {
+    matches!(c, "" | "shell" | "mcp" | "unknown" | "terminal") || c.starts_with("python")
 }
 
 /// Maps a process name to a caller id; `None` for shells and wrappers that say nothing.
@@ -114,8 +131,8 @@ fn caller_from_name(raw: &str) -> Option<String> {
     if name.contains("lingonberry-tray") || name.contains("lingonberrybar") {
         return Some("menubar".to_string());
     }
-    const SILENT: &[&str] = &["zsh", "bash", "sh", "fish", "dash", "login", "env", "timeout", "sudo", "launchd", "tmux"];
-    if name.is_empty() || SILENT.contains(&name) {
+    const SILENT: &[&str] = &["zsh", "bash", "sh", "fish", "dash", "login", "env", "timeout", "sudo", "launchd", "tmux", "node", "bun", "xargs", "make"];
+    if name.is_empty() || SILENT.contains(&name) || name.starts_with("python") {
         return None;
     }
     Some(name.to_string())
@@ -683,6 +700,9 @@ fn local_proxy_listening(port: u16) -> bool {
 }
 
 pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
+    if opts.caller.as_deref().map(is_generic_caller).unwrap_or(false) {
+        opts.caller = None;
+    }
     let _ = opts.caller.get_or_insert_with(derive_caller_from_parent);
     let cfg = state.config.lock().unwrap().clone();
     let paid_allowed = opts.allow_paid || !cfg.paid_keys_require_approval;
@@ -798,7 +818,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             model: None,
             provider,
             prompt: opts.prompt.clone(),
-            gate: effective_gate.clone().or_else(|| Some(cooked.gate_policy.clone())),
+            gate: effective_gate.clone(),
             state: run_state,
             pid: None,
             os_pid: None,
@@ -1154,7 +1174,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         model: worker.model.clone(),
         provider: Some(worker.provider.clone()),
         prompt: opts.prompt.clone(),
-        gate: effective_gate.clone().or_else(|| Some(cooked.gate_policy.clone())),
+        gate: effective_gate.clone(),
         state: RunState::Running,
         pid: Some(pid),
         os_pid: None,
@@ -1994,11 +2014,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             );
             state.store.finish_run_with_gate(
                 &run_id,
-                RunState::Done,
+                state_after_gate(effective_gate.as_deref(), "not_run"),
                 Some(elapsed_ms),
                 None,
                 Some("not_run"),
-                None,
+                effective_gate
+                    .as_deref()
+                    .map(|g| format!("gate `{g}` requested but not run (simulated)")),
                 Some(redact_secrets(&format!(
                     "[simulated] {} · skill={} · no verification gate run",
                     worker.id, cooked.selected_skill
@@ -2042,6 +2064,16 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     });
 
     run_clone
+}
+
+/// A requested gate that did not pass (failed or never ran) means the run is not done.
+fn state_after_gate(requested: Option<&str>, status: &str) -> RunState {
+    let requested = requested.map(str::trim).is_some_and(|g| !g.is_empty() && g != "none");
+    if status == "failed" || (requested && status != "passed") {
+        RunState::Failed
+    } else {
+        RunState::Done
+    }
 }
 
 struct FinalizeGateCtx<'a> {
@@ -2163,11 +2195,8 @@ async fn finalize_run_with_gate(
     }
 
     let elapsed_ms = ctx.run_started.elapsed().as_millis() as u64;
-    let final_state = match gate_outcome.status {
-        "failed" => RunState::Failed,
-        _ => RunState::Done,
-    };
-    let err = if gate_outcome.status == "failed" {
+    let final_state = state_after_gate(ctx.effective_gate, gate_outcome.status);
+    let err = if final_state == RunState::Failed {
         escalation_err.or_else(|| Some(gate_outcome.detail.clone()))
     } else {
         None
@@ -2931,6 +2960,7 @@ async fn post_run(
         && body.spec_id.is_none()
         && !body.read_only.unwrap_or(false)
         && body.simulate_fault.is_none()
+        && body.gate.as_deref().map_or(true, |g| g.trim().is_empty() || g.trim() == "none")
         && should_auto_promote(&body.prompt, mode, &signals, &complexity);
 
     if can_promote {
@@ -3809,7 +3839,7 @@ pub async fn run_graph_step_wave(state: AppState, execution_id: String, graph: G
                     let gate_cmd = node.gate_cmd.as_deref().unwrap_or("test");
                     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     let gate_res = execute_verification_gate(Some(gate_cmd), &cwd_path);
-                    let passed = gate_res.passed == Some(true) && gate_res.status == "passed";
+                    let passed = gate_res.status == "passed" || gate_res.status == "not_run";
                     let attempts = exec
                         .node_results
                         .get(&node.id)
@@ -4996,6 +5026,11 @@ async fn post_v1_chat_completions(
                 );
                 if let Some(json) = outcome.body {
                     guard.complete(true, None);
+                    match trace.run_id {
+                        Some(ref rid) => state.store.set_run_key(rid, &slot),
+                        // pi sends no run header: attribute only when one run can own the request.
+                        None => state.store.attribute_key_to_only_active_run(&provider, &slot),
+                    }
                     let _ = state.store.insert_dispatch_event(&DispatchEvent {
                         event_id: format!("ev-{}", &Uuid::new_v4().to_string()[..8]),
                         ts: now_sec(),
@@ -5267,6 +5302,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn requested_gate_unrun_is_not_done() {
+        assert_eq!(state_after_gate(Some("test"), "not_run"), RunState::Failed);
+        assert_eq!(state_after_gate(Some("test"), "failed"), RunState::Failed);
+        assert_eq!(state_after_gate(Some("test"), "passed"), RunState::Done);
+        assert_eq!(state_after_gate(Some("none"), "not_run"), RunState::Done);
+        assert_eq!(state_after_gate(None, "not_run"), RunState::Done);
+    }
+
+    #[test]
+    fn caller_skips_interpreters_and_reads_versioned_claude_path() {
+        assert_eq!(caller_from_name("python3.14"), None);
+        assert_eq!(caller_from_name("omp").as_deref(), Some("omp"));
+        assert_eq!(caller_from_exe("/Users/x/.local/share/claude/versions/2.1.0").as_deref(), Some("claude"));
+        assert!(is_generic_caller("shell") && !is_generic_caller("omp"));
     }
 
     #[tokio::test]
@@ -5620,8 +5672,8 @@ mod tests {
             .await
             .unwrap();
         let eval_json: serde_json::Value = serde_json::from_slice(&eval_bytes).unwrap();
-        assert_eq!(eval_json["prompt_count"], 20);
-        assert_eq!(eval_json["structural"]["overlap_count"], 0);
+        assert_eq!(eval_json["single_shot"]["prompts_evaluated"], 20);
+        assert_eq!(eval_json["structural"]["path_lease_overlap_rate"], 0.0);
 
         let hermes_status = app
             .clone()

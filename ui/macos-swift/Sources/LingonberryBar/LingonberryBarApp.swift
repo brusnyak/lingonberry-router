@@ -86,6 +86,21 @@ private func makeMenuBarLingonberryIcon() -> NSImage {
     return img
 }
 
+/// Menu bar mark, followed by the number of running agents when there are any.
+private struct MenuBarLabel: View {
+    @ObservedObject var store: RouterStore
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(nsImage: makeMenuBarLingonberryIcon())
+            if store.runningCount > 0 {
+                Text("\(store.runningCount)").monospacedDigit()
+            }
+        }
+        .help(store.runningCount > 0 ? "\(store.runningCount) agents running" : "Router idle")
+    }
+}
+
 @main
 struct LingonberryBarApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
@@ -94,7 +109,7 @@ struct LingonberryBarApp: App {
         MenuBarExtra {
             PopoverView(store: delegate.store)
         } label: {
-            Image(nsImage: makeMenuBarLingonberryIcon())
+            MenuBarLabel(store: delegate.store)
         }
         .menuBarExtraStyle(.window)
     }

@@ -116,6 +116,55 @@ pub fn is_destructive(tokens: &BTreeSet<String>) -> bool {
         .any(|kw| has_word(tokens, kw))
 }
 
+/// Destructive check on the raw prompt that ignores directly negated words
+/// ("never delete", "do not drop", "don't wipe"). The negation must sit right
+/// before the verb inside the same clause; anything else still needs approval.
+pub fn is_destructive_prompt(prompt: &str) -> bool {
+    prompt
+        .to_ascii_lowercase()
+        .split(['.', ',', ';', ':', '!', '?', '\n', '(', ')'])
+        .any(|clause| {
+            let words: Vec<&str> = clause
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+                .filter(|w| !w.is_empty())
+                .collect();
+            words.iter().enumerate().any(|(i, w)| {
+                let negated = i > 0 && matches!(words[i - 1], "never" | "not" | "don't");
+                !negated && is_destructive(&word_tokens(w))
+            })
+        })
+}
+
+#[cfg(test)]
+mod escalation_tests {
+    #[test]
+    fn claude_is_not_in_the_ladder() {
+        let src = include_str!("agents.rs");
+        let body = &src[src.find("pub fn select_escalation_candidate").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(!body.contains("\"claude\""));
+    }
+}
+
+#[cfg(test)]
+mod negation_tests {
+    use super::is_destructive_prompt as d;
+
+    #[test]
+    fn prohibitions_pass() {
+        assert!(!d("Never delete files. Do not drop tables; don't wipe disks."));
+    }
+
+    #[test]
+    fn real_requests_still_blocked() {
+        assert!(d("delete the old logs"));
+        assert!(d("Never push. Delete the folder."));
+        assert!(d("do not stop, rm the cache"));
+        assert!(d("not now but later delete it"));
+        assert!(d("rm -rf build"));
+    }
+}
+
 pub fn preference_score(w: &DiscoveredWorker) -> f64 {
     let rank = WORKER_ORDER
         .iter()
@@ -421,7 +470,7 @@ pub fn cook_prompt_with_catalog(
 }
 
 /// Escalates a failed or gate-blocked run to a stronger worker along the Big-Three / Subscription
-/// ladder (`pi`/free pools -> `claude` CLI subscription -> `codex` CLI -> approved `metered_paid`).
+/// ladder (`codex` CLI subscription -> free pools). Claude is never an automatic target (owner rule).
 pub fn select_escalation_candidate(
     current_worker: &DiscoveredWorker,
     registry: &Registry,
@@ -431,7 +480,7 @@ pub fn select_escalation_candidate(
     let workers = registry.list_workers();
     let mut tier_order: Vec<&str> = Vec::new();
     if subscription_headroom > 0 {
-        tier_order.extend(["claude", "codex"]);
+        tier_order.push("codex");
     }
     tier_order.extend(["opencode", "kilo", "pi"]);
 
@@ -475,7 +524,7 @@ pub fn validate_explicit_worker_policy(
         });
     }
     let prompt_tokens = word_tokens(prompt);
-    let destructive = is_destructive(&prompt_tokens);
+    let destructive = is_destructive_prompt(prompt);
     if destructive && !allow_paid {
         return Err(ReceiptExclusion {
             candidate_id: worker.id.clone(),
@@ -606,7 +655,7 @@ pub fn route_prompt_with_context(
     }
 
     let prompt_tokens = word_tokens(prompt);
-    let destructive = is_destructive(&prompt_tokens);
+    let destructive = is_destructive_prompt(prompt);
     if destructive {
         let before = candidates.len();
         candidates.retain(|w| w.write_access);

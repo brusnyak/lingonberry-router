@@ -335,7 +335,44 @@ pub fn redact_secrets(text: &str) -> String {
             }
         }
     }
-    out
+    // Redact literal embedded secrets that look like API keys / tokens,
+    // even when glued to other text (e.g. NIM_1=nvapi-...).
+    let secret_prefixes = ["nvapi-", "sk-", "pk-", "ghp_"];
+    let mut redacted = String::with_capacity(out.len());
+    let mut current_word: Vec<char> = Vec::new();
+    let mut word_start = 0usize;
+    let chars: Vec<char> = out.chars().collect();
+    let mut pos = 0;
+    while pos < chars.len() {
+        let c = chars[pos];
+        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            if current_word.is_empty() {
+                word_start = pos;
+            }
+            current_word.push(c);
+        } else {
+            if !current_word.is_empty() {
+                let word: String = current_word.iter().collect();
+                if word.len() >= 16 && secret_prefixes.iter().any(|p| word.contains(p)) {
+                    redacted.push_str("[REDACTED:embedded_secret]");
+                } else {
+                    redacted.push_str(&word);
+                }
+                current_word.clear();
+            }
+            redacted.push(c);
+        }
+        pos += 1;
+    }
+    if !current_word.is_empty() {
+        let word: String = current_word.iter().collect();
+        if word.len() >= 16 && secret_prefixes.iter().any(|p| word.contains(p)) {
+            redacted.push_str("[REDACTED:embedded_secret]");
+        } else {
+            redacted.push_str(&word);
+        }
+    }
+    redacted
 }
 
 pub fn scan_discovery() -> DiscoveryData {
