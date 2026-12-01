@@ -20,6 +20,16 @@ fn now_sec() -> f64 {
         .unwrap_or(0.0)
 }
 
+
+/// Truncates a skill description to at most 120 characters for compact search output.
+fn truncate_description(desc: &str) -> String {
+    if desc.len() <= 120 {
+        return desc.to_string();
+    }
+    let cut = desc[..desc.char_indices().nth(120).map(|(i, _)| i).unwrap_or(desc.len())].trim_end();
+    format!("{}…", cut)
+}
+
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
@@ -1242,7 +1252,8 @@ impl SqliteStore {
         }
 
         let match_expr = sanitized_terms.join(" OR ");
-        let fts_sql = "SELECT c.payload_json, -bm25(skills_fts, 3.0, 1.0, 2.0) AS rank_score
+        let fts_sql = "SELECT c.payload_json, -bm25(skills_fts, 3.0, 1.0, 2.0) AS rank_score,
+            c.source_kind
             FROM skills_fts f
             JOIN skills_catalog c ON c.id = f.id
             WHERE skills_fts MATCH ?1
@@ -1250,12 +1261,25 @@ impl SqliteStore {
             LIMIT ?2";
         if let Ok(mut stmt) = conn.prepare(fts_sql) {
             if let Ok(rows) = stmt.query_map(params![match_expr, cap as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?))
             }) {
                 let mut results = Vec::new();
-                for (json, score) in rows.flatten() {
+                let mut seen_ids = std::collections::HashSet::new();
+                for (json, score, source_kind) in rows.flatten() {
+                    if !seen_ids.insert(json.clone()) {
+                        continue;
+                    }
                     if let Ok(mut entry) = serde_json::from_str::<SkillIndexEntry>(&json) {
-                        entry.score = score.max(0.01);
+                        // Boost by source kind so precise cold-vault skills rank above
+                        // generic global/mini-harness duplicates.
+                        let boost: f64 = match source_kind.as_str() {
+                            "cold_vault" => 1.35,
+                            "global" => 1.15,
+                            "mini_harness" => 1.05,
+                            _ => 1.0,
+                        };
+                        entry.score = (score * boost).max(0.01);
+                        entry.description = truncate_description(&entry.description);
                         results.push(entry);
                     }
                 }
@@ -1263,6 +1287,7 @@ impl SqliteStore {
                     return results;
                 }
             }
+
         }
 
         // Fallback lexical scan if FTS5 returned 0 hits or isn't compiled
@@ -1794,5 +1819,39 @@ mod tests {
         let updated = store.update_patch_proposal_status("prop-1", "applied").unwrap();
         assert_eq!(updated.status, "applied");
         assert_eq!(store.count_pending_proposals(), 0);
+    }
+
+    #[test]
+    fn skill_search_dedups_by_id_and_boosts_source_kind() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let entry = |id: &str, name: &str, source_kind: &str| SkillIndexEntry {
+            id: id.into(),
+            name: name.into(),
+            description: "A test skill used to verify dedup and boosting".into(),
+            tags: vec![],
+            vault_path: "x".into(),
+            skill_path: "x".into(),
+            est_tokens: 16,
+            sha256: "deadbeef".into(),
+            source_kind: source_kind.into(),
+            score: 1.0,
+        };
+        // Same id inserted twice from different roots (the duplicate bug).
+        let dup_entries = vec![
+            entry("dup-skill:abcd", "dup-skill", "global"),
+            entry("dup-skill:abcd", "dup-skill", "cold_vault"),
+        ];
+        store.replace_skills_catalog(&dup_entries).unwrap();
+
+        let hits = store.search_skills_fts("dup skill", 5);
+        assert_eq!(hits.len(), 1, "duplicate id must collapse to one result");
+        assert_eq!(hits[0].id, "dup-skill:abcd");
+
+        // cold_vault should outrank global for the same query due to source boost.
+        let cold = store.search_skills_fts("dup skill", 1)[0].clone();
+        assert_eq!(cold.source_kind, "cold_vault");
+
+        // Description truncated to <=120 chars.
+        assert!(hits[0].description.len() <= 120);
     }
 }

@@ -119,6 +119,7 @@ pub fn index_skill_catalog(
     }
 
     let mut seen_paths = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
     let mut entries = Vec::new();
     for (vault_root, source_kind) in roots {
         let mut files = Vec::new();
@@ -143,6 +144,9 @@ pub fn index_skill_catalog(
             let est_tokens = (raw.len() / 4).max(16);
             let sha256 = sha256_short(&raw);
             let id = format!("{}:{}", name, &sha256[..6]);
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
             entries.push(SkillIndexEntry {
                 id,
                 name,
