@@ -784,6 +784,18 @@ impl SqliteStore {
                 run.tokens_out = tokens_out;
             }
             let _ = self.insert_run(&run);
+            // Backfill execution outcomes onto the routing receipt so the audit trail
+            // records who/what/why plus what actually happened (gate result, tokens, output).
+            if let Some(receipt_id) = &run.receipt_id {
+                let _ = self.finish_receipt_with_gate(
+                    receipt_id,
+                    run.gate_status.as_deref(),
+                    run.gate_passed,
+                    run.error.as_deref().unwrap_or(run.output.as_deref().unwrap_or("")),
+                    run.tokens_in,
+                    run.tokens_out,
+                );
+            }
         }
     }
 
@@ -831,6 +843,36 @@ impl SqliteStore {
             params![receipt.receipt_id, receipt.created_at, json],
         )?;
         Ok(())
+    }
+
+    /// Backfill execution outcomes onto the routing receipt so the audit trail records
+    /// who/what/why plus what actually happened (gate result, tokens, output).
+    pub fn finish_receipt_with_gate(
+        &self,
+        receipt_id: &str,
+        gate_status: Option<&str>,
+        gate_passed: Option<bool>,
+        detail: &str,
+        tokens_in: Option<u64>,
+        tokens_out: Option<u64>,
+    ) -> Result<()> {
+        self.update_receipt(receipt_id, |r| {
+            r.artifacts.gate_results.push(GateResultArtifact {
+                gate: gate_status.unwrap_or("not_run").to_string(),
+                status: if gate_passed == Some(true) {
+                    "passed".to_string()
+                } else if gate_passed == Some(false) {
+                    "failed".to_string()
+                } else {
+                    "not_run".to_string()
+                },
+                passed: gate_passed,
+                detail: detail.to_string(),
+                elapsed_ms: None,
+            });
+            r.artifacts.tokens_in = r.artifacts.tokens_in.or(tokens_in);
+            r.artifacts.tokens_out = r.artifacts.tokens_out.or(tokens_out);
+        })
     }
 
     pub fn get_receipt(&self, id: &str) -> Option<Receipt> {
@@ -1853,5 +1895,80 @@ mod tests {
 
         // Description truncated to <=120 chars.
         assert!(hits[0].description.len() <= 120);
+    }
+
+    #[test]
+    fn finish_receipt_backfills_gate_result_and_tokens() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let receipt = Receipt {
+            receipt_id: "rcpt-1".into(),
+            context_hash: "ctx".into(),
+            catalog_hash: "cat".into(),
+            policy_hash: "pol".into(),
+            pool_hash: "pool".into(),
+            registry_hash: "reg".into(),
+            phase: "execute".into(),
+            selected: None,
+            alternatives: vec![],
+            exclusions: vec![],
+            abstention: None,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            caller: Some("omp".into()),
+            cooked: None,
+            who: ReceiptIdentity {
+                worker: "pi:nim".into(),
+                worker_agent: Some("pi".into()),
+                key_name: Some("NIM_1".into()),
+                key_tier: Some("paid".into()),
+                caller: Some("omp".into()),
+                caller_role: Some("omp".into()),
+                pid: None,
+                os_pid: None,
+            },
+            what: ReceiptContent {
+                prompt: "test prompt".into(),
+                prompt_hash: "ph".into(),
+                task_class: Some("general_synthesis".into()),
+                capability_required: Some("synthesis".into()),
+                capabilities_offered: vec!["fast".into()],
+                missing_capabilities: vec![],
+                cooked_prompt_hash: None,
+            },
+            location: ReceiptLocation::default(),
+            why: ReceiptDecision {
+                routing_decision: "selected".into(),
+                selection_score: Some(0.9),
+                policy_hash: "pol".into(),
+                alternatives_scores: vec![],
+                exclusions_summary: vec![],
+            },
+            dependencies: ReceiptDependencies::default(),
+            artifacts: ReceiptArtifacts::default(),
+            cognitive_mode: None,
+            steering_rules: vec![],
+        };
+        store.insert_receipt(&receipt).unwrap();
+
+        store
+            .finish_receipt_with_gate(
+                "rcpt-1",
+                Some("test"),
+                Some(true),
+                "cargo test passed",
+                Some(100),
+                Some(200),
+            )
+            .unwrap();
+
+        let got = store.get_receipt("rcpt-1").unwrap();
+        assert_eq!(got.artifacts.gate_results.len(), 1);
+        assert_eq!(got.artifacts.gate_results[0].gate, "test");
+        assert_eq!(got.artifacts.gate_results[0].status, "passed");
+        assert!(got.artifacts.gate_results[0].passed.unwrap());
+        assert_eq!(got.artifacts.tokens_in, Some(100));
+        assert_eq!(got.artifacts.tokens_out, Some(200));
+        // who/what/why remain intact alongside artifacts.
+        assert_eq!(got.who.worker, "pi:nim");
+        assert_eq!(got.what.task_class, Some("general_synthesis".into()));
     }
 }
