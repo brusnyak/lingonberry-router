@@ -301,6 +301,110 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(entry.invocation, "/verify")
         XCTAssertEqual(entry.gate, "test")
     }
+
+    func testDecodesCheckReportAndArchiveResults() throws {
+        let checkJson = """
+        {
+          "scanned_path": "/Users/dev/project",
+          "generated_at": "2026-12-02T10:00:00Z",
+          "summary": {
+            "always_loaded_bytes": 6200,
+            "always_loaded_tokens": 1550,
+            "active_skills_count": 8,
+            "cold_archive_count": 1,
+            "stale_count": 2,
+            "oversized_count": 1,
+            "duplicate_count": 1,
+            "reclaimable_bytes": 4800,
+            "reclaimable_tokens": 1200
+          },
+          "always_loaded_files": [
+            {
+              "name": "AGENTS.md",
+              "path": "/Users/dev/project/AGENTS.md",
+              "bytes": 6200,
+              "est_tokens": 1550,
+              "scope": "workspace",
+              "bloated": true
+            }
+          ],
+          "findings": [
+            {
+              "kind": "stale_unused",
+              "severity": "warn",
+              "name": "legacy-helper",
+              "path": "/Users/dev/project/.claude/skills/legacy-helper/SKILL.md",
+              "bytes": 2400,
+              "est_tokens": 600,
+              "days_unused": 45,
+              "reason": "0 reads recorded; 45 days old",
+              "suggested_action": "lingonberry check --apply --archive legacy-helper"
+            }
+          ],
+          "skill_stats": [],
+          "archived": [
+            {
+              "id": "arch-1",
+              "name": "old-deploy",
+              "original_path": "/Users/dev/.claude/skills/old-deploy",
+              "archive_path": "/Users/dev/.lingonberry/archive/skills/old-deploy-a1b2c3d4",
+              "archived_at": "2026-12-01T12:00:00Z",
+              "sha256": "deadbeef",
+              "est_tokens": 500,
+              "bytes": 2000
+            }
+          ],
+          "suggested_commands": ["lingonberry check --apply --archive legacy-helper"],
+          "brief": null
+        }
+        """.data(using: .utf8)!
+        let report = try JSONDecoder().decode(CheckReport.self, from: checkJson)
+        XCTAssertEqual(report.summary.stale_count, 2)
+        XCTAssertEqual(report.always_loaded_files.first?.bloated, true)
+        XCTAssertEqual(report.findings.first?.name, "legacy-helper")
+        XCTAssertEqual(report.archived.first?.name, "old-deploy")
+
+        let archiveJson = """
+        {
+          "ok": true,
+          "archived": [
+            {
+              "id": "arch-2",
+              "name": "legacy-helper",
+              "original_path": "/Users/dev/project/.claude/skills/legacy-helper",
+              "archive_path": "/Users/dev/.lingonberry/archive/skills/legacy-helper-12345678",
+              "archived_at": "2026-12-02T10:01:00Z",
+              "sha256": "cafebabe",
+              "est_tokens": 600,
+              "bytes": 2400
+            }
+          ],
+          "skipped": [],
+          "report": \(String(data: checkJson, encoding: .utf8)!)
+        }
+        """.data(using: .utf8)!
+        let archived = try JSONDecoder().decode(ArchiveApplyResult.self, from: archiveJson)
+        XCTAssertTrue(archived.ok)
+        XCTAssertEqual(archived.archived.first?.name, "legacy-helper")
+
+        let restoreJson = """
+        {
+          "ok": true,
+          "restored": {
+            "id": "arch-1",
+            "name": "old-deploy",
+            "original_path": "/Users/dev/.claude/skills/old-deploy",
+            "archive_path": "/Users/dev/.lingonberry/archive/skills/old-deploy-a1b2c3d4",
+            "archived_at": "2026-12-01T12:00:00Z",
+            "sha256": "deadbeef",
+            "est_tokens": 500,
+            "bytes": 2000
+          },
+          "report": \(String(data: checkJson, encoding: .utf8)!)
+        }
+        """.data(using: .utf8)!
+        let restored = try JSONDecoder().decode(RestoreSkillResult.self, from: restoreJson)
+        XCTAssertTrue(restored.ok)
+        XCTAssertEqual(restored.restored.name, "old-deploy")
+    }
 }
-
-

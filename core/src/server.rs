@@ -4561,7 +4561,7 @@ async fn get_check(
 ) -> impl IntoResponse {
     let cfg = state.config.lock().unwrap().clone();
     let disc = state.discovery.lock().unwrap().clone();
-    let cwd_path = q.cwd.as_deref().map(PathBuf::from);
+    let cwd_path = q.cwd.as_deref().map(crate::library::expand_tilde);
     let report = run_check_audit(
         &cfg,
         &disc,
@@ -4587,7 +4587,7 @@ async fn post_check_archive(
     }
     let cfg = state.config.lock().unwrap().clone();
     let disc = state.discovery.lock().unwrap().clone();
-    let cwd_path = body.cwd.as_deref().map(PathBuf::from);
+    let cwd_path = body.cwd.as_deref().map(crate::library::expand_tilde);
     match archive_skills_to_cold_vault(&body.targets, &cfg, &disc, cwd_path.as_deref(), &state.store) {
         Ok(res) => Json(res).into_response(),
         Err(err) => (
@@ -4611,7 +4611,7 @@ async fn post_check_restore(
     }
     let cfg = state.config.lock().unwrap().clone();
     let disc = state.discovery.lock().unwrap().clone();
-    let cwd_path = body.cwd.as_deref().map(PathBuf::from);
+    let cwd_path = body.cwd.as_deref().map(crate::library::expand_tilde);
     match restore_archived_skill(&body.name, &cfg, &disc, cwd_path.as_deref(), &state.store) {
         Ok(res) => Json(res).into_response(),
         Err(err) => (

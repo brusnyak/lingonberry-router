@@ -1,5 +1,17 @@
 import React, { useState } from 'react';
-import { ArrowRight, Check, Copy, Download, Folder, Package, Terminal } from 'lucide-react';
+import {
+  ArrowRight,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  Folder,
+  Package,
+  Play,
+  RotateCcw,
+  ShieldCheck,
+  Terminal,
+} from 'lucide-react';
 
 type InstallMethod = 'dmg' | 'brew' | 'source';
 
@@ -8,9 +20,13 @@ interface MacDmgInstallerCardProps {
   compact?: boolean;
 }
 
+const REPO_URL = 'https://github.com/brusnyak/lingonberry-router';
 const DMG_DOWNLOAD_URL =
-  'https://github.com/lingonberry-router/lingonberry-router/releases/latest/download/Lingonberry-Router.dmg';
-const BREW_COMMAND = 'brew install --cask ./packaging/LingonberryBar.rb';
+  'https://github.com/brusnyak/lingonberry-router/releases/latest/download/Lingonberry-Router.dmg';
+const RELEASES_URL = 'https://github.com/brusnyak/lingonberry-router/releases';
+const XATTR_CLEAR_COMMAND =
+  'xattr -dr com.apple.quarantine "/Applications/Lingonberry Router.app"';
+const BREW_COMMAND = 'brew install --cask --no-quarantine ./packaging/LingonberryBar.rb';
 const LOCAL_DMG_COMMAND = './scripts/build_mac_app.sh --install --dmg';
 const SOURCE_INSTALL_COMMAND = './scripts/install_mac.sh';
 
@@ -21,12 +37,13 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
   const [method, setMethod] = useState<InstallMethod>('dmg');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [iconError, setIconError] = useState(false);
+  const [dragInstalled, setDragInstalled] = useState(false);
 
   const copyCommand = async (key: string, text: string, label: string) => {
     try {
       await navigator.clipboard.writeText(text);
     } catch {
-      // Fallback toast still surfaces the command cleanly.
+      // Clipboard fallback still surfaces confirmation toast cleanly.
     }
     setCopiedKey(key);
     onShowToast(label);
@@ -74,8 +91,10 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
         </div>
       </div>
 
-      <div className={`p-5 ${compact ? 'space-y-4' : 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-center p-6'}`}>
-        {/* Styled Finder Drag-to-Applications Stage */}
+      <div
+        className={`p-5 ${compact ? 'space-y-4' : 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-center p-6'}`}
+      >
+        {/* Interactive Finder Drag-to-Applications Stage */}
         <div
           className={`${
             compact ? '' : 'lg:col-span-5'
@@ -83,11 +102,31 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
         >
           <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
             <span>macOS 14+ · Apple Silicon &amp; Intel</span>
-            <span>Zero PATH Setup</span>
+            <button
+              type="button"
+              onClick={() => setDragInstalled((prev) => !prev)}
+              className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+            >
+              {dragInstalled ? (
+                <>
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Reset Preview</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3 h-3" />
+                  <span>Simulate Drag</span>
+                </>
+              )}
+            </button>
           </div>
 
-          <div className="py-4 flex items-center justify-center gap-5 sm:gap-7">
-            <div className="flex flex-col items-center gap-2 text-center">
+          <div className="py-4 flex items-center justify-center gap-5 sm:gap-7 select-none">
+            <div
+              className={`flex flex-col items-center gap-2 text-center transition-transform duration-300 ease-out motion-reduce:transition-none ${
+                dragInstalled ? 'translate-x-10 scale-90 opacity-60' : 'translate-x-0 scale-100 opacity-100'
+              }`}
+            >
               <div className="w-16 h-16 rounded-2xl bg-white dark:bg-[#141418] border border-zinc-200 dark:border-zinc-700 flex items-center justify-center shadow-xs">
                 {!iconError ? (
                   <img
@@ -107,13 +146,33 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
             </div>
 
             <div className="flex flex-col items-center gap-1 text-zinc-400 dark:text-zinc-500">
-              <ArrowRight className="w-5 h-5" />
-              <span className="font-mono text-[10px]">drag</span>
+              <ArrowRight
+                className={`w-5 h-5 transition-transform duration-300 motion-reduce:transition-none ${
+                  dragInstalled ? 'translate-x-1 text-emerald-500' : ''
+                }`}
+              />
+              <span className="font-mono text-[10px]">
+                {dragInstalled ? 'copied' : 'drag'}
+              </span>
             </div>
 
-            <div className="flex flex-col items-center gap-2 text-center">
-              <div className="w-16 h-16 rounded-2xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900/60 flex items-center justify-center">
-                <Folder className="w-8 h-8 text-indigo-600 dark:text-indigo-400" />
+            <div
+              className={`flex flex-col items-center gap-2 text-center transition-transform duration-300 motion-reduce:transition-none ${
+                dragInstalled ? 'scale-105' : 'scale-100'
+              }`}
+            >
+              <div
+                className={`w-16 h-16 rounded-2xl border flex items-center justify-center transition-colors duration-200 ${
+                  dragInstalled
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700'
+                    : 'bg-indigo-50/70 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-900/60'
+                }`}
+              >
+                {dragInstalled ? (
+                  <Check className="w-7 h-7 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <Folder className="w-8 h-8 text-indigo-600 dark:text-indigo-400" />
+                )}
               </div>
               <span className="font-mono text-[11px] font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
                 Applications
@@ -122,8 +181,12 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
           </div>
 
           <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 text-[11px] font-mono text-zinc-500 dark:text-zinc-400 flex flex-wrap items-center justify-between gap-2">
-            <span>Bundles SwiftUI bar + lingonberry-core</span>
-            <span>Auto-inits ~/.lingonberry</span>
+            <span>
+              {dragInstalled
+                ? 'Installed to /Applications · ~/.lingonberry ready'
+                : 'Bundles lingonberry + lingonberry-core'}
+            </span>
+            <span>Ad-hoc signed DMG</span>
           </div>
         </div>
 
@@ -133,17 +196,17 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
             <>
               <div className="space-y-1">
                 <h3 className="text-base font-semibold text-zinc-950 dark:text-white">
-                  Drag to Applications and open — no self-config required
+                  Drag to Applications — zero self-config required
                 </h3>
                 <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                  First launch automatically creates <code className="font-mono">~/.lingonberry</code>,
-                  generates a <code className="font-mono">0600</code> bearer token, and starts{' '}
-                  <code className="font-mono">lingonberry-core</code> cleanly inside the menu bar.
-                  Optional agent MCP &amp; hook wiring stays one click away in Setup.
+                  First launch initializes <code className="font-mono">~/.lingonberry</code>,
+                  generates a <code className="font-mono">0600</code> bearer token, and starts the
+                  menu bar daemon. Since builds are ad-hoc signed without an Apple Developer ID, run
+                  the quarantine clear command once after dragging.
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <a
                   href={DMG_DOWNLOAD_URL}
                   target="_blank"
@@ -154,25 +217,50 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
                   <Download className="w-3.5 h-3.5" />
                   <span>Download Lingonberry-Router.dmg</span>
                 </a>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void copyCommand('local-dmg', LOCAL_DMG_COMMAND, 'DMG build command copied')
-                  }
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#09090B] hover:bg-zinc-100 dark:hover:bg-zinc-900 text-xs font-mono text-zinc-800 dark:text-zinc-200 transition-colors whitespace-nowrap shrink-0"
+                <a
+                  href={RELEASES_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#09090B] hover:bg-zinc-100 dark:hover:bg-zinc-900 text-xs font-mono text-zinc-700 dark:text-zinc-300 transition-colors whitespace-nowrap shrink-0"
                 >
-                  {copiedKey === 'local-dmg' ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5 text-zinc-400" />
-                  )}
-                  <span>Copy Local .dmg Builder</span>
-                </button>
+                  <span>Releases &amp; Checksums</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+                <a
+                  href={REPO_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-xs font-mono text-zinc-500 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white px-2 py-2 whitespace-nowrap shrink-0"
+                >
+                  brusnyak/lingonberry-router
+                </a>
               </div>
 
               <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 font-mono text-[11px]">
-                <code className="text-zinc-700 dark:text-zinc-300 truncate">{LOCAL_DMG_COMMAND}</code>
-                <span className="text-zinc-400 shrink-0">dist/Lingonberry-Router.dmg</span>
+                <div className="flex items-center gap-2 truncate">
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <code className="text-zinc-700 dark:text-zinc-300 truncate">
+                    {XATTR_CLEAR_COMMAND}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyCommand(
+                      'xattr',
+                      XATTR_CLEAR_COMMAND,
+                      'Gatekeeper xattr clear command copied'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 shrink-0"
+                >
+                  {copiedKey === 'xattr' ? (
+                    <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  <span>Copy Fix</span>
+                </button>
               </div>
             </>
           )}
@@ -181,24 +269,30 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
             <>
               <div className="space-y-1">
                 <h3 className="text-base font-semibold text-zinc-950 dark:text-white">
-                  Install app + bundled CLI via Homebrew Cask
+                  Install app + CLI aliases via Homebrew Cask (--no-quarantine)
                 </h3>
                 <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
                   Installs <code className="font-mono">/Applications/Lingonberry Router.app</code>{' '}
-                  and exposes <code className="font-mono">lingonberry-core</code> on PATH with clean
-                  uninstall (<code className="font-mono">brew uninstall --zap</code>).
+                  and links both <code className="font-mono">lingonberry</code> and{' '}
+                  <code className="font-mono">lingonberry-core</code> on PATH while skipping
+                  macOS quarantine prompts for ad-hoc signed releases.
                 </p>
               </div>
               <div className="p-3 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 font-mono text-xs">
                 <code className="text-zinc-800 dark:text-zinc-200 truncate">{BREW_COMMAND}</code>
                 <button
                   type="button"
-                  onClick={() => void copyCommand('brew', BREW_COMMAND, 'Homebrew Cask command copied')}
+                  onClick={() =>
+                    void copyCommand('brew', BREW_COMMAND, 'Homebrew --no-quarantine command copied')
+                  }
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 shrink-0"
                 >
                   {copiedKey === 'brew' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                   <span>Copy</span>
                 </button>
+              </div>
+              <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                Clean removal later: <code>brew uninstall --cask --zap lingonberry-bar</code>
               </div>
             </>
           )}
@@ -207,30 +301,62 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
             <>
               <div className="space-y-1">
                 <h3 className="text-base font-semibold text-zinc-950 dark:text-white">
-                  One-command standalone build from repo
+                  Build &amp; package locally from source
                 </h3>
                 <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
                   Runs <code className="font-mono">cargo test --locked</code>, compiles{' '}
-                  <code className="font-mono">lingonberry-core</code> + SwiftUI bar, installs{' '}
-                  <code className="font-mono">/Applications/Lingonberry Router.app</code>, and initializes
-                  ~/.lingonberry without altering Claude/Codex configs unless you choose Setup.
+                  <code className="font-mono">lingonberry-core</code> + SwiftUI bar, builds{' '}
+                  <code className="font-mono">dist/Lingonberry-Router.dmg</code>, and links{' '}
+                  <code className="font-mono">lingonberry</code> for terminal pre-flight checks.
                 </p>
               </div>
-              <div className="p-3 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 font-mono text-xs">
-                <div className="flex items-center gap-2 truncate">
-                  <Terminal className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                  <code className="text-zinc-800 dark:text-zinc-200 truncate">{SOURCE_INSTALL_COMMAND}</code>
+              <div className="space-y-2">
+                <div className="p-3 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 font-mono text-xs">
+                  <div className="flex items-center gap-2 truncate">
+                    <Terminal className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                    <code className="text-zinc-800 dark:text-zinc-200 truncate">
+                      {LOCAL_DMG_COMMAND}
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyCommand('local-dmg', LOCAL_DMG_COMMAND, 'Local DMG builder copied')
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 shrink-0"
+                  >
+                    {copiedKey === 'local-dmg' ? (
+                      <Check className="w-3 h-3" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>Copy</span>
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void copyCommand('source', SOURCE_INSTALL_COMMAND, 'Source install script copied')
-                  }
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 shrink-0"
-                >
-                  {copiedKey === 'source' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  <span>Copy</span>
-                </button>
+
+                <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 font-mono text-[11px]">
+                  <code className="text-zinc-700 dark:text-zinc-300 truncate">
+                    {SOURCE_INSTALL_COMMAND}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyCommand(
+                        'source',
+                        SOURCE_INSTALL_COMMAND,
+                        'Source install script copied'
+                      )
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 shrink-0"
+                  >
+                    {copiedKey === 'source' ? (
+                      <Check className="w-3 h-3" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                    <span>Copy CLI Install</span>
+                  </button>
+                </div>
               </div>
             </>
           )}

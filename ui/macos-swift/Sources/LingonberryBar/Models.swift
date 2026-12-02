@@ -1107,5 +1107,95 @@ struct BriefResponse: Codable {
     let past_failures: [BriefFailureHint]
 }
 
+// MARK: - Context Check & Cold Archive (GET /api/check, POST /api/check/archive, POST /api/check/restore)
+
+struct AlwaysLoadedFile: Codable, Identifiable {
+    let name: String
+    let path: String
+    let bytes: Int
+    let est_tokens: Int
+    let scope: String
+    let bloated: Bool
+
+    var id: String { path }
+}
+
+struct SkillUsageStat: Codable, Identifiable {
+    let id: String
+    let name: String
+    let kind: String
+    let source_kind: String
+    let skill_path: String
+    let est_tokens: Int
+    let bytes: Int
+    let suggested_count: Int
+    let read_count: Int
+    let last_used_at: Double?
+    let days_since_use: UInt64?
+    let status: String
+}
+
+struct CheckFinding: Codable, Identifiable {
+    let kind: String
+    let severity: String
+    let name: String
+    let path: String
+    let bytes: Int
+    let est_tokens: Int
+    let days_unused: UInt64?
+    let reason: String
+    let suggested_action: String
+
+    var id: String { "\(kind)::\(name)::\(path)" }
+}
+
+struct ArchivedSkillRecord: Codable, Identifiable {
+    let id: String
+    let name: String
+    let original_path: String
+    let archive_path: String
+    let archived_at: String
+    let sha256: String
+    let est_tokens: Int
+    let bytes: Int
+}
+
+struct CheckSummary: Codable {
+    let always_loaded_bytes: Int
+    let always_loaded_tokens: Int
+    let active_skills_count: Int
+    let cold_archive_count: Int
+    let stale_count: Int
+    let oversized_count: Int
+    let duplicate_count: Int
+    let reclaimable_bytes: Int
+    let reclaimable_tokens: Int
+}
+
+struct CheckReport: Codable {
+    let scanned_path: String
+    let generated_at: String
+    let summary: CheckSummary
+    let always_loaded_files: [AlwaysLoadedFile]
+    let findings: [CheckFinding]
+    let skill_stats: [SkillUsageStat]
+    let archived: [ArchivedSkillRecord]
+    let suggested_commands: [String]
+    let brief: BriefResponse?
+}
+
+struct ArchiveApplyResult: Codable {
+    let ok: Bool
+    let archived: [ArchivedSkillRecord]
+    let skipped: [String]
+    let report: CheckReport
+}
+
+struct RestoreSkillResult: Codable {
+    let ok: Bool
+    let restored: ArchivedSkillRecord
+    let report: CheckReport
+}
+
 
 

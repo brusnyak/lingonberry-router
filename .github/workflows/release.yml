@@ -1,0 +1,80 @@
+name: Release macOS DMG
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0)'
+        required: false
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: Build & Publish Lingonberry-Router.dmg
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Run Rust core tests
+        working-directory: core
+        run: cargo test --locked
+
+      - name: Build Rust release binary (lingonberry-core)
+        working-directory: core
+        run: cargo build --release --locked
+
+      - name: Run SwiftUI tests
+        run: swift test --package-path ui/macos-swift
+
+      - name: Package Lingonberry Router.app and Lingonberry-Router.dmg
+        env:
+          CODESIGN_IDENTITY: '-'
+        run: ./scripts/build_mac_app.sh --dmg --skip-core
+
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: shasum -a 256 Lingonberry-Router.dmg > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Upload DMG & checksums to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Lingonberry Router ${{ inputs.tag || github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            dist/Lingonberry-Router.dmg
+            dist/SHA256SUMS.txt
+          body: |
+            ## Lingonberry Router for macOS (Apple Silicon & Intel)
+
+            Self-contained **Lingonberry Router.app** bundling the SwiftUI menu bar supervisor, `lingonberry-core`, and the `lingonberry` CLI alias (including `lingonberry check` context hygiene + `< 1.5 KB` brief).
+
+            ### Ad-hoc Code Signing Note (No Apple Developer ID Required)
+            This build is ad-hoc signed (`codesign -s -`). Install cleanly without Gatekeeper quarantine prompts using **either** method:
+
+            **Option 1 — Homebrew Cask (`--no-quarantine`)**:
+            ```sh
+            brew install --cask --no-quarantine ./packaging/LingonberryBar.rb
+            ```
+
+            **Option 2 — Direct `.dmg` Drag-and-Drop**:
+            1. Download `Lingonberry-Router.dmg`, open it, and drag **Lingonberry Router.app** to **Applications**.
+            2. Clear the macOS download quarantine attribute once before opening:
+               ```sh
+               xattr -dr com.apple.quarantine "/Applications/Lingonberry Router.app"
+               open "/Applications/Lingonberry Router.app"
+               ```

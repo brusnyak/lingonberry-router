@@ -86,16 +86,6 @@ export default function App() {
   });
   const [busy, setBusy] = useState(false);
 
-  const [dispatchOpen, setDispatchOpen] = useState(false);
-  const [dispatchPrompt, setDispatchPrompt] = useState(
-    'Audit core/src/sandbox.rs SBPL deny rules and verify cargo test'
-  );
-  const [dispatchSandbox, setDispatchSandbox] = useState<'seatbelt' | 'docker'>('seatbelt');
-  const [dispatchGlobs, setDispatchGlobs] = useState('core/src/sandbox.rs');
-  const [dispatchFault, setDispatchFault] = useState<
-    'none' | '429' | 'truncated' | 'gate-escalate'
-  >('none');
-
   const [telemetryOpen, setTelemetryOpen] = useState(false);
   const [telemetryQuery, setTelemetryQuery] = useState('');
   const [archOpen, setArchOpen] = useState(false);
@@ -135,7 +125,6 @@ export default function App() {
         setTelemetryOpen((o) => !o);
       }
       if (e.key === 'Escape') {
-        setDispatchOpen(false);
         setTelemetryOpen(false);
         setArchOpen(false);
         setInstallOpen(false);
@@ -229,13 +218,27 @@ export default function App() {
 
   const navItems: Array<{ id: PageTab; label: string }> = [
     { id: 'overview', label: 'Overview' },
-    { id: 'setup', label: 'Setup' },
+    { id: 'setup', label: 'Setup & Check' },
     { id: 'menubar', label: 'Menu Bar' },
-    { id: 'swarm', label: 'Swarm' },
-    { id: 'specs', label: 'Specs' },
+    { id: 'docs', label: 'CLI Docs' },
   ];
 
   const quickRoutes = [
+    {
+      path: 'GET /api/check',
+      target: 'bloat audit · unused/duplicate skills · brief',
+      meta: 'Pre-flight check',
+    },
+    {
+      path: 'POST /api/check/archive',
+      target: '~/.lingonberry/archive/skills/',
+      meta: 'Cold-vault archive',
+    },
+    {
+      path: 'POST /api/check/restore',
+      target: 'reversible restore to original path',
+      meta: '100% Undo',
+    },
     {
       path: 'GET /api/snapshot',
       target: `${snap.workers_live.length} live · ${snap.specs?.length ?? 0} specs`,
@@ -247,29 +250,9 @@ export default function App() {
       meta: 'RAM / Disk',
     },
     {
-      path: 'GET /api/swarm',
-      target: `${snap.swarm?.active_leases.length ?? 0} leases · ${snap.swarm?.merge_queue.length ?? 0} merges`,
-      meta: 'Worktree Mutex',
-    },
-    {
-      path: 'GET /api/channels',
-      target: `${(snap.gateway?.channels ?? []).filter((c) => c.enabled).length} connected`,
-      meta: 'Telegram / Slack / MCP',
-    },
-    {
-      path: 'POST /api/graphs',
-      target: `${snap.graphs?.length ?? 0} DAGs · ${(snap.graph_executions ?? []).filter((e) => e.status === 'waiting_human').length} paused`,
-      meta: 'GraphBuilder + Checkpoints',
-    },
-    {
       path: 'POST /api/rpm/check',
       target: `${state.rpmCheck?.headroom ?? 0}/${state.rpmCheck?.rpm_limit ?? 0} RPM · next ${state.rpmCheck?.recommended_key ?? 'cooldown'}`,
       meta: 'LRU Key Pool Guard',
-    },
-    {
-      path: 'GET /api/events',
-      target: `${snap.dispatch_events?.length ?? 0} trace events`,
-      meta: 'Dispatch Edge Stream',
     },
   ].filter(
     (r) =>
@@ -283,7 +266,7 @@ export default function App() {
       {/* STRICT 3-ZONE TOP BAR CONTRACT */}
       <header className="sticky top-0 z-40 border-b border-zinc-200 dark:border-zinc-800/80 bg-white/90 dark:bg-[#09090B]/90 backdrop-blur-md">
         <div className="max-w-6xl mx-auto px-5 md:px-8 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-element clean wordmark */}
+          {/* Zone 1: Wordmark */}
           <button
             type="button"
             onClick={() => navigateTab('overview')}
@@ -292,13 +275,15 @@ export default function App() {
             Lingonberry
           </button>
 
-          {/* Zone 2: 5 concise single-line text nav links */}
+          {/* Zone 2: Focused single-line nav links */}
           <nav
             aria-label="Primary navigation"
             className="hidden md:flex items-center gap-7 text-[13px] font-medium"
           >
             {navItems.map((item) => {
-              const active = tab === item.id;
+              const active =
+                tab === item.id ||
+                (item.id === 'menubar' && (tab === 'swarm' || tab === 'specs'));
               return (
                 <button
                   key={item.id}
@@ -316,14 +301,15 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: 1 Monochrome Primary CTA */}
+          {/* Zone 3: Single Primary Monochrome CTA */}
           <div className="flex items-center shrink-0">
             <button
               type="button"
-              onClick={() => setDispatchOpen(true)}
-              className="px-4 py-2 rounded-lg bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              onClick={() => setInstallOpen(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
             >
-              Dispatch Run
+              <Download className="w-3.5 h-3.5" />
+              <span>Download .dmg</span>
             </button>
           </div>
         </div>
@@ -392,15 +378,31 @@ export default function App() {
                   macOS Menu Bar: Simulator &amp; Mockups
                 </h1>
               </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void runAction(() => triggerRescan())}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#111114] text-xs font-mono hover:bg-zinc-50 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
-                <span>Rescan Host &amp; Keys</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => navigateTab('swarm')}
+                  className="px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#111114] text-xs font-mono hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                >
+                  Swarm &amp; DAG
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateTab('specs')}
+                  className="px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#111114] text-xs font-mono hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                >
+                  Specs &amp; Channels
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void runAction(() => triggerRescan())}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-[#111114] text-xs font-mono hover:bg-zinc-50 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+                  <span>Rescan Host &amp; Keys</span>
+                </button>
+              </div>
             </div>
 
             <MenuBarGiga
@@ -492,7 +494,7 @@ export default function App() {
         {tab === 'docs' && <DocsCliPage onShowToast={showToast} />}
       </main>
 
-      {/* CLEAN FOOTER WITH THEME SWITCHER & ACTIONS */}
+      {/* CLEAN FOOTER WITH THEME SWITCHER & REPO LINK */}
       <footer className="border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] py-7">
         <div className="max-w-6xl mx-auto px-5 md:px-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-500 dark:text-zinc-400">
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2 font-mono">
@@ -519,7 +521,7 @@ export default function App() {
               CLI &amp; API
             </button>
             <a
-              href="https://github.com/lingonberry-router/lingonberry-router"
+              href="https://github.com/brusnyak/lingonberry-router"
               target="_blank"
               rel="noreferrer"
               className="hover:text-zinc-950 dark:hover:text-white"
@@ -555,133 +557,7 @@ export default function App() {
         </div>
       </footer>
 
-      {/* MODAL 1: DISPATCH RUN */}
-      {dispatchOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Dispatch Worker Run"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-        >
-          <div
-            className="absolute inset-0 bg-zinc-950/60 backdrop-blur-xs"
-            onClick={() => setDispatchOpen(false)}
-          />
-          <div className="relative w-full max-w-lg rounded-xl bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 shadow-2xl p-6 z-10 space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-zinc-200 dark:border-zinc-800">
-              <h3 className="text-sm font-semibold text-zinc-950 dark:text-white">
-                Dispatch Sandboxed Worker Run
-              </h3>
-              <button
-                type="button"
-                onClick={() => setDispatchOpen(false)}
-                className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="space-y-3.5 text-xs">
-              <div>
-                <label className="block font-mono text-zinc-500 dark:text-zinc-400 mb-1.5">
-                  Prompt
-                </label>
-                <textarea
-                  rows={3}
-                  value={dispatchPrompt}
-                  onChange={(e) => setDispatchPrompt(e.target.value)}
-                  className="w-full p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#09090B] font-mono text-zinc-950 dark:text-white"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-mono text-zinc-500 dark:text-zinc-400 mb-1.5">
-                    Sandbox Tier
-                  </label>
-                  <select
-                    value={dispatchSandbox}
-                    onChange={(e) => setDispatchSandbox(e.target.value as 'seatbelt' | 'docker')}
-                    className="w-full h-9 px-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#09090B] font-mono"
-                  >
-                    <option value="seatbelt">Seatbelt (sandbox-exec)</option>
-                    <option value="docker">Docker (cap-drop)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-mono text-zinc-500 dark:text-zinc-400 mb-1.5">
-                    Execution Outcome
-                  </label>
-                  <select
-                    value={dispatchFault}
-                    onChange={(e) =>
-                      setDispatchFault(
-                        e.target.value as 'none' | '429' | 'truncated' | 'gate-escalate'
-                      )
-                    }
-                    className="w-full h-9 px-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#09090B] font-mono"
-                  >
-                    <option value="none">Clean Free-Pool Pass</option>
-                    <option value="gate-escalate">Gate Fail → Escalate Claude</option>
-                    <option value="429">429 Burst → Sibling Failover</option>
-                    <option value="truncated">Truncated → Sibling Retry</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-mono text-zinc-500 dark:text-zinc-400 mb-1.5">
-                  PathLease Globs
-                </label>
-                <input
-                  type="text"
-                  value={dispatchGlobs}
-                  onChange={(e) => setDispatchGlobs(e.target.value)}
-                  className="w-full h-9 px-2.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-[#09090B] font-mono"
-                />
-              </div>
-            </div>
-
-            <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setDispatchOpen(false)}
-                className="px-3.5 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-medium"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={busy || !dispatchPrompt.trim()}
-                onClick={() => {
-                  const globs = dispatchGlobs
-                    .split(',')
-                    .map((g) => g.trim())
-                    .filter(Boolean);
-                  void runAction(() =>
-                    dispatchTestRun({
-                      prompt: dispatchPrompt.trim(),
-                      caller: 'web:dispatch',
-                      worktree: true,
-                      sandbox_tier: dispatchSandbox,
-                      path_globs: globs.length > 0 ? globs : ['core/src/**'],
-                      simulate_fault: dispatchFault,
-                      live_api: false,
-                    })
-                  );
-                  setDispatchOpen(false);
-                  showToast(`Dispatched under ${dispatchSandbox}`);
-                }}
-                className="px-4 py-2 rounded-lg bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs font-semibold"
-              >
-                Start Worker
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL 2: TELEMETRY INSPECTOR (⌘K) */}
+      {/* MODAL 1: TELEMETRY INSPECTOR (⌘K) */}
       {telemetryOpen && (
         <div
           role="dialog"
@@ -716,7 +592,7 @@ export default function App() {
                 type="text"
                 value={telemetryQuery}
                 onChange={(e) => setTelemetryQuery(e.target.value)}
-                placeholder="Filter routes, watchdog, swarm leases, or channels…"
+                placeholder="Filter /api/check, watchdog, or snapshot routes…"
                 className="w-full h-9 bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-700 rounded-lg pl-9 pr-4 font-mono text-xs"
               />
             </div>
@@ -757,7 +633,7 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL 3: ARCHITECTURE SPEC */}
+      {/* MODAL 2: ARCHITECTURE SPEC */}
       {archOpen && (
         <div
           role="dialog"
@@ -789,9 +665,9 @@ export default function App() {
             <div className="flex items-center gap-2 border-b border-zinc-200 dark:border-zinc-800 pb-2.5 font-mono text-xs">
               {(
                 [
-                  { id: 'brain', label: '1. Semantic Brain' },
+                  { id: 'brain', label: '1. Pre-Flight & Brief' },
                   { id: 'isolation', label: '2. Seatbelt & Docker' },
-                  { id: 'specs', label: '3. Kiro Specs & Channels' },
+                  { id: 'specs', label: '3. Cold Vault & Specs' },
                 ] as const
               ).map((t) => (
                 <button
@@ -812,11 +688,10 @@ export default function App() {
             <div className="text-[13px] text-zinc-700 dark:text-zinc-300 leading-relaxed space-y-2 min-h-[110px]">
               {archTab === 'brain' && (
                 <p>
-                  Requests run through a zero-API-cost 2-stage pipeline: structural complexity
-                  tiering followed by BM25 matching across global and mini-harness{' '}
-                  <code>SKILL.md</code> files. Runs start on <code>pi-rust</code> + free pools
-                  (Kilo, OpenCode, NIM, Groq, Gemini) and auto-escalate to Claude or Codex only on
-                  gate failure within budget and 5h burst caps.
+                  Agents start with <code>lingonberry check . "&lt;task&gt;"</code> or the{' '}
+                  <code>lb_brief</code> MCP call. Structural tiering + SQLite FTS5 surfaces at most
+                  three matched skills in under 1.5 KB (or abstains cleanly at 0 B on casual chat)
+                  while routing execution free-first before escalating on gate failure.
                 </p>
               )}
               {archTab === 'isolation' && (
@@ -824,18 +699,16 @@ export default function App() {
                   Every mutating HTTP route enforces bearer auth from{' '}
                   <code>~/.lingonberry/api.token</code>. Local workers run inside dynamic macOS
                   Seatbelt (<code>sandbox-exec</code>) confining writes to git worktrees and denying{' '}
-                  <code>~/.ssh</code>, Keychains, and <code>.env</code>. Heavy/overnight specs run
-                  in read-only capability-dropped Docker containers while the Watchdog monitors RAM,
-                  APFS free disk, and RPM limits.
+                  <code>~/.ssh</code>, Keychains, and <code>.env</code>. Heavy specs run in
+                  capability-dropped Docker containers.
                 </p>
               )}
               {archTab === 'specs' && (
                 <p>
-                  Overnight runs execute strictly from owner-signed SHA-256 Kiro specs verified with
-                  deterministic <code>git diff --name-only</code> path checks. Outbound-only
-                  Telegram, Slack Socket Mode, Discord Gateway, and MCP adapters share one SQLite
-                  session store and <code>~/.lingonberry/memory/MEMORY.md</code> without public web
-                  hosting.
+                  Approved unbloat runs move stale or duplicate skills into{' '}
+                  <code>~/.lingonberry/archive/skills/</code> instead of deleting them—still indexed
+                  in SQLite FTS5 for lazy recall and 100% restorable via{' '}
+                  <code>lingonberry check --restore &lt;name&gt;</code>.
                 </p>
               )}
             </div>
@@ -843,7 +716,7 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL 4: MACOS DMG INSTALLER */}
+      {/* MODAL 3: MACOS DMG INSTALLER */}
       {installOpen && (
         <div
           role="dialog"

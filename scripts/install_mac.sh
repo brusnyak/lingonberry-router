@@ -63,10 +63,12 @@ fi
 
 if [[ -w /usr/local/bin ]]; then
   ln -sf "$BUNDLED_CORE" /usr/local/bin/lingonberry-core
-  echo "Linked /usr/local/bin/lingonberry-core"
+  ln -sf "$BUNDLED_CORE" /usr/local/bin/lingonberry
+  echo "Linked /usr/local/bin/lingonberry and lingonberry-core"
 elif [[ -d "$HOME/.local/bin" && -w "$HOME/.local/bin" ]]; then
   ln -sf "$BUNDLED_CORE" "$HOME/.local/bin/lingonberry-core"
-  echo "Linked $HOME/.local/bin/lingonberry-core"
+  ln -sf "$BUNDLED_CORE" "$HOME/.local/bin/lingonberry"
+  echo "Linked $HOME/.local/bin/lingonberry and lingonberry-core"
 fi
 
 echo "==> 4/4 Launching Lingonberry Router.app..."
@@ -74,4 +76,5 @@ open "/Applications/Lingonberry Router.app"
 
 echo ""
 echo "Installed /Applications/Lingonberry Router.app."
+echo "Run pre-flight context audit in any repo: lingonberry check ."
 echo "Add keys or configure agent MCP/hook wiring anytime from the menu bar -> Setup."

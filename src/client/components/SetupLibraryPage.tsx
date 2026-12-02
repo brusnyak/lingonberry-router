@@ -1,28 +1,34 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Archive,
   Check,
   FolderLock,
   Layers,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Trash2,
   Wrench,
 } from 'lucide-react';
 import {
+  archiveSkillsToVault,
+  fetchCheckReport,
   fetchDoctor,
   fetchPrompts,
   getDefaultSkillVaults,
   readSkill,
   reindexSkills,
   renderPrompt,
+  restoreArchivedSkill,
   runHygieneSweep,
   searchSkills,
   updateSkillVaults,
   type RouterRuntimeState,
 } from '../lib/routerClient';
 import type {
+  CheckReport,
   DoctorReport,
   HygieneReport,
   PromptTemplate,
@@ -71,10 +77,12 @@ export const SetupLibraryPage: React.FC<SetupLibraryPageProps> = ({
   const readiness = snap.readiness;
   const trustedWorkspaces = snap.trusted_workspaces ?? [];
 
-  // Doctor & Hygiene state
+  // Doctor, Context Bloat Check & Hygiene state
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [doctorCwd, setDoctorCwd] = useState('~/Code/my-project');
   const [doctorLoading, setDoctorLoading] = useState(false);
+  const [checkReport, setCheckReport] = useState<CheckReport | null>(null);
+  const [checkBusy, setCheckBusy] = useState(false);
   const [hygieneReport, setHygieneReport] = useState<HygieneReport | null>(null);
   const [hygieneBusy, setHygieneBusy] = useState(false);
 
@@ -139,10 +147,23 @@ export const SetupLibraryPage: React.FC<SetupLibraryPageProps> = ({
     }
   }, []);
 
+  const runContextCheck = useCallback(async (cwd?: string) => {
+    setCheckBusy(true);
+    try {
+      const report = await fetchCheckReport(cwd?.trim() || '.', undefined, 30);
+      setCheckReport(report);
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Context check failed');
+    } finally {
+      setCheckBusy(false);
+    }
+  }, [onShowToast]);
+
   useEffect(() => {
     void runDoctorCheck(doctorCwd);
+    void runContextCheck(doctorCwd);
     void runSkillQuery('');
-  }, [runDoctorCheck, runSkillQuery, doctorCwd]);
+  }, [runDoctorCheck, runContextCheck, runSkillQuery, doctorCwd]);
 
   useEffect(() => {
     void refreshPromptsList(promptCategory, promptSearch);
@@ -217,6 +238,33 @@ export const SetupLibraryPage: React.FC<SetupLibraryPageProps> = ({
       onShowToast(err instanceof Error ? err.message : 'Hygiene run failed');
     } finally {
       setHygieneBusy(false);
+    }
+  };
+
+  const handleArchiveSkills = async (names: string[]) => {
+    if (names.length === 0) return;
+    setCheckBusy(true);
+    try {
+      const res = await archiveSkillsToVault(names, doctorCwd || '.');
+      setCheckReport(res.report);
+      onShowToast(`Archived ${res.archived.length} skill(s) to ~/.lingonberry/archive/skills/`);
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Archive failed');
+    } finally {
+      setCheckBusy(false);
+    }
+  };
+
+  const handleRestoreArchived = async (name: string) => {
+    setCheckBusy(true);
+    try {
+      const res = await restoreArchivedSkill(name, doctorCwd || '.');
+      setCheckReport(res.report);
+      onShowToast(`Restored ${res.restored.name} back to ${res.restored.original_path}`);
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Restore failed');
+    } finally {
+      setCheckBusy(false);
     }
   };
 
@@ -308,6 +356,138 @@ export const SetupLibraryPage: React.FC<SetupLibraryPageProps> = ({
               {(readiness?.mcp_configured_agents ?? []).join(' · ') || 'none wired yet'}
             </div>
           </div>
+        </div>
+
+        {/* Context Bloat Audit & Cold Archive Vault (lingonberry check) */}
+        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] divide-y divide-zinc-200 dark:divide-zinc-800">
+          <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <Archive className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">
+                  Pre-Flight Context Audit &amp; Cold Archive Vault (lingonberry check)
+                </h2>
+              </div>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                Detects bloated AGENTS/CLAUDE instructions, unused/duplicate skills, and moves approved stale items into{' '}
+                <code className="font-mono">~/.lingonberry/archive/skills/</code> without deleting them.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={checkBusy}
+                onClick={() => void runContextCheck(doctorCwd)}
+                className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-mono hover:bg-zinc-50 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
+              >
+                {checkBusy ? 'Scanning…' : 'Scan Bloat'}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  checkBusy ||
+                  !checkReport ||
+                  checkReport.findings.filter((f) => f.kind !== 'bloated_config').length === 0
+                }
+                onClick={() =>
+                  void handleArchiveSkills(
+                    (checkReport?.findings ?? [])
+                      .filter((f) => f.kind !== 'bloated_config')
+                      .map((f) => f.name)
+                  )
+                }
+                className="px-3.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs font-semibold disabled:opacity-40 whitespace-nowrap shrink-0"
+              >
+                Archive All Flagged
+              </button>
+            </div>
+          </div>
+
+          {checkReport && (
+            <div className="p-4 grid lg:grid-cols-12 gap-5 items-start">
+              <div className="lg:col-span-7 space-y-2.5">
+                <div className="text-xs font-mono text-zinc-500 dark:text-zinc-400 tabular-nums">
+                  Always-loaded ~{checkReport.summary.always_loaded_tokens} tok · Reclaimable ~
+                  {checkReport.summary.reclaimable_tokens} tok · {checkReport.findings.length}{' '}
+                  finding(s)
+                </div>
+
+                {checkReport.findings.length === 0 ? (
+                  <div className="p-3.5 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 text-xs font-mono text-emerald-700 dark:text-emerald-400">
+                    Clean — no stale, duplicate, or oversized skills flagged for this workspace.
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-200 dark:divide-zinc-800">
+                    {checkReport.findings.map((finding) => (
+                      <div
+                        key={`${finding.kind}-${finding.name}`}
+                        className="p-3 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-mono font-semibold text-zinc-950 dark:text-white truncate">
+                            {finding.name}{' '}
+                            <span className="font-normal text-zinc-500">
+                              · {finding.kind} · ~{finding.est_tokens} tok
+                            </span>
+                          </div>
+                          <div className="text-zinc-600 dark:text-zinc-400">{finding.reason}</div>
+                        </div>
+                        {finding.kind !== 'bloated_config' && (
+                          <button
+                            type="button"
+                            disabled={checkBusy}
+                            onClick={() => void handleArchiveSkills([finding.name])}
+                            className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 font-mono hover:bg-zinc-50 dark:hover:bg-zinc-800 shrink-0"
+                          >
+                            Archive
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-5 space-y-2.5">
+                <div className="text-xs font-mono text-zinc-500 dark:text-zinc-400 tabular-nums">
+                  Cold Archive Vault ({checkReport.archived.length} stored)
+                </div>
+                <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] divide-y divide-zinc-200 dark:divide-zinc-800">
+                  {checkReport.archived.length === 0 ? (
+                    <div className="p-3.5 text-xs font-mono text-zinc-500">
+                      Nothing archived yet.
+                    </div>
+                  ) : (
+                    checkReport.archived.map((item) => (
+                      <div
+                        key={item.id}
+                        className="p-3 flex items-center justify-between gap-2 text-xs font-mono"
+                      >
+                        <div className="min-w-0 truncate">
+                          <div className="font-semibold text-zinc-950 dark:text-white truncate">
+                            {item.name}
+                          </div>
+                          <div className="text-[11px] text-zinc-500 truncate">
+                            ~{item.est_tokens} tok · {item.original_path}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={checkBusy}
+                          onClick={() => void handleRestoreArchived(item.name)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 hover:bg-zinc-100 dark:hover:bg-zinc-700 shrink-0"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Restore</span>
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Native MCP Wiring & Hygiene Controls */}

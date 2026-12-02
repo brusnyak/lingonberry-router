@@ -811,6 +811,117 @@ struct SetupPanelView: View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
+                    Text("Context Hygiene & Unbloat (lingonberry check)")
+                        .font(mono(11, .semibold))
+                        .foregroundStyle(theme.textMuted)
+                    Spacer()
+                    Button("Scan Now") {
+                        Task { await store.loadCheckReport() }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .medium))
+                    .foregroundStyle(theme.text)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(theme.card2)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .disabled(store.isBusyAction)
+
+                    if let chk = store.checkReport {
+                        let archivable = chk.findings
+                            .filter { $0.kind == "stale_unused" || $0.kind == "duplicate_trigger" }
+                            .map { $0.name }
+                        if !archivable.isEmpty {
+                            Button("Archive \(archivable.count) Stale/Dup") {
+                                Task { await store.archiveStaleSkills(archivable) }
+                            }
+                            .buttonStyle(.plain)
+                            .font(mono(9.5, .semibold))
+                            .foregroundStyle(theme.card)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(theme.warn)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                            .disabled(store.isBusyAction)
+                        }
+                    }
+                }
+
+                if let chk = store.checkReport {
+                    HStack(spacing: 14) {
+                        statusPill("Always-Loaded", "\(chk.summary.always_loaded_bytes) B", chk.summary.always_loaded_bytes > 4096 ? theme.warn : theme.ok)
+                        statusPill("Active", "\(chk.summary.active_skills_count)", theme.text)
+                        statusPill("Stale / Dup", "\(chk.summary.stale_count + chk.summary.duplicate_count)", (chk.summary.stale_count + chk.summary.duplicate_count) > 0 ? theme.warn : theme.ok)
+                        statusPill("Cold Archive", "\(chk.summary.cold_archive_count)", theme.accent)
+                        statusPill("Reclaimable", "~\(chk.summary.reclaimable_tokens) tok", theme.textMuted)
+                    }
+
+                    ForEach(chk.findings.prefix(5)) { finding in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("[\(finding.kind)] \(finding.name)")
+                                    .font(mono(9.5, .semibold))
+                                    .foregroundStyle(theme.text)
+                                Text(finding.reason)
+                                    .font(mono(8.5))
+                                    .foregroundStyle(theme.textDim)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if finding.kind == "stale_unused" || finding.kind == "duplicate_trigger" {
+                                Button("Archive") {
+                                    Task { await store.archiveStaleSkills([finding.name]) }
+                                }
+                                .buttonStyle(.plain)
+                                .font(mono(9, .semibold))
+                                .foregroundStyle(theme.card)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(theme.accent)
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                .disabled(store.isBusyAction)
+                            }
+                        }
+                        .padding(6)
+                        .background(theme.card2)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+
+                    if !chk.archived.isEmpty {
+                        ForEach(chk.archived.prefix(4)) { rec in
+                            HStack(spacing: 8) {
+                                Text("Archived: \(rec.name) (~\(rec.est_tokens) tok)")
+                                    .font(mono(9.5))
+                                    .foregroundStyle(theme.textMuted)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button("Restore") {
+                                    Task { await store.restoreArchivedSkill(rec.name) }
+                                }
+                                .buttonStyle(.plain)
+                                .font(mono(9, .medium))
+                                .foregroundStyle(theme.ok)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(theme.card2)
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                                .disabled(store.isBusyAction)
+                            }
+                        }
+                    }
+                } else {
+                    Text("Click Scan Now to audit always-loaded prompts, duplicate skills, and zero-read items.")
+                        .font(mono(9.5))
+                        .foregroundStyle(theme.textDim)
+                }
+            }
+            .padding(12)
+            .background(theme.card)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
                     Text("Cold Skill Vaults & Progressive Disclosure")
                         .font(mono(11, .semibold))
                         .foregroundStyle(theme.textMuted)

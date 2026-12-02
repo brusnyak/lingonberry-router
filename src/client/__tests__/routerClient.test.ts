@@ -1,11 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  archiveSkillsToVault,
   createGraphSpec,
+  fetchCheckReport,
   fetchDoctor,
   fetchPrompts,
   loadRouterState,
   readSkill,
   renderPrompt,
+  restoreArchivedSkill,
   revokeWorkspaceTrust,
   runGraphSpec,
   runHygieneSweep,
@@ -103,5 +106,28 @@ describe('routerClient static-preview sandbox & API contracts', () => {
     const created = validState.snapshot.graphs![0];
     const runningState = await runGraphSpec(created.id);
     expect(runningState.snapshot.graph_executions?.[0].graph_id).toBe(created.id);
+  });
+
+  it('audits workspace context bloat and reversibly archives/restores stale skills', async () => {
+    const initial = await fetchCheckReport('.', 'fix auth middleware', 30);
+    expect(initial.findings.length).toBeGreaterThan(0);
+    expect(initial.brief?.abstained).toBe(false);
+
+    const archivable = initial.findings.find((f) => f.kind !== 'bloated_config');
+    expect(archivable).toBeDefined();
+
+    const archivedRes = await archiveSkillsToVault([archivable!.name], '.');
+    expect(archivedRes.ok).toBe(true);
+    expect(archivedRes.archived.some((a) => a.name === archivable!.name)).toBe(true);
+    expect(
+      archivedRes.report.findings.some((f) => f.name === archivable!.name)
+    ).toBe(false);
+
+    const restoredRes = await restoreArchivedSkill(archivable!.name, '.');
+    expect(restoredRes.ok).toBe(true);
+    expect(restoredRes.restored.name).toBe(archivable!.name);
+    expect(
+      restoredRes.report.archived.some((a) => a.name === archivable!.name)
+    ).toBe(false);
   });
 });

@@ -1,6 +1,10 @@
 import type {
+  ArchivedSkillRecord,
+  ArchiveApplyResult,
   CapabilitiesInfo,
   ChannelBridgeStatus,
+  CheckFinding,
+  CheckReport,
   ChopEvalReport,
   CookedPromptInfo,
   CriticalPathSummary,
@@ -27,6 +31,7 @@ import type {
   ReadinessReport,
   Receipt,
   RenderedPrompt,
+  RestoreSkillResult,
   RoutingPrior,
   RpmCheckResult,
   Run,
@@ -110,7 +115,7 @@ const DEFAULT_PATH_POOL = [
   'tests/spec_signature_test.rs',
   'tests/watchdog_pressure_test.rs',
   'tests/sandbox_sbpl_test.rs',
-  'scripts/release_macos.sh',
+  'scripts/build_mac_app.sh',
 ];
 
 class StaticSandbox {
@@ -664,13 +669,13 @@ class StaticSandbox {
       source: 'built-in',
     },
     {
-      id: 'cross-os-tray-sync',
-      title: 'Cross-OS Tray Parity Review',
+      id: 'macos-menubar-parity',
+      title: 'macOS Menu Bar & Core Auth Review',
       category: 'architecture',
-      description: 'Verify SwiftUI, Tauri, Linux GTK4, and Windows WPF clients attach loopback bearer tokens identically.',
+      description: 'Verify SwiftUI menu bar client, bundled CLI, and loopback API attach bearer tokens cleanly.',
       variables: ['endpoint'],
       template:
-        'Audit macOS SwiftUI, Tauri, Linux GTK4, and Windows WPF tray clients for bearer auth compliance on {{endpoint}}.',
+        'Audit Lingonberry Router.app SwiftUI client and bundled CLI for bearer auth compliance on {{endpoint}}.',
       recommended_gate: 'build',
       capabilities: ['code'],
       source: 'built-in',
@@ -2621,13 +2626,235 @@ class StaticSandbox {
     if (!graph) throw new Error(`Graph ${graphId} not found`);
     return format === 'dot' ? exportGraphDot(graph) : exportGraphMermaid(graph);
   }
+
+  private archivedColdRecords: ArchivedSkillRecord[] = [
+    {
+      id: 'arch-legacy-ecs-rollback',
+      name: 'legacy-ecs-canary',
+      original_path: '~/.claude/skills/legacy-ecs-canary',
+      archive_path: '~/.lingonberry/archive/skills/legacy-ecs-canary-8b42f1c0',
+      archived_at: new Date(Date.now() - 86400_000 * 3).toISOString(),
+      sha256: '8b42f1c0e44a77b2',
+      est_tokens: 780,
+      bytes: 3120,
+    },
+  ];
+
+  private staleSampleSkills = [
+    {
+      id: 'skill-legacy-deploy-playbook',
+      name: 'legacy-deploy-playbook',
+      path: '.claude/skills/legacy-deploy-playbook/SKILL.md',
+      bytes: 4860,
+      est_tokens: 1215,
+      days_unused: 47,
+      suggested_count: 4,
+      read_count: 0,
+      kind: 'stale_unused' as const,
+      reason: 'Suggested 4x with 0 reads recorded (47 days old) — unbloat into cold archive.',
+    },
+    {
+      id: 'skill-dup-debugger',
+      name: 'duplicate-debugger',
+      path: '~/.agent-skills/duplicate-debugger/SKILL.md',
+      bytes: 2940,
+      est_tokens: 735,
+      days_unused: 34,
+      suggested_count: 1,
+      read_count: 0,
+      kind: 'duplicate_trigger' as const,
+      reason: "Duplicate asset name 'duplicate-debugger' across multiple vaults.",
+    },
+    {
+      id: 'skill-verbose-release-checklist',
+      name: 'verbose-release-checklist',
+      path: '.claude/skills/verbose-release-checklist/SKILL.md',
+      bytes: 5120,
+      est_tokens: 1280,
+      days_unused: 62,
+      suggested_count: 0,
+      read_count: 0,
+      kind: 'stale_unused' as const,
+      reason: '0 reads recorded; 62 days old (suggested 0x).',
+    },
+  ];
+
+  getCheckReport(cwd = '.', task?: string): CheckReport {
+    const activeStale = this.staleSampleSkills.filter(
+      (s) => !this.archivedColdRecords.some((a) => a.name === s.name)
+    );
+    const bloatedAlwaysLoadedBytes = 5840;
+    const staleCount = activeStale.filter((s) => s.kind === 'stale_unused').length;
+    const dupCount = activeStale.filter((s) => s.kind === 'duplicate_trigger').length;
+    const reclaimableBytes = activeStale.reduce((acc, s) => acc + s.bytes, 0);
+    const reclaimableTokens = activeStale.reduce((acc, s) => acc + s.est_tokens, 0);
+
+    const findings: CheckFinding[] = [
+      {
+        kind: 'bloated_config',
+        severity: 'warn',
+        name: 'AGENTS.md',
+        path: `${cwd === '.' ? 'workspace' : cwd}/AGENTS.md`,
+        bytes: bloatedAlwaysLoadedBytes,
+        est_tokens: Math.round(bloatedAlwaysLoadedBytes / 4),
+        days_unused: null,
+        reason: `Always-loaded prompt file is ${bloatedAlwaysLoadedBytes} bytes (~${Math.round(
+          bloatedAlwaysLoadedBytes / 4
+        )} tokens); move detailed workflows into cold skills.`,
+        suggested_action: 'Keep AGENTS.md under 4 KB and query workflows via `lingonberry brief "<task>"`.',
+      },
+      ...activeStale.map((s) => ({
+        kind: s.kind,
+        severity: 'warn',
+        name: s.name,
+        path: s.path,
+        bytes: s.bytes,
+        est_tokens: s.est_tokens,
+        days_unused: s.days_unused,
+        reason: s.reason,
+        suggested_action: `lingonberry check --apply --archive ${s.name}`,
+      })),
+    ];
+
+    const suggestedCommands: string[] = [];
+    if (activeStale.length > 0) {
+      const args = activeStale.map((s) => `--archive ${s.name}`).join(' ');
+      suggestedCommands.push(`lingonberry check --apply ${args}`);
+    }
+    if (this.archivedColdRecords.length > 0) {
+      suggestedCommands.push(`lingonberry check --restore ${this.archivedColdRecords[0].name}`);
+    }
+
+    const q = (task || '').trim();
+    const brief = q
+      ? {
+          task: q,
+          abstained: q.toLowerCase().includes('what time'),
+          reranked: false,
+          hits: q.toLowerCase().includes('what time')
+            ? []
+            : [
+                {
+                  id: 'skill-sys-debug',
+                  kind: 'skill',
+                  name: 'systematic-debugging',
+                  one_line: 'Trace root cause and verify before changing code.',
+                  path: '~/.agent-skills/systematic-debugging/SKILL.md',
+                  why: 'fts:bm25+alias',
+                  score: 4.86,
+                },
+              ],
+          past_failures: [],
+        }
+      : null;
+
+    return {
+      scanned_path: cwd || '.',
+      generated_at: new Date().toISOString(),
+      summary: {
+        always_loaded_bytes: bloatedAlwaysLoadedBytes,
+        always_loaded_tokens: Math.round(bloatedAlwaysLoadedBytes / 4),
+        active_skills_count: this.coldSkills.length + activeStale.length,
+        cold_archive_count: this.archivedColdRecords.length,
+        stale_count: staleCount,
+        oversized_count: 1,
+        duplicate_count: dupCount,
+        reclaimable_bytes: reclaimableBytes,
+        reclaimable_tokens: reclaimableTokens,
+      },
+      always_loaded_files: [
+        {
+          name: 'AGENTS.md',
+          path: `${cwd === '.' ? 'workspace' : cwd}/AGENTS.md`,
+          bytes: bloatedAlwaysLoadedBytes,
+          est_tokens: Math.round(bloatedAlwaysLoadedBytes / 4),
+          scope: 'workspace',
+          bloated: true,
+        },
+        {
+          name: 'CLAUDE.md',
+          path: `${cwd === '.' ? 'workspace' : cwd}/CLAUDE.md`,
+          bytes: 1420,
+          est_tokens: 355,
+          scope: 'workspace',
+          bloated: false,
+        },
+      ],
+      findings,
+      skill_stats: activeStale.map((s) => ({
+        id: s.id,
+        name: s.name,
+        kind: 'skill',
+        source_kind: 'workspace',
+        skill_path: s.path,
+        est_tokens: s.est_tokens,
+        bytes: s.bytes,
+        suggested_count: s.suggested_count,
+        read_count: s.read_count,
+        last_used_at: null,
+        days_since_use: s.days_unused,
+        status: s.kind,
+      })),
+      archived: [...this.archivedColdRecords],
+      suggested_commands: suggestedCommands,
+      brief,
+    };
+  }
+
+  archiveSkills(targets: string[], cwd = '.'): ArchiveApplyResult {
+    const archived: ArchivedSkillRecord[] = [];
+    const skipped: string[] = [];
+    for (const target of targets) {
+      const trimmed = target.trim();
+      if (!trimmed) continue;
+      const hit = this.staleSampleSkills.find(
+        (s) => s.name === trimmed || s.id === trimmed
+      );
+      if (!hit || this.archivedColdRecords.some((a) => a.name === hit.name)) {
+        skipped.push(trimmed);
+        continue;
+      }
+      const rec: ArchivedSkillRecord = {
+        id: hit.id,
+        name: hit.name,
+        original_path: hit.path,
+        archive_path: `~/.lingonberry/archive/skills/${hit.name}-archived`,
+        archived_at: new Date().toISOString(),
+        sha256: deterministicSha256Hex(hit.name).slice(0, 16),
+        est_tokens: hit.est_tokens,
+        bytes: hit.bytes,
+      };
+      this.archivedColdRecords.unshift(rec);
+      archived.push(rec);
+    }
+    return {
+      ok: true,
+      archived,
+      skipped,
+      report: this.getCheckReport(cwd),
+    };
+  }
+
+  restoreArchivedSkill(name: string, cwd = '.'): RestoreSkillResult {
+    const idx = this.archivedColdRecords.findIndex(
+      (a) => a.name === name || a.id === name
+    );
+    if (idx < 0) {
+      throw new Error(`Archived skill '${name}' not found`);
+    }
+    const [restored] = this.archivedColdRecords.splice(idx, 1);
+    return {
+      ok: true,
+      restored,
+      report: this.getCheckReport(cwd),
+    };
+  }
 }
 
 const sandbox = new StaticSandbox();
 let detectedMode: 'live-api' | 'static-preview' | null = null;
 
-const inTray = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-const CORE_BASE = inTray ? 'http://127.0.0.1:8799' : '';
+const CORE_BASE = '';
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${CORE_BASE}${path}`, {
@@ -2657,7 +2884,9 @@ export async function loadRouterState(): Promise<RouterRuntimeState> {
     detectedMode = 'live-api';
     return { mode: 'live-api', snapshot, discovery, receipts, selfConfig, capabilities, rpmCheck };
   } catch {
-    if (inTray) throw new Error('core offline');
+    if (typeof window !== 'undefined' && window.location.hash === '#popover') {
+      throw new Error('core offline');
+    }
     detectedMode = 'static-preview';
     return sandbox.getState();
   }
@@ -3244,6 +3473,46 @@ export async function updateLearningSettings(
     body: JSON.stringify(patch),
   });
   return loadRouterState();
+}
+
+export async function fetchCheckReport(
+  cwd = '.',
+  task?: string,
+  staleDays = 30
+): Promise<CheckReport> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.getCheckReport(cwd, task);
+  }
+  const params = new URLSearchParams({ stale_days: String(staleDays) });
+  if (cwd.trim()) params.set('cwd', cwd.trim());
+  if (task?.trim()) params.set('task', task.trim());
+  return fetchJson<CheckReport>(`/api/check?${params.toString()}`);
+}
+
+export async function archiveSkillsToVault(
+  targets: string[],
+  cwd = '.'
+): Promise<ArchiveApplyResult> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.archiveSkills(targets, cwd);
+  }
+  return fetchJson<ArchiveApplyResult>('/api/check/archive', {
+    method: 'POST',
+    body: JSON.stringify({ targets, cwd }),
+  });
+}
+
+export async function restoreArchivedSkill(
+  name: string,
+  cwd = '.'
+): Promise<RestoreSkillResult> {
+  if (detectedMode === 'static-preview') {
+    return sandbox.restoreArchivedSkill(name, cwd);
+  }
+  return fetchJson<RestoreSkillResult>('/api/check/restore', {
+    method: 'POST',
+    body: JSON.stringify({ name, cwd }),
+  });
 }
 
 export { validateGraphCycles };

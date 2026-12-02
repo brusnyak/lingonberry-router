@@ -2,7 +2,7 @@
   "name": "lingonberry-router",
   "version": "0.1.0",
   "private": true,
-  "description": "Local AI agent router HTTP API and worker registry (migrated from Rust core)",
+  "description": "Companion site and macOS .dmg showcase for Lingonberry Router (Rust core + SwiftUI menu bar app)",
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 3000 --strictPort",

@@ -79,6 +79,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$TRAY_BIN" "$APP_DIR/Contents/MacOS/lingonberry-tray"
 cp "$CORE_BIN" "$APP_DIR/Contents/MacOS/lingonberry-core"
 chmod +x "$APP_DIR/Contents/MacOS/lingonberry-tray" "$APP_DIR/Contents/MacOS/lingonberry-core"
+ln -sf lingonberry-core "$APP_DIR/Contents/MacOS/lingonberry"
 cp "$SWIFT_DIR/Sources/LingonberryBar/Info.plist" "$APP_DIR/Contents/Info.plist"
 
 if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
@@ -128,4 +129,4 @@ if [[ "$CREATE_DMG" -eq 1 ]]; then
   echo "Created $DMG_PATH"
 fi
 
-echo "Done: $APP_DIR (core + tray bundled cleanly inside Contents/MacOS/)"
+echo "Done: $APP_DIR (tray + lingonberry-core + lingonberry bundled inside Contents/MacOS/)"

@@ -393,6 +393,40 @@ actor RouterClient {
         return try JSONDecoder().decode(BriefResponse.self, from: data)
     }
 
+    func checkReport(cwd: String? = nil, task: String? = nil, staleDays: Int = 30) async throws -> CheckReport {
+        var components = URLComponents()
+        components.path = "/api/check"
+        var items: [URLQueryItem] = [URLQueryItem(name: "stale_days", value: String(staleDays))]
+        if let cwd = cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "cwd", value: cwd))
+        }
+        if let task = task, !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "task", value: task))
+        }
+        components.queryItems = items
+        let path = components.string ?? "/api/check"
+        let data = try await perform(method: "GET", path: path, timeout: 20)
+        return try JSONDecoder().decode(CheckReport.self, from: data)
+    }
+
+    func archiveSkills(targets: [String], cwd: String? = nil) async throws -> ArchiveApplyResult {
+        var body: [String: Any] = ["targets": targets]
+        if let cwd = cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["cwd"] = cwd
+        }
+        let data = try await perform(method: "POST", path: "/api/check/archive", body: body, timeout: 20)
+        return try JSONDecoder().decode(ArchiveApplyResult.self, from: data)
+    }
+
+    func restoreArchivedSkill(name: String, cwd: String? = nil) async throws -> RestoreSkillResult {
+        var body: [String: Any] = ["name": name]
+        if let cwd = cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            body["cwd"] = cwd
+        }
+        let data = try await perform(method: "POST", path: "/api/check/restore", body: body, timeout: 20)
+        return try JSONDecoder().decode(RestoreSkillResult.self, from: data)
+    }
+
     func listPrompts(category: String? = nil) async throws -> PromptsListResponse {
         var components = URLComponents()
         components.path = "/api/prompts"

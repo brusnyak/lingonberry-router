@@ -2,10 +2,10 @@
 
 # Lingonberry Router
 
-**A lightweight, standalone macOS router and context-lean asset selector for coding agents.**  
-Keep session prompts tiny (`< 1.5 KB` compact brief, lazy skill loading, 5 MCP tools), route cleanly across local CLIs and free/local model pools, isolate edits in git worktrees with real verification gates, and monitor everything from a native SwiftUI menu bar app & dashboard window.
+**A lightweight, standalone macOS pre-flight context auditor, `< 1.5 KB` skill selector, and reasoning router for coding agents.**  
+Run `lingonberry check .` before starting a task to spot bloated always-loaded prompt files, detect stale or duplicate skills, archive unused skills reversibly to a cold FTS5 vault, and deliver `< 1.5 KB` task briefs from a native SwiftUI menu bar app.
 
-[Install (macOS)](#install-macos) · [Lean Context & Reliable Selection](#lean-context--reliable-selection) · [Workers & Reranker](#workers--reranker) · [CLI & HTTP API](#cli--http-api) · [Evals](#evals)
+[Install (macOS)](#install-macos) · [Pre-Flight Check (`lingonberry check`)](#pre-flight-check) · [Lean Selection](#lean-context--reliable-selection) · [Workers & Reranker](#workers--reranker) · [CLI & HTTP API](#cli--http-api) · [Evals](#evals)
 
 ![Rust](https://img.shields.io/badge/core-Rust-orange)
 ![macOS](https://img.shields.io/badge/UI-SwiftUI%20MenuBar-blue)
@@ -19,7 +19,8 @@ Keep session prompts tiny (`< 1.5 KB` compact brief, lazy skill loading, 5 MCP t
 
 | Without Lingonberry Router | With Lingonberry Router |
 |---|---|
-| Dozens of skills, commands, and prompts bloat every session's system context | `lb_brief` / `UserPromptSubmit` hook injects `< 1.5 KB` (top-3 hits + failure hints); `lb_skill` lazy-loads full markdown only when chosen |
+| `AGENTS.md`, `CLAUDE.md`, and dormant skills bloat every session's system context | `lingonberry check .` audits prompt weight, flags unused/duplicate skills, and archives stale skills cleanly to `~/.lingonberry/archive/skills/` (cold vault, FTS5-searchable, 100% restorable) |
+| Full `SKILL.md` bodies load blindly regardless of task | `lb_brief` / `UserPromptSubmit` hook injects `< 1.5 KB` (top-3 hits + failure hints); `lb_skill` lazy-loads full markdown only when chosen |
 | 15+ verbose MCP tool schemas crowd agent context windows | Only 5 compact MCP tools (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_status`) |
 | Ambiguous skill triggers fire on casual chatter (`"what time is it?"`) | Strict BM25/synonym/alias matching with score-floor abstention (`0/12` false positives on evals) + optional `nvidia/nemotron-3.5-rerank-1b` tie-breaker |
 | Raw API keys scattered in agent config files or plaintext scripts | Keys live in macOS Keychain (`kc:<provider>:<label>`) behind an authenticated `/v1/chat/completions` proxy |
@@ -29,47 +30,71 @@ Keep session prompts tiny (`< 1.5 KB` compact brief, lazy skill loading, 5 MCP t
 
 ## Install (macOS)
 
-### Option A — DMG / App Bundle (Zero Self-Config Required)
+Lingonberry Router is distributed cleanly as an ad-hoc signed standalone macOS app (no Apple Developer ID required).
 
-Build `Lingonberry Router.app` (with `lingonberry-core` bundled inside `Contents/MacOS/`) and create a drag-and-drop `.dmg`:
+### Option A — GitHub Release `.dmg` (Drag & Drop)
+
+1. Download **`Lingonberry-Router.dmg`** from [GitHub Releases](https://github.com/brusnyak/lingonberry-router/releases/latest) (built automatically on `v*` tags via GitHub Actions).
+2. Open the `.dmg` and drag **`Lingonberry Router.app`** into **Applications**.
+3. Clear macOS download quarantine once (required for ad-hoc signed apps), then open:
+
+```sh
+xattr -dr com.apple.quarantine "/Applications/Lingonberry Router.app"
+open "/Applications/Lingonberry Router.app"
+```
+
+### Option B — Homebrew Cask (`--no-quarantine`)
+
+```sh
+brew install --cask --no-quarantine ./packaging/LingonberryBar.rb
+```
+
+Installs `/Applications/Lingonberry Router.app` and links both `lingonberry` and `lingonberry-core` on `PATH`.
+
+### Option C — Build & Install Locally from Source
 
 ```sh
 ./scripts/build_mac_app.sh --install --dmg
 open "/Applications/Lingonberry Router.app"
 ```
 
-Or install via clean bootstrap script:
+Or run the clean bootstrap script (`cargo test`, builds `.app`, initializes `~/.lingonberry`, symlinks `lingonberry` + `lingonberry-core`):
 
 ```sh
 ./scripts/install_mac.sh
 ```
 
-On first launch, `Lingonberry Router.app` automatically initializes `~/.lingonberry`, generates a `0600` bearer token, starts `lingonberry-core serve` in the background, and lets you configure keys, Launch at Login, or optional MCP/hook wiring directly from **Setup** (or pop out the full resizable **Dashboard** window).
+On first launch, `Lingonberry Router.app` automatically initializes `~/.lingonberry`, generates a `0600` bearer token, starts `lingonberry-core serve` in the background, and lets you configure keys, Launch at Login, Context Hygiene (`check`), or optional MCP/hook wiring directly from **Setup** (or pop out the full resizable **Dashboard** window).
 
-### Option B — Homebrew Cask
+---
 
-```sh
-brew install --cask ./packaging/LingonberryBar.rb
-```
+## Pre-Flight Check (`lingonberry check`)
 
-### Option C — Manual CLI
+Give any coding agent one pre-flight command before it starts reading files or writing code:
 
 ```sh
-cd core
-cargo test --locked
-cargo install --path . --locked
-lingonberry-core init --yes
-lingonberry-core doctor
+lingonberry check . "fix flaky sqlite concurrency test"
 ```
 
-*(Optionally run `lingonberry-core self-config --apply` to wire MCP + `UserPromptSubmit` hook cleanly into detected agents, or `lingonberry-core self-config --remove` at any time to reverse it.)*
+What `lingonberry check` does in milliseconds:
+1. **Prompt Bloat Audit**: Scans workspace & global always-loaded files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.windsurfrules`, `.github/copilot-instructions.md`) and flags files over `4 KB`.
+2. **Skill Usage & Staleness**: Cross-references `~/.lingonberry/router.db` FTS5 catalog with real `suggested` vs `read` telemetry to flag `stale_unused` (e.g. 0 reads in 30d or suggested repeatedly with 0 reads), `duplicate_trigger` across vaults, and `oversized` skills (`> 1000` tokens).
+3. **Reversible Cold-Vault Unbloating**: Suggests archiving unused skills on explicit owner approval — never silently deleting:
+   ```sh
+   lingonberry check --apply --archive legacy-deploy-playbook
+   # Or archive all stale/duplicate candidates:
+   lingonberry check --apply --all-stale
+   # Restore any archived skill verbatim anytime (stays FTS5-searchable while archived):
+   lingonberry check --restore legacy-deploy-playbook
+   ```
+4. **Compact `< 1.5 KB` Brief**: Embeds up to 3 ranked skills/commands/hooks/loops for the requested task (or abstains cleanly).
 
 ---
 
 ## Lean Context & Reliable Selection
 
-1. **Unified Asset Index (`~/.lingonberry/router.db`)**: Indexes skills, commands, hooks, loops, and subagent definitions (`kind`, `aliases`, `invocation`, `gate`) across `~/.lingonberry/harness/skills`, `~/.agent-skills`, and tool-specific directories.
-2. **Ultra-Compact Brief (`< 1.5 KB`)**: `lingonberry-core brief "<task>"` (HTTP `GET /api/brief`, MCP `lb_brief`) returns at most 3 high-confidence matches plus up to 2 concise post-mortem failure hints—never dumping full `SKILL.md` bodies upfront.
+1. **Unified Asset Index (`~/.lingonberry/router.db`)**: Indexes skills, commands, hooks, loops, subagents, and cold-archived entries (`kind`, `aliases`, `invocation`, `gate`) across `~/.lingonberry/harness/skills`, `~/.lingonberry/archive/skills`, `~/.agent-skills`, and tool-specific directories.
+2. **Ultra-Compact Brief (`< 1.5 KB`)**: `lingonberry brief "<task>"` (HTTP `GET /api/brief`, MCP `lb_brief`) returns at most 3 high-confidence matches plus up to 2 concise post-mortem failure hints—never dumping full `SKILL.md` bodies upfront.
 3. **Abstention Floor**: Casual greetings, math, or off-topic chat fall below the relevance floor and return zero hits (`hits: []`), keeping trivial turns fast and noise-free.
 4. **Optional Close-Tie Reranker**: Pass `--rerank` (or toggle in **Setup → Vaults**) when a NIM key is configured to call `nvidia/nemotron-3.5-rerank-1b` (`<= 800 ms` timeout) exclusively on close-scoring candidates.
 
@@ -84,16 +109,17 @@ lingonberry-core doctor
 | `pi:deepseek` | DeepSeek | `deepseek-chat`, `deepseek-v4-flash`, `deepseek-reasoner` |
 | `pi:groq` | Groq | `llama-3.3-70b-versatile`, `llama-3.1-8b-instant` |
 | `pi:openrouter` | OpenRouter | `openrouter/auto` (`metered_paid`, requires `--approve`) |
-| `claude`, `codex`, `opencode`, `kilo`, `omp` | Local CLI agents | Own auth; can use Lingonberry cleanly via MCP `lb_*` tools or native tools |
+| `claude`, `codex`, `opencode`, `kilo`, `omp` | Local CLI agents | Own auth; can use Lingonberry cleanly via `lingonberry check .` or MCP `lb_*` tools |
 
 ---
 
 ## CLI & HTTP API
 
-State lives in `~/.lingonberry` (override via `$LINGONBERRY_HOME`). `127.0.0.1:8799` requires `Authorization: Bearer <token>` from `~/.lingonberry/api.token` on all `/api/*`, `/snapshot`, and `/v1/*` routes (`GET /health` and `GET /version` remain unauthenticated probes).
+State lives in `~/.lingonberry` (override via `$LINGONBERRY_HOME`). Both `lingonberry` and `lingonberry-core` invoke the same single Rust binary. `127.0.0.1:8799` requires `Authorization: Bearer <token>` from `~/.lingonberry/api.token` on all `/api/*`, `/snapshot`, and `/v1/*` routes (`GET /health` and `GET /version` remain unauthenticated probes).
 
 | CLI Command | Purpose |
 |---|---|
+| `check [path] [task] [--apply --archive ...] [--restore <name>] [--json]` | Audit prompt bloat & unused skills, apply cold-vault archival on approval, or embed `< 1.5 KB` brief |
 | `init [--force] [--yes]` | Initialize `~/.lingonberry`, starter harness, `api.token`, and proxy setup |
 | `brief "<task>" [--hook] [--rerank]` | Top-3 ranked assets + failure hints capped under `1500` bytes |
 | `doctor` | Readiness & health JSON report (`exit 1` on critical issues) |
@@ -116,8 +142,6 @@ python3 evals/fts_eval.py
 # Or run full promptfoo evaluation suite (uses evals/promptfooconfig.yaml):
 bash evals/run_promptfoo.sh
 ```
-
-`evals/lingonberry_cli_provider.py` lets `promptfoo` evaluate the live compiled `lingonberry-core brief [--rerank]` binary directly on macOS.
 
 ---
 

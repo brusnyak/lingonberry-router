@@ -965,9 +965,11 @@ async fn main() -> Result<()> {
             let disc = scan_discovery();
 
             let (resolved_cwd, resolved_task) = match (path, task) {
-                (Some(first), Some(second)) => (Some(PathBuf::from(first)), Some(second)),
+                (Some(first), Some(second)) => {
+                    (Some(lingonberry_core::library::expand_tilde(&first)), Some(second))
+                }
                 (Some(first), None) => {
-                    let p = PathBuf::from(&first);
+                    let p = lingonberry_core::library::expand_tilde(&first);
                     if first == "."
                         || first.starts_with("./")
                         || first.starts_with('/')

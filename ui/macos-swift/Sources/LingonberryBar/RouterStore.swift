@@ -58,6 +58,7 @@ final class RouterStore: ObservableObject {
     @Published var criticalPathSummary: CriticalPathSummary?
     @Published var lastProposalAlertCount: Int = 0
     @Published var briefPreview: BriefResponse?
+    @Published var checkReport: CheckReport?
     @Published var launchAtLogin: Bool = {
         if #available(macOS 13.0, *), Bundle.main.bundleIdentifier != nil {
             return SMAppService.mainApp.status == .enabled
@@ -195,13 +196,15 @@ final class RouterStore: ObservableObject {
             async let sk = client.searchSkills(query: "", limit: 20)
             async let pr = client.listPrompts()
             async let doc = client.doctor()
-            let (disc, plan, readyResp, skillsResp, promptsResp, doctorResp) = try await (d, sc, r, sk, pr, doc)
+            async let chk = client.checkReport()
+            let (disc, plan, readyResp, skillsResp, promptsResp, doctorResp, checkResp) = try await (d, sc, r, sk, pr, doc, chk)
             self.discoverData = disc
             self.selfConfigPlan = plan
             self.piInstallCmd = readyResp.pi_install_cmd
             self.skillSearchResults = skillsResp.results
             self.promptTemplates = promptsResp.prompts
             self.doctorReport = doctorResp
+            self.checkReport = checkResp
         } catch {
             self.actionError = error.localizedDescription
         }
@@ -433,6 +436,53 @@ final class RouterStore: ObservableObject {
             self.actionNotice = resp.abstained
                 ? "Abstained (no strong match for task)"
                 : "Matched \(resp.hits.count) asset(s)\(resp.reranked ? " via NIM rerank" : "")"
+        } catch {
+            self.actionError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func loadCheckReport(cwd: String? = nil, task: String? = nil, staleDays: Int = 30) async {
+        isBusyAction = true
+        actionError = nil
+        defer { isBusyAction = false }
+        do {
+            let report = try await client.checkReport(cwd: cwd, task: task, staleDays: staleDays)
+            self.checkReport = report
+            self.actionNotice = "Checked context: \(report.findings.count) finding(s), \(report.summary.cold_archive_count) archived"
+        } catch {
+            self.actionError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func archiveStaleSkills(_ targets: [String], cwd: String? = nil) async {
+        guard !targets.isEmpty else { return }
+        isBusyAction = true
+        actionError = nil
+        defer { isBusyAction = false }
+        do {
+            let res = try await client.archiveSkills(targets: targets, cwd: cwd)
+            self.checkReport = res.report
+            let sk = try await client.searchSkills(query: "", limit: 20)
+            self.skillSearchResults = sk.results
+            self.actionNotice = "Archived \(res.archived.count) skill(s) to cold vault (\(res.skipped.count) skipped)"
+        } catch {
+            self.actionError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func restoreArchivedSkill(_ name: String, cwd: String? = nil) async {
+        isBusyAction = true
+        actionError = nil
+        defer { isBusyAction = false }
+        do {
+            let res = try await client.restoreArchivedSkill(name: name, cwd: cwd)
+            self.checkReport = res.report
+            let sk = try await client.searchSkills(query: "", limit: 20)
+            self.skillSearchResults = sk.results
+            self.actionNotice = "Restored '\(res.restored.name)' verbatim"
         } catch {
             self.actionError = error.localizedDescription
         }

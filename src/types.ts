@@ -799,3 +799,106 @@ export interface HygieneReport {
   vacuumed: boolean;
   ran_at: string;
 }
+
+export interface AlwaysLoadedFile {
+  name: string;
+  path: string;
+  bytes: number;
+  est_tokens: number;
+  scope: 'workspace' | 'global' | string;
+  bloated: boolean;
+}
+
+export interface SkillUsageStat {
+  id: string;
+  name: string;
+  kind: string;
+  source_kind: string;
+  skill_path: string;
+  est_tokens: number;
+  bytes: number;
+  suggested_count: number;
+  read_count: number;
+  last_used_at: number | null;
+  days_since_use: number | null;
+  status: 'active' | 'stale_unused' | 'oversized' | 'duplicate' | 'cold_archive' | string;
+}
+
+export interface CheckFinding {
+  kind: 'stale_unused' | 'oversized' | 'duplicate_trigger' | 'bloated_config' | string;
+  severity: 'warn' | 'info' | string;
+  name: string;
+  path: string;
+  bytes: number;
+  est_tokens: number;
+  days_unused: number | null;
+  reason: string;
+  suggested_action: string;
+}
+
+export interface ArchivedSkillRecord {
+  id: string;
+  name: string;
+  original_path: string;
+  archive_path: string;
+  archived_at: string;
+  sha256: string;
+  est_tokens: number;
+  bytes: number;
+}
+
+export interface CheckSummary {
+  always_loaded_bytes: number;
+  always_loaded_tokens: number;
+  active_skills_count: number;
+  cold_archive_count: number;
+  stale_count: number;
+  oversized_count: number;
+  duplicate_count: number;
+  reclaimable_bytes: number;
+  reclaimable_tokens: number;
+}
+
+export interface BriefHit {
+  id: string;
+  kind: string;
+  name: string;
+  one_line: string;
+  path: string;
+  why: string;
+  score: number;
+}
+
+export interface BriefResponse {
+  task: string;
+  abstained: boolean;
+  hits: BriefHit[];
+  reranked: boolean;
+  past_failures: Array<{ run_id: string; worker: string; error: string }>;
+}
+
+export interface CheckReport {
+  scanned_path: string;
+  generated_at: string;
+  summary: CheckSummary;
+  always_loaded_files: AlwaysLoadedFile[];
+  findings: CheckFinding[];
+  skill_stats: SkillUsageStat[];
+  archived: ArchivedSkillRecord[];
+  suggested_commands: string[];
+  brief?: BriefResponse | null;
+}
+
+export interface ArchiveApplyResult {
+  ok: boolean;
+  archived: ArchivedSkillRecord[];
+  skipped: string[];
+  report: CheckReport;
+}
+
+export interface RestoreSkillResult {
+  ok: boolean;
+  restored: ArchivedSkillRecord;
+  report: CheckReport;
+}
+

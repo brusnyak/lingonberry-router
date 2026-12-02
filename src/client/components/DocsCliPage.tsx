@@ -7,6 +7,10 @@ interface DocsCliPageProps {
 
 const CLI_ROWS = [
   {
+    cmd: 'check [path] [task] [--stale-days 30] [--apply --archive a,b] [--restore name] [--json]',
+    desc: 'Scan AGENTS.md/CLAUDE.md bloat, detect unused/duplicate skills, propose cold-vault archiving, and emit a <1.5 KB task brief.',
+  },
+  {
     cmd: 'init [--force] [--yes]',
     desc: 'Create ~/.lingonberry, api.token (0600), starter harness, and proxy setup.',
   },
@@ -49,6 +53,21 @@ const CLI_ROWS = [
 ];
 
 const HTTP_ROWS = [
+  {
+    method: 'GET',
+    path: '/api/check?cwd=.&task=…&stale_days=30',
+    desc: 'Scan workspace prompts, score skill usage/duplicates/size, list cold vault archives, and return compact brief.',
+  },
+  {
+    method: 'POST',
+    path: '/api/check/archive',
+    desc: 'Bearer-protected move of approved stale/duplicate skills into ~/.lingonberry/archive/skills/ (keeps FTS5 lookup intact).',
+  },
+  {
+    method: 'POST',
+    path: '/api/check/restore',
+    desc: 'Bearer-protected restore of an archived skill from ~/.lingonberry/archive/skills/ back to its original path.',
+  },
   {
     method: 'GET',
     path: '/api/brief?task=…&rerank=true',
@@ -95,19 +114,9 @@ const HTTP_ROWS = [
     desc: 'Inspect semaphore slots, non-overlapping file-path leases, and serial merge queue.',
   },
   {
-    method: 'GET',
-    path: '/api/channels',
-    desc: 'Inspect outbound Telegram/Slack/Discord/MCP bridge status and shared MEMORY.md.',
-  },
-  {
     method: 'POST',
     path: '/api/kill/{pid}',
     desc: 'Bearer-authenticated SIGTERM strictly for router-owned worker process groups.',
-  },
-  {
-    method: 'GET',
-    path: '/api/jobs',
-    desc: 'List read-only host launchd/crontab jobs and managed router schedules.',
   },
 ];
 
@@ -116,6 +125,7 @@ const CONFIG_KEYS = [
   { key: 'default_worker', def: 'pi', meaning: 'Primary fast execution layer (auto-installed if missing).' },
   { key: 'sandbox_local_tier', def: 'seatbelt', meaning: 'Default macOS sandbox-exec SBPL isolation for local runs.' },
   { key: 'sandbox_overnight_tier', def: 'docker', meaning: 'Read-only, cap-dropped container tier for overnight specs.' },
+  { key: 'skill_vault_paths', def: '~/.lingonberry/archive/skills', meaning: 'Cold vaults indexed by FTS5 without loading into active agent prompts.' },
   { key: 'max_inflight_per_key', def: '3', meaning: 'Concurrent runs allowed per provider key slot.' },
   { key: 'rpm_per_key', def: '30', meaning: 'Calls allowed per key per 60s (provider_rpm.nim = 40).' },
   { key: 'subscription_burst_cap', def: '45', meaning: '5-hour escalation cap for paid Claude/Codex subscriptions.' },
@@ -143,11 +153,12 @@ export const DocsCliPage: React.FC<DocsCliPageProps> = ({ onShowToast }) => {
             <span>CLI &amp; Loopback HTTP Reference</span>
           </div>
           <h1 className="text-2xl sm:text-3xl font-semibold text-zinc-950 dark:text-white tracking-tight">
-            CLI Commands, Auth-Protected API &amp; Config
+            lingonberry CLI, Pre-Flight Check &amp; API
           </h1>
           <p className="text-zinc-600 dark:text-zinc-400 text-[13.5px] max-w-xl">
-            Mutating routes require <code className="font-mono text-xs">~/.lingonberry/api.token</code>.
-            Keys live encrypted in macOS Keychain.
+            Run <code className="font-mono text-xs">lingonberry check .</code> (or{' '}
+            <code className="font-mono text-xs">lingonberry-core check .</code>) before starting a
+            task. Mutating routes require <code className="font-mono text-xs">~/.lingonberry/api.token</code>.
           </p>
         </div>
 
@@ -164,9 +175,9 @@ export const DocsCliPage: React.FC<DocsCliPageProps> = ({ onShowToast }) => {
       <section className="rounded-xl overflow-hidden bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800">
         <div className="px-5 py-3.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between font-mono text-[11px]">
           <span className="font-semibold text-zinc-800 dark:text-zinc-200">
-            CLI Commands (lingonberry-core)
+            CLI Commands (lingonberry · lingonberry-core)
           </span>
-          <span className="text-zinc-500 dark:text-zinc-400">ROUTER_CALLER overrides caller</span>
+          <span className="text-zinc-500 dark:text-zinc-400">Click command to copy</span>
         </div>
         <div className="divide-y divide-zinc-200 dark:divide-zinc-800">
           {CLI_ROWS.filter(
@@ -178,10 +189,10 @@ export const DocsCliPage: React.FC<DocsCliPageProps> = ({ onShowToast }) => {
             >
               <button
                 type="button"
-                onClick={() => void copyCmd(`lingonberry-core ${r.cmd}`)}
+                onClick={() => void copyCmd(`lingonberry ${r.cmd}`)}
                 className="inline-flex items-center gap-1.5 text-left font-mono text-[11.5px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
               >
-                <span>lingonberry-core {r.cmd}</span>
+                <span>lingonberry {r.cmd}</span>
                 <Copy className="w-3 h-3 opacity-60 shrink-0" />
               </button>
               <span className="text-xs text-zinc-600 dark:text-zinc-400 sm:text-right max-w-xl">

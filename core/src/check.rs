@@ -405,11 +405,18 @@ pub async fn run_check_audit_in(
                 bytes,
                 est_tokens: entry.est_tokens,
                 days_unused: days_since_use,
-                reason: format!(
-                    "0 reads recorded; {} days old (suggested {}x).",
-                    days_since_use.unwrap_or(0),
-                    suggested_count
-                ),
+                reason: if suggested_count >= 3 {
+                    format!(
+                        "Suggested {suggested_count}x with 0 reads recorded ({} days old) — unbloat into cold archive.",
+                        days_since_use.unwrap_or(0)
+                    )
+                } else {
+                    format!(
+                        "0 reads recorded; {} days old (suggested {}x).",
+                        days_since_use.unwrap_or(0),
+                        suggested_count
+                    )
+                },
                 suggested_action: format!("lingonberry check --apply --archive {}", entry.name),
             });
             "stale_unused"
@@ -496,6 +503,14 @@ pub async fn run_check_audit_in(
     }
 
     let archived = load_archive_manifest(home_dir);
+    if let Some(first_archived) = archived.first() {
+        if suggested_commands.len() < 4 {
+            suggested_commands.push(format!(
+                "lingonberry check --restore {}",
+                first_archived.name
+            ));
+        }
+    }
 
     CheckReport {
         scanned_path,
@@ -867,6 +882,18 @@ pub fn format_check_human_summary(report: &CheckReport) -> String {
                     hit.name, hit.kind, hit.est_tokens, hit.why
                 ));
             }
+        }
+    }
+    if !report.archived.is_empty() {
+        out.push_str(&format!(
+            "\nCold vault archive ({} item(s)) stays FTS5-searchable:\n",
+            report.archived.len()
+        ));
+        for rec in report.archived.iter().take(6) {
+            out.push_str(&format!(
+                "  ~ {} (~{} tok) -> restore via `lingonberry check --restore {}`\n",
+                rec.name, rec.est_tokens, rec.name
+            ));
         }
     }
     if !report.suggested_commands.is_empty() {
