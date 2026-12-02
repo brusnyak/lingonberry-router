@@ -878,8 +878,8 @@ pub fn format_check_human_summary(report: &CheckReport) -> String {
             out.push_str(&format!("Task Brief ({}) — top hits:\n", brief.task));
             for hit in &brief.hits {
                 out.push_str(&format!(
-                    "  * {} [{}] (~{} tok) -> {}\n",
-                    hit.name, hit.kind, hit.est_tokens, hit.why
+                    "  * {} [{}] -> {}\n",
+                    hit.name, hit.kind, hit.why
                 ));
             }
         }

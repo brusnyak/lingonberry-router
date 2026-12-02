@@ -645,7 +645,7 @@ fn load_prompts_from_dir(dir: &Path, source: &str) -> Vec<PromptTemplate> {
                 out.push(tpl);
             }
         } else if ext == "md" {
-            let (fm_name, fm_desc, tags, body) = parse_frontmatter(&raw);
+            let ParsedAssetMeta { name: fm_name, description: fm_desc, tags, body, .. } = parse_frontmatter(&raw);
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -771,6 +771,7 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.skill_vault_paths = vec![vault.to_string_lossy().into_owned()];
+        cfg.user_asset_roots = Vec::new(); // keep the real home directory out of the test
         let disc = DiscoveryData {
             agents: vec![],
             keys: BTreeMap::new(),
@@ -783,7 +784,7 @@ mod tests {
             keychain_slots: vec![],
         };
         let store = SqliteStore::open_in_memory().unwrap();
-        let indexed = index_skill_catalog(&cfg, &disc, None, &store);
+        let indexed = index_skill_catalog_with_archive(&cfg, &disc, None, &store, &tmp.path().join("no-archive"));
         assert_eq!(indexed.len(), 1);
         assert_eq!(indexed[0].source_kind, "cold_vault");
 

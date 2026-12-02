@@ -11,8 +11,25 @@ use std::fs;
 use tempfile::tempdir;
 use tower::ServiceExt;
 
-fn build_test_state(skill_vault_paths: Vec<String>) -> AppState {
+/// Unrelated skills so IDF behaves like a real catalog (the brief abstains on 1-2 documents).
+fn filler_vault() -> String {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let dir = tempdir().unwrap();
+        for i in 0..12 {
+            let skill = dir.path().join(format!("filler-{i}"));
+            fs::create_dir_all(&skill).unwrap();
+            fs::write(skill.join("SKILL.md"), format!("---\nname: filler-{i}\ndescription: Gardening notes volume {i}\n---\nSoil.\n")).unwrap();
+        }
+        dir
+    });
+    dir.path().to_string_lossy().into_owned()
+}
+
+fn build_test_state(mut skill_vault_paths: Vec<String>) -> AppState {
     let mut cfg = Config::default();
+    cfg.user_asset_roots = Vec::new(); // keep the real home directory out of tests
+    skill_vault_paths.push(filler_vault());
     cfg.skill_vault_paths = skill_vault_paths;
 
     let mut keys = BTreeMap::new();
@@ -192,7 +209,7 @@ async fn http_cold_skill_vault_search_redaction_and_prompts_render() {
         app.clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/skills/search?q=Cargo")
+                    .uri("/api/skills/search?q=cargo%20tests")
                     .header("authorization", &auth)
                     .body(Body::empty())
                     .unwrap(),
