@@ -182,6 +182,8 @@ fn post_action(path: String) {
 fn main() {
     let child_guard: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(ensure_core_daemon()));
     let (tx, rx) = mpsc::channel::<TrayEvent>();
+    // connect_activate takes an Fn closure, so the receiver has to be shared, not moved.
+    let rx = std::rc::Rc::new(rx);
 
     let tray_service = TrayService::new(LingonberryTray { tx: tx.clone() });
     tray_service.spawn();
@@ -247,6 +249,7 @@ fn main() {
         let app_ref = app.clone();
         let exit_guard = child_for_exit.clone();
 
+        let rx = rx.clone();
         glib::timeout_add_local(Duration::from_millis(250), move || {
             while let Ok(evt) = rx.try_recv() {
                 match evt {

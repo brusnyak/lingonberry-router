@@ -139,7 +139,7 @@ pub fn is_destructive_prompt(prompt: &str) -> bool {
 mod escalation_tests {
     #[test]
     fn claude_is_not_in_the_ladder() {
-        let src = include_str!("agents.rs");
+        let src = include_str!("agents.rs").replace("\r\n", "\n");
         let body = &src[src.find("pub fn select_escalation_candidate").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(!body.contains("\"claude\""));
