@@ -16,43 +16,183 @@ fn sha256_short(input: &str) -> String {
     hex.chars().take(12).collect()
 }
 
-fn parse_frontmatter(raw: &str) -> (Option<String>, Option<String>, Vec<String>, String) {
-    let mut name = None;
-    let mut desc = None;
-    let mut tags = Vec::new();
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    } else if trimmed == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn archive_skills_root() -> PathBuf {
+    lingonberry_home().join("archive").join("skills")
+}
+
+#[derive(Default)]
+struct ParsedAssetMeta {
+    kind: Option<String>,
+    name: Option<String>,
+    description: Option<String>,
+    aliases: Vec<String>,
+    tags: Vec<String>,
+    invocation: Option<String>,
+    gate: Option<String>,
+    body: String,
+}
+
+fn push_list_items(raw: &str, out: &mut Vec<String>) {
+    let cleaned = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    for item in cleaned.split(',') {
+        let tok = item.trim().trim_matches('"').trim_matches('\'').trim();
+        if !tok.is_empty() && !out.iter().any(|e| e.eq_ignore_ascii_case(tok)) {
+            out.push(tok.to_string());
+        }
+    }
+}
+
+fn parse_frontmatter(raw: &str) -> ParsedAssetMeta {
+    let mut meta = ParsedAssetMeta::default();
     let mut body = raw;
 
-    if let Some(after) = raw.strip_prefix("---\n") {
+    if let Some(after) = raw.strip_prefix("---\n").or_else(|| raw.strip_prefix("---\r\n")) {
         if let Some(end) = after.find("\n---") {
             let header = &after[..end];
             body = after[end + 4..].trim_start();
+            let mut active_list: Option<&'static str> = None;
+
             for line in header.lines() {
-                if let Some(v) = line.strip_prefix("name:") {
-                    name = Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
-                } else if let Some(v) = line.strip_prefix("description:") {
-                    desc = Some(v.trim().trim_matches('"').trim_matches('\'').to_string());
-                } else if let Some(v) = line.strip_prefix("tags:") {
-                    let cleaned = v.trim().trim_start_matches('[').trim_end_matches(']');
-                    tags.extend(
-                        cleaned
-                            .split(',')
-                            .map(|t| t.trim().trim_matches('"').trim_matches('\'').to_string())
-                            .filter(|t| !t.is_empty()),
-                    );
+                let trimmed = line.trim();
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    let clean = item.trim().trim_matches('"').trim_matches('\'');
+                    if !clean.is_empty() {
+                        match active_list {
+                            Some("aliases") => {
+                                if !meta.aliases.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
+                                    meta.aliases.push(clean.to_string());
+                                }
+                            }
+                            Some("tags") => {
+                                if !meta.tags.iter().any(|e| e.eq_ignore_ascii_case(clean)) {
+                                    meta.tags.push(clean.to_string());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+
+                active_list = None;
+                if let Some(v) = trimmed.strip_prefix("name:") {
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    if !val.is_empty() {
+                        meta.name = Some(val.to_string());
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("kind:") {
+                    let val = v.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase();
+                    if matches!(val.as_str(), "skill" | "command" | "hook" | "loop" | "agent") {
+                        meta.kind = Some(val);
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("description:") {
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    if !val.is_empty() {
+                        meta.description = Some(val.to_string());
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("invocation:") {
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    if !val.is_empty() {
+                        meta.invocation = Some(val.to_string());
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("gate:") {
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    if !val.is_empty() {
+                        meta.gate = Some(val.to_string());
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("tags:") {
+                    if v.trim().is_empty() {
+                        active_list = Some("tags");
+                    } else {
+                        push_list_items(v, &mut meta.tags);
+                    }
+                } else if let Some(v) = trimmed.strip_prefix("aliases:").or_else(|| trimmed.strip_prefix("triggers:")) {
+                    if v.trim().is_empty() {
+                        active_list = Some("aliases");
+                    } else {
+                        push_list_items(v, &mut meta.aliases);
+                    }
                 }
             }
         }
     }
 
-    if desc.is_none() {
-        desc = body
+    if meta.description.is_none() {
+        meta.description = body
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty() && !l.starts_with('#'))
             .map(|l| l.chars().take(180).collect());
     }
 
-    (name, desc, tags, body.to_string())
+    meta.body = body.to_string();
+    meta
+}
+
+fn infer_kind_from_path(root: &Path, file_path: &Path) -> &'static str {
+    let check = format!(
+        "{}/{}",
+        root.to_string_lossy().to_ascii_lowercase(),
+        file_path.to_string_lossy().to_ascii_lowercase()
+    );
+    if check.contains("/commands/") || check.ends_with("/commands") {
+        "command"
+    } else if check.contains("/hooks/") || check.ends_with("/hooks") {
+        "hook"
+    } else if check.contains("/loops/") || check.ends_with("/loops") {
+        "loop"
+    } else if check.contains("/agents/") || check.ends_with("/agents") {
+        "agent"
+    } else {
+        "skill"
+    }
+}
+
+fn default_aliases_for_name(name: &str) -> &'static [&'static str] {
+    match name {
+        "systematic-debugging" => &[
+            "prove it",
+            "reproducible failing case",
+            "root cause",
+            "flaky test",
+            "bisect",
+            "stack trace",
+        ],
+        "architecture-first-build" => &[
+            "architecture first",
+            "modular build",
+            "design boundaries",
+            "refactor",
+        ],
+        "secure-review-constitution" => &[
+            "tear apart",
+            "security audit",
+            "gitleaks",
+            "auth review",
+            "secret leak",
+        ],
+        "deep-retrieval-brief" => &[
+            "brainstorm",
+            "tradeoffs",
+            "research plan",
+            "brief",
+        ],
+        _ => &[],
+    }
 }
 
 fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -62,6 +202,12 @@ fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
+    let root_lower = root.to_string_lossy().to_ascii_lowercase();
+    let allow_top_level_docs = root_lower.contains("commands")
+        || root_lower.contains("hooks")
+        || root_lower.contains("loops")
+        || root_lower.contains("agents");
+
     for entry in entries.flatten() {
         let path = entry.path();
         let file_name = entry.file_name().to_string_lossy().into_owned();
@@ -75,35 +221,93 @@ fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             } else {
                 collect_skill_files(&path, depth + 1, out);
             }
-        } else if path.is_file()
-            && depth == 0
-            && path.extension().map(|e| e == "md").unwrap_or(false)
-            && file_name != "README.md"
-        {
-            out.push(path);
+        } else if path.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext == "md" && file_name != "README.md" && (depth == 0 || allow_top_level_docs) {
+                out.push(path);
+            } else if ext == "json" && allow_top_level_docs {
+                out.push(path);
+            }
         }
     }
 }
 
-/// Indexes cold/uninstalled skill vaults + workspace/global/mini-harness skills into SQLite FTS5
-/// using metadata ONLY (name, description, tags, token estimate) so caller context stays clean.
+fn parse_json_manifest(raw: &str) -> Option<ParsedAssetMeta> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let name = val.get("name").and_then(|v| v.as_str()).map(str::to_string)?;
+    let description = val
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let kind = val.get("kind").and_then(|v| v.as_str()).map(str::to_string);
+    let aliases = val
+        .get("aliases")
+        .or_else(|| val.get("triggers"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let tags = val
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let invocation = val.get("invocation").and_then(|v| v.as_str()).map(str::to_string);
+    let gate = val.get("gate").and_then(|v| v.as_str()).map(str::to_string);
+    Some(ParsedAssetMeta {
+        kind,
+        name: Some(name),
+        description,
+        aliases,
+        tags,
+        invocation,
+        gate,
+        body: raw.to_string(),
+    })
+}
+
+/// Indexes cold/uninstalled skill vaults + harness-neutral asset roots (skills, commands, hooks,
+/// loops, agents) into SQLite FTS5 using metadata ONLY (never bodies) so caller context stays lean.
 pub fn index_skill_catalog(
     cfg: &Config,
     disc: &DiscoveryData,
     trusted_cwd: Option<&Path>,
     store: &SqliteStore,
 ) -> Vec<SkillIndexEntry> {
+    index_skill_catalog_with_archive(cfg, disc, trusted_cwd, store, &archive_skills_root())
+}
+
+pub fn index_skill_catalog_with_archive(
+    cfg: &Config,
+    disc: &DiscoveryData,
+    trusted_cwd: Option<&Path>,
+    store: &SqliteStore,
+    cold_archive_root: &Path,
+) -> Vec<SkillIndexEntry> {
     let mut roots: Vec<(PathBuf, &str)> = Vec::new();
     for vault in &cfg.skill_vault_paths {
-        let p = PathBuf::from(vault);
+        let p = expand_tilde(vault);
         if p.exists() {
             roots.push((p, "cold_vault"));
         }
     }
     if let Some(cwd) = trusted_cwd {
-        let local_skills = cwd.join(".lingonberry").join("skills");
-        if local_skills.exists() {
-            roots.push((local_skills, "workspace"));
+        for sub in ["skills", "commands", "hooks", "loops", "agents"] {
+            let local_dir = cwd.join(".lingonberry").join(sub);
+            if local_dir.exists() {
+                roots.push((local_dir, "workspace"));
+            }
+        }
+        for sub in ["skills", "commands", "agents"] {
+            let local_claude = cwd.join(".claude").join(sub);
+            if local_claude.exists() {
+                roots.push((local_claude, "workspace"));
+            }
+        }
+    }
+    for root in &cfg.user_asset_roots {
+        let p = expand_tilde(root);
+        if p.exists() {
+            roots.push((p, "global"));
         }
     }
     for lib in &disc.library_dirs {
@@ -116,6 +320,9 @@ pub fn index_skill_catalog(
             };
             roots.push((p, kind));
         }
+    }
+    if cold_archive_root.exists() {
+        roots.push((cold_archive_root.to_path_buf(), "cold_archive"));
     }
 
     let mut seen_paths = BTreeSet::new();
@@ -132,31 +339,74 @@ pub fn index_skill_catalog(
             let Ok(raw) = fs::read_to_string(&file_path) else {
                 continue;
             };
-            let (fm_name, fm_desc, tags, _body) = parse_frontmatter(&raw);
-            let fallback_name = file_path
-                .parent()
-                .and_then(|p| p.file_name())
+            let is_json = file_path.extension().and_then(|e| e.to_str()) == Some("json");
+            let meta = if is_json {
+                let Some(parsed) = parse_json_manifest(&raw) else {
+                    continue;
+                };
+                parsed
+            } else {
+                parse_frontmatter(&raw)
+            };
+
+            let fallback_name = if file_path
+                .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("unnamed-skill")
-                .to_string();
-            let name = fm_name.unwrap_or(fallback_name);
-            let description = fm_desc.unwrap_or_else(|| format!("Skill from {}", vault_root.display()));
+                .map(|n| n.eq_ignore_ascii_case("SKILL.md"))
+                .unwrap_or(false)
+            {
+                file_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+            } else {
+                file_path.file_stem().and_then(|n| n.to_str())
+            }
+            .unwrap_or("unnamed-skill")
+            .to_string();
+
+            let name = meta.name.unwrap_or(fallback_name);
+            let kind = meta
+                .kind
+                .unwrap_or_else(|| infer_kind_from_path(&vault_root, &file_path).to_string());
+            let description = meta
+                .description
+                .unwrap_or_else(|| format!("{} from {}", kind, vault_root.display()));
             let est_tokens = (raw.len() / 4).max(16);
             let sha256 = sha256_short(&raw);
             let id = format!("{}:{}", name, &sha256[..6]);
             if !seen_ids.insert(id.clone()) {
                 continue;
             }
+
+            let mut aliases = meta.aliases;
+            for def_alias in default_aliases_for_name(&name) {
+                if !aliases.iter().any(|a| a.eq_ignore_ascii_case(def_alias)) {
+                    aliases.push((*def_alias).to_string());
+                }
+            }
+            if let Some(owner_aliases) = cfg.skill_aliases.get(&name).or_else(|| cfg.skill_aliases.get(&id)) {
+                for a in owner_aliases {
+                    if !aliases.iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                        aliases.push(a.clone());
+                    }
+                }
+            }
+
             entries.push(SkillIndexEntry {
                 id,
+                kind,
                 name,
+                aliases,
                 description,
-                tags,
+                tags: meta.tags,
                 vault_path: vault_root.to_string_lossy().into_owned(),
                 skill_path: canonical_str,
                 est_tokens,
                 sha256,
                 source_kind: source_kind.to_string(),
+                invocation: meta.invocation,
+                gate: meta.gate,
                 score: 1.0,
             });
         }
@@ -181,6 +431,12 @@ pub fn read_cold_skill(
     let limit = max_bytes.clamp(512, 65_536);
     let truncated = raw.len() > limit;
     let body_slice: String = raw.chars().take(limit).collect();
+    let _ = store.log_skill_event(
+        "read",
+        Some(id_or_name),
+        Some(&entry.id),
+        Some(&entry.name),
+    );
     Some(SkillDocument {
         entry,
         body: redact_secrets(&body_slice),

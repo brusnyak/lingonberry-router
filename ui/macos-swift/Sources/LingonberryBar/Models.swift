@@ -341,13 +341,17 @@ struct SkillIndexEntry: Codable, Identifiable {
     let vault_path: String
     let skill_path: String
     let source_kind: String
+    let kind: String?
     let tags: [String]
+    let aliases: [String]?
+    let invocation: String?
+    let gate: String?
     let est_tokens: Int
     let sha256: String
     let score: Double?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, description, vault_path, vault_root, skill_path, path, source_kind, source, tags, est_tokens, token_estimate, sha256, score
+        case id, name, description, vault_path, vault_root, skill_path, path, source_kind, source, kind, tags, aliases, invocation, gate, est_tokens, token_estimate, sha256, score
     }
 
     init(from decoder: Decoder) throws {
@@ -358,7 +362,11 @@ struct SkillIndexEntry: Codable, Identifiable {
         vault_path = (try? c.decode(String.self, forKey: .vault_path)) ?? (try? c.decode(String.self, forKey: .vault_root)) ?? ""
         skill_path = (try? c.decode(String.self, forKey: .skill_path)) ?? (try? c.decode(String.self, forKey: .path)) ?? ""
         source_kind = (try? c.decode(String.self, forKey: .source_kind)) ?? (try? c.decode(String.self, forKey: .source)) ?? "cold_vault"
+        kind = try? c.decodeIfPresent(String.self, forKey: .kind)
         tags = (try? c.decode([String].self, forKey: .tags)) ?? []
+        aliases = try? c.decodeIfPresent([String].self, forKey: .aliases)
+        invocation = try? c.decodeIfPresent(String.self, forKey: .invocation)
+        gate = try? c.decodeIfPresent(String.self, forKey: .gate)
         est_tokens = (try? c.decode(Int.self, forKey: .est_tokens)) ?? (try? c.decode(Int.self, forKey: .token_estimate)) ?? 0
         sha256 = (try? c.decode(String.self, forKey: .sha256)) ?? ""
         score = try? c.decodeIfPresent(Double.self, forKey: .score)
@@ -372,7 +380,11 @@ struct SkillIndexEntry: Codable, Identifiable {
         try c.encode(vault_path, forKey: .vault_path)
         try c.encode(skill_path, forKey: .skill_path)
         try c.encode(source_kind, forKey: .source_kind)
+        try c.encodeIfPresent(kind, forKey: .kind)
         try c.encode(tags, forKey: .tags)
+        try c.encodeIfPresent(aliases, forKey: .aliases)
+        try c.encodeIfPresent(invocation, forKey: .invocation)
+        try c.encodeIfPresent(gate, forKey: .gate)
         try c.encode(est_tokens, forKey: .est_tokens)
         try c.encode(sha256, forKey: .sha256)
         try c.encodeIfPresent(score, forKey: .score)
@@ -1066,5 +1078,34 @@ struct ChopEvalReport: Codable {
     let strategies: [ChopEvalMetrics]
     let cases: [ChopEvalCaseResult]
 }
+
+// MARK: - Compact Asset Brief (GET /api/brief)
+
+struct BriefHit: Codable, Identifiable {
+    let id: String
+    let kind: String
+    let name: String
+    let one_line: String
+    let path: String
+    let why: String
+    let score: Double
+}
+
+struct BriefFailureHint: Codable, Identifiable {
+    let run_id: String
+    let worker: String
+    let error: String
+
+    var id: String { run_id }
+}
+
+struct BriefResponse: Codable {
+    let task: String
+    let abstained: Bool
+    let hits: [BriefHit]
+    let reranked: Bool
+    let past_failures: [BriefFailureHint]
+}
+
 
 

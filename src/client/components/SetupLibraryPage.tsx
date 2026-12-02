@@ -73,7 +73,7 @@ export const SetupLibraryPage: React.FC<SetupLibraryPageProps> = ({
 
   // Doctor & Hygiene state
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
-  const [doctorCwd, setDoctorCwd] = useState('~/Developer/lingonberry-router');
+  const [doctorCwd, setDoctorCwd] = useState('~/Code/my-project');
   const [doctorLoading, setDoctorLoading] = useState(false);
   const [hygieneReport, setHygieneReport] = useState<HygieneReport | null>(null);
   const [hygieneBusy, setHygieneBusy] = useState(false);
@@ -319,7 +319,7 @@ export const SetupLibraryPage: React.FC<SetupLibraryPageProps> = ({
                   Native Agent MCP &amp; Hook Targets
                 </h2>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-                  Merges native MCP server blocks and anti-subagent rules without clobbering existing agent configs.
+                  Optional, reversible wiring for 5 lean MCP tools (lb_brief, lb_skill, lb_run, lb_fanout, lb_status) and UserPromptSubmit brief hook without clobbering configs.
                 </p>
               </div>
               <button

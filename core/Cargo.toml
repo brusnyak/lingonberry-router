@@ -9,6 +9,10 @@ license = "MIT"
 name = "lingonberry-core"
 path = "src/main.rs"
 
+[[bin]]
+name = "lingonberry"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0"
 axum = "0.7"

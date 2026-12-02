@@ -32,10 +32,12 @@ struct SetupPanelView: View {
     @ViewState private var specSandbox: String = "docker"
 
     // Vaults & Prompts
-    @ViewState private var vaultPathsText: String = "~/.lingonberry/skills, ~/.claude/skills"
+    @ViewState private var vaultPathsText: String = "~/.lingonberry/skills, ~/.claude/skills, ~/.agent-skills"
     @ViewState private var skillQuery: String = ""
+    @ViewState private var briefTaskInput: String = ""
+    @ViewState private var briefUseRerank: Bool = false
     @ViewState private var selectedPromptId: String = ""
-    @ViewState private var promptTargetVar: String = "core/src/server.rs"
+    @ViewState private var promptTargetVar: String = "core/src/main.rs"
 
     // Trust & Hygiene
     @ViewState private var trustPathInput: String = FileManager.default.currentDirectoryPath
@@ -382,20 +384,47 @@ struct SetupPanelView: View {
                             .foregroundStyle(theme.textMuted)
                     }
                 }
+
+                Divider().background(theme.borderSoft)
+
+                HStack(spacing: 10) {
+                    Toggle("Launch Lingonberry Router at Login", isOn: Binding(
+                        get: { store.launchAtLogin },
+                        set: { store.setLaunchAtLogin($0) }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .font(mono(10))
+                    Spacer()
+                    Text("CLI bundled in app")
+                        .font(mono(9.5))
+                        .foregroundStyle(theme.textDim)
+                }
             }
             .padding(12)
             .background(theme.card)
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
 
-            // Light global pointers
+            // Reversible MCP tools & UserPromptSubmit brief hook
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Global-First Agent Pointers")
+                HStack(spacing: 8) {
+                    Text("MCP Server, Brief Hook & Agent Wiring")
                         .font(mono(11, .semibold))
                         .foregroundStyle(theme.textMuted)
                     Spacer()
                     if let plan = store.selfConfigPlan {
+                        Button("Remove Wiring") {
+                            Task { await store.removeSelfConfig() }
+                        }
+                        .buttonStyle(.plain)
+                        .font(mono(10, .medium))
+                        .foregroundStyle(theme.err)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(theme.err.opacity(0.10))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .disabled(store.isBusyAction)
+
                         Button("Apply Selected") {
                             let chosen = selectedTargets.isEmpty
                                 ? plan.targets.map { $0.path }
@@ -457,7 +486,7 @@ struct SetupPanelView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
                 } else {
-                    Text("Loading self-configuration plan…")
+                    Text("Loading MCP & hook configuration plan…")
                         .font(mono(10))
                         .foregroundStyle(theme.textDim)
                 }
@@ -821,7 +850,7 @@ struct SetupPanelView: View {
                 }
 
                 HStack(spacing: 8) {
-                    TextField("Search FTS5 skill catalog…", text: $skillQuery)
+                    TextField("Search FTS5 catalog (skills, commands, hooks, loops, agents)…", text: $skillQuery)
                         .textFieldStyle(.roundedBorder)
                         .font(mono(10))
                     Button("Search") {
@@ -836,10 +865,65 @@ struct SetupPanelView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
 
+                HStack(spacing: 8) {
+                    TextField("Test compact brief (<1.5 KB) for a task…", text: $briefTaskInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(mono(10))
+                    Toggle("NIM rerank", isOn: $briefUseRerank)
+                        .toggleStyle(.checkbox)
+                        .font(mono(9.5))
+                    Button("Test Brief") {
+                        Task { await store.testBrief(task: briefTaskInput, rerank: briefUseRerank) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .medium))
+                    .foregroundStyle(theme.card)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(briefTaskInput.trimmingCharacters(in: .whitespaces).isEmpty ? theme.textDim : theme.ok)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    .disabled(store.isBusyAction || briefTaskInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+
+                if let brief = store.briefPreview {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(brief.abstained ? "Abstained (no strong asset match)" : "Top \(brief.hits.count) brief hit(s)")
+                                .font(mono(9.5, .semibold))
+                                .foregroundStyle(brief.abstained ? theme.warn : theme.ok)
+                            Spacer()
+                            if brief.reranked {
+                                Text("nim-1b reranked")
+                                    .font(mono(9))
+                                    .foregroundStyle(theme.accent)
+                            }
+                        }
+                        ForEach(brief.hits) { hit in
+                            HStack(spacing: 6) {
+                                Text("[\(hit.kind)] \(hit.name)")
+                                    .font(mono(9.5, .semibold))
+                                    .foregroundStyle(theme.text)
+                                Text(hit.one_line)
+                                    .font(mono(9))
+                                    .foregroundStyle(theme.textDim)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(String(format: "%.2f", hit.score))
+                                    .font(mono(9))
+                                    .foregroundStyle(theme.accent)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                    .padding(7)
+                    .background(theme.card2)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+
                 ForEach(store.skillSearchResults.prefix(6)) { skill in
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(skill.name)
+                            Text("\(skill.name)\((skill.kind ?? "").isEmpty ? "" : " · \(skill.kind!)")")
                                 .font(mono(10, .semibold))
                                 .foregroundStyle(theme.text)
                             Text(skill.description.isEmpty ? skill.skill_path : skill.description)

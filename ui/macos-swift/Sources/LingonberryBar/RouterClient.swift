@@ -266,6 +266,11 @@ actor RouterClient {
         return try JSONDecoder().decode(SelfConfigPlan.self, from: data)
     }
 
+    func removeSelfConfig() async throws -> SelfConfigPlan {
+        let data = try await perform(method: "POST", path: "/api/self-config/remove", body: [:])
+        return try JSONDecoder().decode(SelfConfigPlan.self, from: data)
+    }
+
     func toggleOvernight(enabled: Bool?, budgetUsd: Double?, maxRuns: Int?) async throws -> OvernightActionResponse {
         var body: [String: Any] = [:]
         if let enabled = enabled { body["enabled"] = enabled }
@@ -373,6 +378,19 @@ actor RouterClient {
         let path = components.string ?? "/api/skills/search"
         let data = try await perform(method: "GET", path: path)
         return try JSONDecoder().decode(SkillsSearchResponse.self, from: data)
+    }
+
+    func brief(task: String, rerank: Bool = false) async throws -> BriefResponse {
+        var components = URLComponents()
+        components.path = "/api/brief"
+        var items = [URLQueryItem(name: "task", value: task)]
+        if rerank {
+            items.append(URLQueryItem(name: "rerank", value: "true"))
+        }
+        components.queryItems = items
+        let path = components.string ?? "/api/brief"
+        let data = try await perform(method: "GET", path: path)
+        return try JSONDecoder().decode(BriefResponse.self, from: data)
     }
 
     func listPrompts(category: String? = nil) async throws -> PromptsListResponse {

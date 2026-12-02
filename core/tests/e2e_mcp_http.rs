@@ -74,12 +74,26 @@ async fn http_bearer_guard_and_doctor_trust_flow() {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "route {uri} should require bearer");
     }
 
+    // Protected GET routes also fail without bearer token
+    let unauth_doc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/doctor?strict=1&cwd={}", cwd_str))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_doc.status(), StatusCode::UNAUTHORIZED);
+
     // Strict doctor checks untrusted workspace and separates daemon_ok vs dispatch_ready
     let doc_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri(format!("/api/doctor?strict=1&cwd={}", cwd_str))
+                .header("authorization", &auth)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -117,6 +131,7 @@ async fn http_bearer_guard_and_doctor_trust_flow() {
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/doctor?cwd={}", cwd_str))
+                    .header("authorization", &auth)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -178,6 +193,7 @@ async fn http_cold_skill_vault_search_redaction_and_prompts_render() {
             .oneshot(
                 Request::builder()
                     .uri("/api/skills/search?q=Cargo")
+                    .header("authorization", &auth)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -193,12 +209,31 @@ async fn http_cold_skill_vault_search_redaction_and_prompts_render() {
         .expect("indexed cold skill found via FTS5");
     let skill_id = first["id"].as_str().unwrap();
 
+    // Compact HTTP brief respects 1500B cap
+    let brief_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/brief?task=verify%20cargo%20tests")
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(brief_resp.status(), StatusCode::OK);
+    let brief_bytes = to_bytes(brief_resp.into_body(), 64 * 1024).await.unwrap();
+    assert!(brief_bytes.len() <= 1500, "brief exceeded 1500B: {}", brief_bytes.len());
+    let brief_json: Value = serde_json::from_slice(&brief_bytes).unwrap();
+    assert_eq!(brief_json["abstained"], false);
+
     // Lazy read redacts leaked secrets
     let read_body = response_json(
         app.clone()
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/skills/read?id={skill_id}"))
+                    .header("authorization", &auth)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -266,7 +301,7 @@ async fn mcp_end_to_end_fanout_and_graph_human_checkpoint_resume() {
     )
     .await;
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 5);
 
     // 2. Parallel fanout
     let fanout_resp = handle_mcp_request(
@@ -450,3 +485,93 @@ async fn mcp_end_to_end_fanout_and_graph_human_checkpoint_resume() {
             .unwrap();
     assert_eq!(hermes_json["ok"], true);
 }
+
+#[tokio::test]
+async fn http_check_and_mcp_check_audit_enforces_auth_and_scans_bloat() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("project");
+    fs::create_dir_all(ws.join(".claude/skills/stale-helper")).unwrap();
+    fs::write(ws.join("AGENTS.md"), "rule\n".repeat(1200)).unwrap();
+    fs::write(
+        ws.join(".claude/skills/stale-helper/SKILL.md"),
+        "---\nname: stale-helper\ndescription: Unused helper skill for E2E bloat scan.\n---\nLegacy workflow.\n",
+    )
+    .unwrap();
+
+    let state = build_test_state(vec![]);
+    let auth = format!("Bearer {}", state.api_token);
+    let proxy_auth = format!("Bearer {}", state.proxy_token);
+    let app = build_router(state.clone());
+
+    // Unauthenticated & proxy_token rejected on /api/check and /api/check/archive
+    let unauth = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/check").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let proxy_blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/check/archive")
+                .header("authorization", &proxy_auth)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"targets":["stale-helper"]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxy_blocked.status(), StatusCode::UNAUTHORIZED);
+
+    // Authenticated GET /api/check scans workspace bloat & skill telemetry
+    let cwd_q = ws.to_string_lossy().to_string();
+    let check_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/check?cwd={}&stale_days=0&task=unused%20helper", cwd_q))
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(check_resp.status(), StatusCode::OK);
+    let check_json = response_json(check_resp).await;
+    assert!(check_json["summary"]["always_loaded_bytes"].as_u64().unwrap() > 4096);
+    assert!(check_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["kind"] == "bloated_config" && f["name"] == "AGENTS.md"));
+    assert!(check_json["brief"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["name"] == "stale-helper"));
+
+    // MCP lb_status action=check returns structured CheckReport within 5-tool schema
+    let mcp_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "lb_status",
+                "arguments": {
+                    "action": "check",
+                    "cwd": cwd_q,
+                    "stale_days": 0
+                }
+            }
+        }),
+        &state,
+    )
+    .await;
+    let mcp_json: Value =
+        serde_json::from_str(mcp_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(mcp_json["summary"]["active_skills_count"].as_u64().unwrap() >= 1);
+}
+

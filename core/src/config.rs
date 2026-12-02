@@ -133,6 +133,18 @@ pub struct Config {
     /// Auto-promote complex/critical prompts with disjoint targets into multi-branch DAGs.
     #[serde(default = "default_true")]
     pub auto_promote_dag: bool,
+    /// Harness-neutral asset directories (skills, commands, hooks, loops, agents) scanned for unified FTS5 lookup.
+    #[serde(default = "default_user_asset_roots")]
+    pub user_asset_roots: Vec<String>,
+    /// Owner natural-language phrase aliases per skill/command/hook/loop/agent id or name.
+    #[serde(default)]
+    pub skill_aliases: BTreeMap<String, Vec<String>>,
+    /// Enable fast optional NVIDIA NIM rerank tie-breaker when top-1 and top-2 lexical scores are close.
+    #[serde(default = "default_true")]
+    pub rerank_enabled: bool,
+    /// Reranker model id (defaults to nvidia/nemotron-3.5-rerank-1b).
+    #[serde(default = "default_rerank_model")]
+    pub rerank_model: String,
 }
 
 fn default_hygiene_retention_days() -> u64 {
@@ -145,6 +157,22 @@ fn default_hygiene_worktree_days() -> u64 {
 
 fn default_stall_timeout_s() -> u64 {
     120
+}
+
+fn default_rerank_model() -> String {
+    "nvidia/nemotron-3.5-rerank-1b".to_string()
+}
+
+fn default_user_asset_roots() -> Vec<String> {
+    vec![
+        "~/.claude/skills".into(),
+        "~/.claude/commands".into(),
+        "~/.claude/agents".into(),
+        "~/.codex/skills".into(),
+        "~/.config/opencode/skills".into(),
+        "~/.config/opencode/commands".into(),
+        "~/.agent-skills".into(),
+    ]
 }
 
 fn default_provider_rpm() -> BTreeMap<String, usize> {
@@ -185,6 +213,10 @@ impl Default for Config {
             hermes_auto_apply_passed: false,
             stall_timeout_s: default_stall_timeout_s(),
             auto_promote_dag: true,
+            user_asset_roots: default_user_asset_roots(),
+            skill_aliases: BTreeMap::new(),
+            rerank_enabled: true,
+            rerank_model: default_rerank_model(),
         }
     }
 }

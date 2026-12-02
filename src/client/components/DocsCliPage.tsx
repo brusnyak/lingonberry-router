@@ -8,11 +8,15 @@ interface DocsCliPageProps {
 const CLI_ROWS = [
   {
     cmd: 'init [--force] [--yes]',
-    desc: 'Create ~/.lingonberry, api.token (0600), mini-harness, and install/configure pi-rust.',
+    desc: 'Create ~/.lingonberry, api.token (0600), starter harness, and proxy setup.',
+  },
+  {
+    cmd: 'brief "<task>" [--hook] [--rerank]',
+    desc: 'Return <1.5 KB top-3 matched skills/commands/hooks/loops/agents (or abstain cleanly on chatter).',
   },
   {
     cmd: 'doctor',
-    desc: 'Read-only check verifying config, token, mini-harness, pi-rust, and worker count.',
+    desc: 'Read-only check verifying config, token, starter harness, and worker readiness.',
   },
   {
     cmd: 'discover',
@@ -20,7 +24,7 @@ const CLI_ROWS = [
   },
   {
     cmd: 'route "<prompt>" [--worktree]',
-    desc: 'Run 2-stage complexity + BM25 skill router (<5ms) and print cryptographic receipt.',
+    desc: 'Run 2-stage complexity + FTS5 skill router (<5ms) and print cryptographic receipt.',
   },
   {
     cmd: 'run "<prompt>" [--worker <id>] [--sandbox seatbelt|docker] [--spec <id>] [--gate <cmd>] [--worktree]',
@@ -32,19 +36,24 @@ const CLI_ROWS = [
   },
   {
     cmd: 'serve [127.0.0.1:8799]',
-    desc: 'Start loopback axum API (bearer-authenticated mutating routes), SQLite WAL, and 5s Watchdog ticker.',
+    desc: 'Start loopback axum API (bearer token enforced), SQLite WAL, and 5s Watchdog ticker.',
   },
   {
-    cmd: 'self-config [--apply]',
-    desc: 'Write canonical SKILL.md, MEMORY.md, and MCP config plus 2-line light pointers.',
+    cmd: 'self-config [--apply | --remove]',
+    desc: 'Inspect, apply, or cleanly reverse 5-tool MCP + optional UserPromptSubmit hook wiring.',
   },
   {
     cmd: 'mcp',
-    desc: 'Run JSON-RPC 2.0 MCP stdio bridge for day-to-day Claude/Codex chat continuity.',
+    desc: 'Run lean 5-tool JSON-RPC 2.0 MCP stdio bridge (lb_brief, lb_skill, lb_run, lb_fanout, lb_status).',
   },
 ];
 
 const HTTP_ROWS = [
+  {
+    method: 'GET',
+    path: '/api/brief?task=…&rerank=true',
+    desc: 'Bearer-protected <1.5 KB compact asset brief with optional NIM nemotron-3.5-rerank-1b tie-breaking.',
+  },
   {
     method: 'GET',
     path: '/api/snapshot',
@@ -54,6 +63,11 @@ const HTTP_ROWS = [
     method: 'POST',
     path: '/api/run',
     desc: 'Bearer-protected dispatch supporting worktree, sandbox_tier, path_globs, and spec_id locking.',
+  },
+  {
+    method: 'POST',
+    path: '/api/self-config/remove',
+    desc: 'Cleanly remove MCP server entries and UserPromptSubmit hooks without touching other settings.',
   },
   {
     method: 'GET/POST',

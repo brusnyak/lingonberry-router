@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Copy,
   Download,
   GitFork,
   Monitor,
@@ -12,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { DocsCliPage } from './components/DocsCliPage';
+import { MacDmgInstallerCard } from './components/MacDmgInstallerCard';
 import { MenuBarGiga } from './components/MenuBarGiga';
 import { SetupLibraryPage } from './components/SetupLibraryPage';
 import { SpecsGatewayCronPage } from './components/SpecsGatewayCronPage';
@@ -62,7 +62,6 @@ import { useTheme, type ThemeMode } from './lib/theme';
 
 type PageTab = 'overview' | 'setup' | 'menubar' | 'swarm' | 'specs' | 'docs';
 type ArchTab = 'brain' | 'isolation' | 'specs';
-type InstallOs = 'macos' | 'linux' | 'windows';
 
 export default function App() {
   const { mode, setMode } = useTheme();
@@ -102,7 +101,6 @@ export default function App() {
   const [archOpen, setArchOpen] = useState(false);
   const [archTab, setArchTab] = useState<ArchTab>('brain');
   const [installOpen, setInstallOpen] = useState(false);
-  const [installOs, setInstallOs] = useState<InstallOs>('macos');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -179,22 +177,13 @@ export default function App() {
     [snap]
   );
 
-  const copyCommand = async (cmd: string) => {
-    try {
-      await navigator.clipboard.writeText(cmd);
-      showToast('Copied to clipboard');
-    } catch {
-      showToast(cmd);
-    }
-  };
-
   if (!state || !snap) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center gap-2 bg-[#FAFAFA] dark:bg-[#09090B] text-xs font-mono text-zinc-600 dark:text-zinc-400 p-6 text-center">
         {coreOffline ? (
           <>
             <span className="text-zinc-950 dark:text-zinc-100 font-semibold">Core offline</span>
-            <span>Nothing is listening on 127.0.0.1:8799. Launch LingonberryBar to start it.</span>
+            <span>Nothing is listening on 127.0.0.1:8799. Launch Lingonberry Router.app to start it.</span>
           </>
         ) : (
           'Connecting to Lingonberry Router…'
@@ -245,30 +234,6 @@ export default function App() {
     { id: 'swarm', label: 'Swarm' },
     { id: 'specs', label: 'Specs' },
   ];
-
-  const installData: Record<
-    InstallOs,
-    { title: string; spec: string; cmd: string; trayCmd: string }
-  > = {
-    macos: {
-      title: 'macOS Core + SwiftUI MenuBarExtra (Primary)',
-      spec: 'Apple Silicon (arm64) & Intel · Rust + Swift 5.9+',
-      cmd: 'git clone https://github.com/brusnyak/lingonberry-router.git && cd lingonberry-router && ./scripts/install_mac.sh --install',
-      trayCmd: 'open "/Applications/Lingonberry Router.app"   # or: cd ui/macos-swift && swift run lingonberry-tray',
-    },
-    linux: {
-      title: 'Linux Core CLI + GTK4 & ksni Tray (Phase 2)',
-      spec: 'x86_64 / arm64 · systemd & crontab monitor',
-      cmd: 'git clone https://github.com/brusnyak/lingonberry-router.git && cd lingonberry-router/core && cargo install --path . && lingonberry-core init --yes',
-      trayCmd: 'cd ui/linux && cargo run --release',
-    },
-    windows: {
-      title: 'Windows 11 / 10 Core CLI + WPF Tray (Phase 2)',
-      spec: 'x64 / arm64 · PowerShell + .NET 8 NotifyIcon',
-      cmd: 'git clone https://github.com/brusnyak/lingonberry-router.git; cd lingonberry-router\\core; cargo install --path .; lingonberry-core init --yes',
-      trayCmd: 'dotnet run --project ui/windows/LingonberryTray.csproj',
-    },
-  };
 
   const quickRoutes = [
     {
@@ -394,10 +359,7 @@ export default function App() {
             onShowToast={showToast}
             onOpenTelemetryModal={() => setTelemetryOpen(true)}
             onOpenArchModal={() => setArchOpen(true)}
-            onOpenDownloadModal={(os = 'macos') => {
-              setInstallOs(os);
-              setInstallOpen(true);
-            }}
+            onOpenDownloadModal={() => setInstallOpen(true)}
             onNavigateTab={navigateTab}
             onRefresh={() => runAction(() => triggerRescan())}
             onRoute={(p) => runAction(() => routeDryRun(p))}
@@ -557,7 +519,7 @@ export default function App() {
               CLI &amp; API
             </button>
             <a
-              href="https://github.com/brusnyak/lingonberry-router"
+              href="https://github.com/lingonberry-router/lingonberry-router"
               target="_blank"
               rel="noreferrer"
               className="hover:text-zinc-950 dark:hover:text-white"
@@ -881,24 +843,24 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL 4: INSTALL & BUILD GUIDE */}
+      {/* MODAL 4: MACOS DMG INSTALLER */}
       {installOpen && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Install Lingonberry Router"
+          aria-label="Install Lingonberry Router for macOS"
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
         >
           <div
             className="absolute inset-0 bg-zinc-950/60 backdrop-blur-xs"
             onClick={() => setInstallOpen(false)}
           />
-          <div className="relative w-full max-w-lg rounded-xl bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 shadow-2xl p-6 z-10 space-y-4">
+          <div className="relative w-full max-w-2xl rounded-xl bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 shadow-2xl p-6 z-10 space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-zinc-200 dark:border-zinc-800">
               <div className="flex items-center gap-2">
                 <Download className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                 <h3 className="text-sm font-semibold text-zinc-950 dark:text-white">
-                  Install &amp; Run Lingonberry Router
+                  Install Lingonberry Router (.dmg · Homebrew · Source)
                 </h3>
               </div>
               <button
@@ -910,69 +872,7 @@ export default function App() {
               </button>
             </div>
 
-            <div className="flex items-center gap-1 p-1 rounded-lg bg-zinc-100 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800">
-              {(['macos', 'linux', 'windows'] as const).map((os) => (
-                <button
-                  key={os}
-                  type="button"
-                  onClick={() => setInstallOs(os)}
-                  className={`flex-1 py-1.5 rounded-md font-mono text-xs transition-colors whitespace-nowrap shrink-0 ${
-                    installOs === os
-                      ? 'bg-white dark:bg-zinc-800 text-zinc-950 dark:text-white font-semibold'
-                      : 'text-zinc-500 dark:text-zinc-400'
-                  }`}
-                >
-                  {os === 'macos' ? 'macOS' : os === 'linux' ? 'Linux' : 'Windows'}
-                </button>
-              ))}
-            </div>
-
-            <div className="p-4 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 space-y-3.5">
-              <div>
-                <div className="text-xs font-semibold text-zinc-950 dark:text-white">
-                  {installData[installOs].title}
-                </div>
-                <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 mt-0.5">
-                  {installData[installOs].spec}
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <div className="text-[11px] font-mono text-zinc-400">
-                  1. Install Core, Self-Config &amp; App Bundle
-                </div>
-                <div className="p-2.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
-                  <code className="font-mono text-[11px] text-zinc-800 dark:text-zinc-300 break-all">
-                    {installData[installOs].cmd}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => void copyCommand(installData[installOs].cmd)}
-                    className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white shrink-0"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <div className="text-[11px] font-mono text-zinc-400">
-                  2. Launch Menu Bar / Tray
-                </div>
-                <div className="p-2.5 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
-                  <code className="font-mono text-[11px] text-zinc-800 dark:text-zinc-300 break-all">
-                    {installData[installOs].trayCmd}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => void copyCommand(installData[installOs].trayCmd)}
-                    className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white shrink-0"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
+            <MacDmgInstallerCard onShowToast={showToast} compact />
           </div>
         </div>
       )}

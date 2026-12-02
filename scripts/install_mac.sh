@@ -4,48 +4,74 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
-echo "==> Lingonberry Router · macOS Clean Bootstrap"
+APPLY_SELF_CONFIG=0
+CREATE_DMG=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --install) ;; # default behavior installs /Applications/Lingonberry Router.app
+    --dmg) CREATE_DMG=1 ;;
+    --apply-self-config) APPLY_SELF_CONFIG=1 ;;
+    *)
+      echo "error: unknown option '$arg'" >&2
+      exit 1
+      ;;
+  esac
+done
+
+echo "==> Lingonberry Router · Standalone macOS Installer"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: scripts/install_mac.sh is for macOS (Darwin)." >&2
   exit 1
 fi
 
-for cmd in cargo rustc swift git; do
+for cmd in swift cargo rustc git; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "error: missing required tool '$cmd'. Install Xcode CLT + Rustup first." >&2
+    echo "error: missing '$cmd'. Install Xcode Command Line Tools (xcode-select --install) and Rust (https://rustup.rs) first." >&2
     exit 1
   fi
 done
 
-echo "==> 1/5 Testing & installing lingonberry-core..."
+echo "==> 1/4 Running Rust core tests & release build..."
 (
   cd "$ROOT_DIR/core"
-  cargo test
-  cargo install --path . --force
+  cargo test --locked
+  cargo build --release --locked
 )
 
-CORE_BIN="$(command -v lingonberry-core || echo "$HOME/.cargo/bin/lingonberry-core")"
-if [[ ! -x "$CORE_BIN" ]]; then
-  echo "error: lingonberry-core binary not found after cargo install." >&2
+echo "==> 2/4 Building & installing /Applications/Lingonberry Router.app..."
+BUILD_FLAGS=("--install" "--skip-core")
+if [[ "$CREATE_DMG" -eq 1 ]]; then
+  BUILD_FLAGS+=("--dmg")
+fi
+"$ROOT_DIR/scripts/build_mac_app.sh" "${BUILD_FLAGS[@]}"
+
+BUNDLED_CORE="/Applications/Lingonberry Router.app/Contents/MacOS/lingonberry-core"
+if [[ ! -x "$BUNDLED_CORE" ]]; then
+  echo "error: bundled lingonberry-core missing at $BUNDLED_CORE" >&2
   exit 1
 fi
 
-echo "==> 2/5 Initializing ~/.lingonberry, api.token, mini-harness & pi-rust..."
-"$CORE_BIN" init --yes
+echo "==> 3/4 Initializing ~/.lingonberry (first-run config, mini-harness, api.token)..."
+"$BUNDLED_CORE" init --yes
 
-echo "==> 3/5 Applying global-first skill & agent pointers..."
-"$CORE_BIN" self-config --apply
+if [[ "$APPLY_SELF_CONFIG" -eq 1 ]]; then
+  echo "==> Applying MCP + optional UserPromptSubmit hook wiring..."
+  "$BUNDLED_CORE" self-config --apply
+fi
 
-echo "==> 4/5 Running readiness doctor..."
-DOCTOR_JSON="$("$CORE_BIN" doctor)"
-echo "$DOCTOR_JSON"
+if [[ -w /usr/local/bin ]]; then
+  ln -sf "$BUNDLED_CORE" /usr/local/bin/lingonberry-core
+  echo "Linked /usr/local/bin/lingonberry-core"
+elif [[ -d "$HOME/.local/bin" && -w "$HOME/.local/bin" ]]; then
+  ln -sf "$BUNDLED_CORE" "$HOME/.local/bin/lingonberry-core"
+  echo "Linked $HOME/.local/bin/lingonberry-core"
+fi
 
-echo "==> 5/5 Building LingonberryBar.app bundle with app icon..."
-"$ROOT_DIR/scripts/build_mac_app.sh" "${1:-}"
+echo "==> 4/4 Launching Lingonberry Router.app..."
+open "/Applications/Lingonberry Router.app"
 
 echo ""
-echo "Bootstrap complete."
-echo "Next steps:"
-echo "  1. Open $ROOT_DIR/dist/LingonberryBar.app (or run: cd ui/macos-swift && swift run lingonberry-tray)"
-echo "  2. In the menu bar popover -> Setup -> Keys, paste at least one free NVIDIA NIM / Groq / Gemini key (or run Ollama locally)."
+echo "Installed /Applications/Lingonberry Router.app."
+echo "Add keys or configure agent MCP/hook wiring anytime from the menu bar -> Setup."

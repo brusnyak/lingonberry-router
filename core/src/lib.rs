@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod capabilities;
 pub mod channels;
+pub mod check;
 pub mod chopper;
 pub mod config;
 pub mod cron;

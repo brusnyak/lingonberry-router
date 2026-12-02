@@ -999,10 +999,18 @@ pub struct EnvScope {
     pub fnox_non_interactive: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_asset_kind() -> String {
+    "skill".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SkillIndexEntry {
     pub id: String,
+    #[serde(default = "default_asset_kind")]
+    pub kind: String, // "skill" | "command" | "hook" | "loop" | "agent"
     pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
     pub description: String,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -1012,6 +1020,10 @@ pub struct SkillIndexEntry {
     pub sha256: String,
     pub source_kind: String, // "cold_vault" | "workspace" | "global" | "mini_harness"
     #[serde(default)]
+    pub invocation: Option<String>,
+    #[serde(default)]
+    pub gate: Option<String>,
+    #[serde(default)]
     pub score: f64,
 }
 
@@ -1020,6 +1032,34 @@ pub struct SkillDocument {
     pub entry: SkillIndexEntry,
     pub body: String,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BriefHit {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub one_line: String,
+    pub path: String,
+    pub why: String,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BriefFailureHint {
+    pub run_id: String,
+    pub worker: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BriefResponse {
+    pub task: String,
+    pub hits: Vec<BriefHit>,
+    pub abstained: bool,
+    pub reranked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past_failures: Vec<BriefFailureHint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1259,5 +1299,105 @@ pub struct StatusHeartbeat {
     pub ram_used_pct: f64,
     pub rss_mb: f64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlwaysLoadedFile {
+    pub name: String,
+    pub path: String,
+    pub bytes: usize,
+    pub est_tokens: usize,
+    pub scope: String,
+    pub bloated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillUsageStat {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub source_kind: String,
+    pub skill_path: String,
+    pub est_tokens: usize,
+    pub bytes: usize,
+    pub suggested_count: usize,
+    pub read_count: usize,
+    pub last_used_at: Option<f64>,
+    pub days_since_use: Option<u64>,
+    pub status: String, // "active" | "stale_unused" | "oversized" | "duplicate" | "cold_archive"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckFinding {
+    pub kind: String,     // "stale_unused" | "oversized" | "duplicate_trigger" | "bloated_config"
+    pub severity: String, // "warn" | "info"
+    pub name: String,
+    pub path: String,
+    pub bytes: usize,
+    pub est_tokens: usize,
+    pub days_unused: Option<u64>,
+    pub reason: String,
+    pub suggested_action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchivedSkillRecord {
+    pub id: String,
+    pub name: String,
+    pub original_path: String,
+    pub archive_path: String,
+    pub archived_at: String,
+    pub sha256: String,
+    pub est_tokens: usize,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CheckSummary {
+    pub always_loaded_bytes: usize,
+    pub always_loaded_tokens: usize,
+    pub active_skills_count: usize,
+    pub cold_archive_count: usize,
+    pub stale_count: usize,
+    pub oversized_count: usize,
+    pub duplicate_count: usize,
+    pub reclaimable_bytes: usize,
+    pub reclaimable_tokens: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckReport {
+    pub scanned_path: String,
+    pub generated_at: String,
+    pub summary: CheckSummary,
+    #[serde(default)]
+    pub always_loaded_files: Vec<AlwaysLoadedFile>,
+    #[serde(default)]
+    pub findings: Vec<CheckFinding>,
+    #[serde(default)]
+    pub skill_stats: Vec<SkillUsageStat>,
+    #[serde(default)]
+    pub archived: Vec<ArchivedSkillRecord>,
+    #[serde(default)]
+    pub suggested_commands: Vec<String>,
+    pub brief: Option<BriefResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveApplyResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub archived: Vec<ArchivedSkillRecord>,
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    pub report: CheckReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreSkillResult {
+    pub ok: bool,
+    pub restored: ArchivedSkillRecord,
+    pub report: CheckReport,
+}
+
 
 

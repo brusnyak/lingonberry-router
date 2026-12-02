@@ -6,29 +6,40 @@ Use this guide to wipe older local Lingonberry state on your Mac, let your local
 
 ## 1. Optional Clean-Slate Local Wipe (macOS)
 
-Run this in Terminal if you had an older test build or partial config on your Mac:
+Run this in Terminal when you are ready to replace an older local install cleanly:
 
 ```sh
 pkill -f lingonberry-core || true
 pkill -f lingonberry-tray || true
-rm -rf ~/.lingonberry ~/.cargo/bin/lingonberry-core "/Applications/Lingonberry Router.app"
+lingonberry-core self-config --remove 2>/dev/null || true
+rm -rf ~/.lingonberry ~/.cargo/bin/lingonberry-core /usr/local/bin/lingonberry-core "/Applications/Lingonberry Router.app"
 ```
 
-*(Note: `~/.ssh`, your macOS Login Keychain, and existing `~/.claude` / `~/.codex` folders stay untouched—only Lingonberry state is cleared.)*
+*(Note: `~/.ssh`, your macOS Login Keychain entries, and your unrelated `~/.claude` / `~/.codex` settings stay untouched.)*
 
 ---
 
-## 2. Copy-Ready Mac Agent Bootstrap Prompt
+## 2. Build Standalone `.app` / `.dmg` (or Clean Bootstrap)
 
-Paste this prompt to Claude Code, Codex, OpenCode, or Pi on your Mac (replace `<GITHUB_REPO_URL>` with your repository URL):
+```sh
+./scripts/build_mac_app.sh --install --dmg
+open "/Applications/Lingonberry Router.app"
+```
 
-```text
-Clone <GITHUB_REPO_URL> into ~/Code/lingonberry-router (or pull clean if present) and bootstrap Lingonberry Router for macOS:
-1. Verify prerequisites (`cargo`, `rustc`, `swift`, `git`; also check `sandbox-exec`, optional `docker`, and `ollama`).
-2. Run `./scripts/install_mac.sh --install` from the repository root so `lingonberry-core` tests pass, `pi-rust` is verified/installed, `~/.lingonberry` + `api.token` + mini-harness skills are initialized, `self-config --apply` indexes global skills + agent pointers, `doctor` passes, and `/Applications/Lingonberry Router.app` is built.
-3. Run `lingonberry-core discover` and `lingonberry-core route "Audit auth token guard" --worktree`.
-4. Open "/Applications/Lingonberry Router.app" (or run `swift run lingonberry-tray`) and verify `curl -sf http://127.0.0.1:8799/health` returns `ok`.
-5. Follow Section 3 & Section 4 of `docs/MAC_BOOTSTRAP.md` to verify real E2E + git worktree lifecycle isolation, then ask ONLY for the API keys I want stored in macOS Keychain (e.g., free NVIDIA NIM, Groq, Google AI Studio, or optional Telegram/Slack tokens)—never write raw keys to plaintext config files.
+Or run the one-command source installer:
+
+```sh
+./scripts/install_mac.sh
+```
+
+On first launch, `Lingonberry Router.app` initializes `~/.lingonberry`, generates a `0600` bearer token, starts `lingonberry-core` on `127.0.0.1:8799`, and lets you add keys or optionally wire 5-tool MCP + `UserPromptSubmit` hooks via **Setup**.
+
+Verify selection and health:
+
+```sh
+lingonberry-core brief "fix flaky sqlite concurrency test"
+bash evals/run_promptfoo.sh
+curl -sf http://127.0.0.1:8799/health
 ```
 
 ---

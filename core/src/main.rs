@@ -1,8 +1,13 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use lingonberry_core::agents::{
-    apply_self_config_targets, build_self_config_plan, route_prompt_with_context,
-    shared_http_client,
+    apply_self_config_targets, build_brief_response, build_self_config_plan,
+    format_brief_hook_text, remove_self_config_targets, route_prompt_with_context,
+    serialize_brief_under_limit, shared_http_client,
+};
+use lingonberry_core::check::{
+    archive_skills_to_cold_vault, format_check_human_summary, restore_archived_skill,
+    run_check_audit,
 };
 use lingonberry_core::chopper::run_chop_eval;
 use lingonberry_core::config::{
@@ -209,10 +214,12 @@ enum Commands {
         #[arg(long = "profile")]
         profiles: Vec<String>,
     },
-    /// Preview or apply native MCP wiring + anti-subagent rules across Claude, Codex, OpenCode
+    /// Preview, apply, or remove native MCP + UserPromptSubmit brief hook wiring across Claude, Codex, OpenCode
     SelfConfig {
         #[arg(long)]
         apply: bool,
+        #[arg(long)]
+        remove: bool,
     },
     /// Cryptographically trust or inspect a project workspace for scoped fnox/.env isolation
     Trust {
@@ -239,9 +246,14 @@ enum Commands {
         #[arg(long)]
         vacuum: bool,
     },
-    /// Brief(task): skill + recipe + past failure ≤1.5 KB for planning context
+    /// Compact skill/command/hook/loop brief + failure hints (<1.5 KB) for planning context
     Brief {
+        #[arg(default_value = "")]
         task: String,
+        #[arg(long)]
+        rerank: bool,
+        #[arg(long)]
+        hook: bool,
     },
     /// Run the 20-prompt empirical prompt-chopping benchmark (SingleShot vs Structural vs LlmDagPlanner)
     EvalChop {
@@ -263,7 +275,32 @@ enum Commands {
         #[arg(default_value = "127.0.0.1:8799")]
         addr: String,
     },
-    /// Run stdio JSON-RPC 2.0 MCP tool server (17 execution, DAG, eval-chop, hermes, vault, prompt, and trust tools)
+    /// Pre-flight audit of always-loaded context bloat, skill telemetry, cold archiving, and optional task brief
+    Check {
+        /// Workspace path to scan (or task description if path is omitted)
+        path: Option<String>,
+        /// Optional task description to embed a <1.5 KB top-3 skill brief
+        task: Option<String>,
+        /// Apply cold-vault archival for flagged targets (--archive <name>... or --all-stale)
+        #[arg(long)]
+        apply: bool,
+        /// Specific stale or duplicate skill names/IDs to archive into ~/.lingonberry/archive/skills/
+        #[arg(long = "archive")]
+        archive: Vec<String>,
+        /// Archive all flagged stale_unused and duplicate skills (requires --apply)
+        #[arg(long)]
+        all_stale: bool,
+        /// Restore an archived skill back to its original path verbatim
+        #[arg(long)]
+        restore: Option<String>,
+        /// Unused day threshold before flagging skills as stale
+        #[arg(long, default_value_t = 30)]
+        stale_days: u64,
+        /// Output machine-readable JSON instead of compact summary
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run stdio JSON-RPC 2.0 MCP tool server (5 lean tools: lb_brief, lb_skill, lb_run, lb_fanout, lb_status)
     Mcp,
 }
 
@@ -326,7 +363,7 @@ async fn main() -> Result<()> {
                     "y".to_string()
                 } else {
                     prompt_line(
-                        "Wire native MCP tools + anti-subagent rules into Claude/Codex/OpenCode now? [Y/n]: ",
+                        "Wire native MCP tools + UserPromptSubmit brief hook into Claude/Codex/OpenCode now? [Y/n]: ",
                     )
                 };
                 if apply_ans.is_empty() || matches!(apply_ans.to_ascii_lowercase().as_str(), "y" | "yes") {
@@ -597,19 +634,32 @@ async fn main() -> Result<()> {
             let final_runs: Vec<_> = ids.iter().filter_map(|id| state.store.get_run(id)).collect();
             println!("{}", serde_json::to_string_pretty(&final_runs)?);
         }
-        Commands::SelfConfig { apply } => {
+        Commands::SelfConfig { apply, remove } => {
             let cfg = load_config()?;
             let disc = scan_discovery();
             let mut applied = BTreeSet::new();
             let plan = build_self_config_plan(&disc, &cfg, &applied);
-            if apply {
-                let all_paths: BTreeSet<String> = plan.targets.iter().map(|t| t.path.clone()).collect();
-                for p in apply_self_config_targets(&plan, &all_paths) {
-                    applied.insert(p);
+            if remove {
+                let removed = remove_self_config_targets(&plan);
+                let refreshed = build_self_config_plan(&disc, &cfg, &applied);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "removed": removed,
+                        "plan": refreshed,
+                    }))?
+                );
+            } else {
+                if apply {
+                    let all_paths: BTreeSet<String> =
+                        plan.targets.iter().map(|t| t.path.clone()).collect();
+                    for p in apply_self_config_targets(&plan, &all_paths) {
+                        applied.insert(p);
+                    }
                 }
+                let refreshed = build_self_config_plan(&disc, &cfg, &applied);
+                println!("{}", serde_json::to_string_pretty(&refreshed)?);
             }
-            let refreshed = build_self_config_plan(&disc, &cfg, &applied);
-            println!("{}", serde_json::to_string_pretty(&refreshed)?);
         }
         Commands::Trust {
             path,
@@ -784,50 +834,53 @@ async fn main() -> Result<()> {
             );
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        Commands::Brief { task } => {
+        Commands::Brief { task, rerank, hook } => {
+            let mut resolved_task = task.trim().to_string();
+            if resolved_task.is_empty() {
+                use std::io::Read;
+                let mut buf = String::new();
+                let _ = io::stdin().read_to_string(&mut buf);
+                let trimmed = buf.trim();
+                if trimmed.starts_with('{') {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                        resolved_task = v["prompt"]
+                            .as_str()
+                            .or_else(|| v["user_prompt"].as_str())
+                            .or_else(|| v["task"].as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                    }
+                } else {
+                    resolved_task = trimmed.to_string();
+                }
+            }
+            if resolved_task.is_empty() {
+                if hook {
+                    return Ok(());
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "task": "",
+                        "hits": [],
+                        "abstained": true,
+                        "reranked": false
+                    }))?
+                );
+                return Ok(());
+            }
+
             let cfg = load_config()?;
             let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
-            if store.count_skills() == 0 {
-                let disc = scan_discovery();
-                let _ = index_skill_catalog(&cfg, &disc, None, &store);
+            let resp = build_brief_response(&resolved_task, rerank, &cfg, &store).await;
+            if hook {
+                if let Some(txt) = format_brief_hook_text(&resp) {
+                    println!("{txt}");
+                }
+            } else {
+                println!("{}", serialize_brief_under_limit(&resp, 1500));
             }
-            let hits = store.search_skills_fts(&task, 5);
-            // Past failures: check recent runs for similar prompts.
-            let runs = store.list_runs_limited(20);
-            let failures: Vec<&lingonberry_core::types::Run> = runs
-                .iter()
-                .filter(|f| matches!(f.state, lingonberry_core::types::RunState::Failed))
-                .take(5)
-                .collect();
-            let brief = serde_json::json!({
-                "task": task,
-                "skill": hits.first().map(|e| e.id.clone()).unwrap_or_default(),
-                "skill_name": hits.first().map(|e| e.name.clone()).unwrap_or_default(),
-                "description": hits.first().map(|e| {
-                    let d = e.description.clone();
-                    if d.len() > 120 { d[..120].to_string() + "…" } else { d }
-                }).unwrap_or_default(),
-                "score": hits.first().map(|e| e.score).unwrap_or(0.0),
-                "source_kind": hits.first().map(|e| e.source_kind.clone()).unwrap_or_default(),
-                "invocation": hits.first().map(|e| format!("skills read {} --max-bytes 800", e.name)).unwrap_or_default(),
-                "gate": "read-only (no model call)",
-                "recent_failures": failures.iter().take(3).map(|f| {
-                    let err = f.error.as_deref().unwrap_or("");
-                    let err = if err.len() > 80 { &err[..80] } else { err };
-                    serde_json::json!({
-                        "run_id": f.id,
-                        "worker": f.worker,
-                        "error": err,
-                        "elapsed_ms": f.elapsed_ms,
-                    })
-                }).collect::<Vec<_>>(),
-            });
-            let brief_str = serde_json::to_string_pretty(&brief)?;
-            if brief_str.len() > 1500 {
-                eprintln!("brief exceeds 1.5 KB ({} bytes)", brief_str.len());
-                std::process::exit(1);
-            }
-            println!("{}", brief_str);
         }
         Commands::EvalChop { live_api } => {
             let report = run_chop_eval(live_api);
@@ -896,6 +949,121 @@ async fn main() -> Result<()> {
         }
         Commands::Serve { addr } => {
             serve(&addr).await?;
+        }
+        Commands::Check {
+            path,
+            task,
+            apply,
+            archive,
+            all_stale,
+            restore,
+            stale_days,
+            json,
+        } => {
+            let cfg = load_config().unwrap_or_default();
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            let disc = scan_discovery();
+
+            let (resolved_cwd, resolved_task) = match (path, task) {
+                (Some(first), Some(second)) => (Some(PathBuf::from(first)), Some(second)),
+                (Some(first), None) => {
+                    let p = PathBuf::from(&first);
+                    if first == "."
+                        || first.starts_with("./")
+                        || first.starts_with('/')
+                        || first.starts_with('~')
+                        || p.exists()
+                    {
+                        (Some(p), None)
+                    } else {
+                        (std::env::current_dir().ok(), Some(first))
+                    }
+                }
+                (None, t) => (std::env::current_dir().ok(), t),
+            };
+
+            if let Some(target_restore) = restore {
+                let res = restore_archived_skill(
+                    &target_restore,
+                    &cfg,
+                    &disc,
+                    resolved_cwd.as_deref(),
+                    &store,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Restored '{}' -> {}",
+                        res.restored.name, res.restored.original_path
+                    );
+                }
+                return Ok(());
+            }
+
+            if apply {
+                let mut targets = archive;
+                if targets.is_empty() && all_stale {
+                    let pre = run_check_audit(
+                        &cfg,
+                        &disc,
+                        resolved_cwd.as_deref(),
+                        None,
+                        stale_days,
+                        &store,
+                    )
+                    .await;
+                    targets = pre
+                        .findings
+                        .into_iter()
+                        .filter(|f| f.kind == "stale_unused" || f.kind == "duplicate_trigger")
+                        .map(|f| f.name)
+                        .collect();
+                }
+                if targets.is_empty() {
+                    anyhow::bail!(
+                        "pass --archive <skill-name> (or --all-stale) alongside --apply to archive explicitly approved items"
+                    );
+                }
+                let res = archive_skills_to_cold_vault(
+                    &targets,
+                    &cfg,
+                    &disc,
+                    resolved_cwd.as_deref(),
+                    &store,
+                )?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Archived {} item(s) to cold vault ({} skipped).",
+                        res.archived.len(),
+                        res.skipped.len()
+                    );
+                    for a in &res.archived {
+                        println!("  - {} -> {}", a.name, a.archive_path);
+                    }
+                    for s in &res.skipped {
+                        println!("  ! skipped: {s}");
+                    }
+                }
+                return Ok(());
+            }
+
+            let report = run_check_audit(
+                &cfg,
+                &disc,
+                resolved_cwd.as_deref(),
+                resolved_task.as_deref(),
+                stale_days,
+                &store,
+            )
+            .await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_check_human_summary(&report));
+            }
         }
         Commands::Mcp => {
             let cfg = load_config().unwrap_or_default();

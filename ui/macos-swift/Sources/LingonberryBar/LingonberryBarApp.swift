@@ -112,6 +112,11 @@ struct LingonberryBarApp: App {
             MenuBarLabel(store: delegate.store)
         }
         .menuBarExtraStyle(.window)
+
+        Window("Lingonberry Dashboard", id: "dashboard") {
+            DashboardWindowView(store: delegate.store)
+        }
+        .defaultSize(width: 920, height: 700)
     }
 }
 
@@ -140,42 +145,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
-    /// Returns true if the core HTTP API is already responding to /health.
-    private func coreIsRunning() -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:8799/health") else { return false }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 1.0
-
-        let semaphore = DispatchSemaphore(value: 0)
-        var result = false
-
-        let session = URLSession(configuration: .ephemeral, delegate: nil, delegateQueue: OperationQueue())
-        let task = session.dataTask(with: request) { _, response, _ in
-            result = (response as? HTTPURLResponse)?.statusCode == 200
-            semaphore.signal()
+    private func lingonberryHomeDir() -> URL {
+        if let custom = ProcessInfo.processInfo.environment["LINGONBERRY_HOME"],
+           !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return URL(fileURLWithPath: custom)
         }
-        task.resume()
-        return semaphore.wait(timeout: .now() + 1.0) == .success && result
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".lingonberry")
     }
 
-    /// Launch the bundled or installed core backend non-blockingly if it isn't already running.
-    private func ensureCoreRunning() {
-        if coreIsRunning() { return }
-        guard let binary = coreBinaryURL else { return }
+    /// Non-blocking check whether the core HTTP API is already responding to /health.
+    private func coreIsRunningAsync() async -> Bool {
+        guard let url = URL(string: "http://127.0.0.1:8799/health") else { return false }
+        var request = URLRequest(url: url, timeoutInterval: 1.0)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        do {
+            let (_, response) = try await URLSession.shared.data(for: request)
+            return (response as? HTTPURLResponse)?.statusCode == 200
+        } catch {
+            return false
+        }
+    }
+
+    /// Ensure `~/.lingonberry/api.token` exists on fresh installs and start bundled/installed core without blocking the UI thread.
+    @MainActor
+    private func ensureCoreRunningAsync() async {
+        if await coreIsRunningAsync() {
+            await store.refresh()
+            return
+        }
+        guard let binary = coreBinaryURL else {
+            await store.refresh()
+            return
+        }
+
+        let homeDir = lingonberryHomeDir()
+        let tokenURL = homeDir.appendingPathComponent("api.token")
+        let logsDir = homeDir.appendingPathComponent("logs")
+        try? FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+
+        if !FileManager.default.fileExists(atPath: tokenURL.path) {
+            await Task.detached(priority: .userInitiated) {
+                let initProc = Process()
+                initProc.executableURL = binary
+                initProc.arguments = ["init", "--yes"]
+                initProc.standardOutput = nil
+                initProc.standardError = nil
+                try? initProc.run()
+                initProc.waitUntilExit()
+            }.value
+        }
+
+        let logURL = logsDir.appendingPathComponent("core.log")
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
+        let logHandle = try? FileHandle(forWritingTo: logURL)
+        _ = try? logHandle?.seekToEnd()
 
         let process = Process()
         process.executableURL = binary
         process.arguments = ["serve"]
-        process.standardOutput = nil
-        process.standardError = nil
+        process.standardOutput = logHandle
+        process.standardError = logHandle
 
         do {
             try process.run()
             coreProcess = process
+            for _ in 0..<12 {
+                if await coreIsRunningAsync() { break }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
         } catch {
             let msg = "Failed to launch lingonberry-core: \(error)\n"
             FileHandle.standardError.write(msg.data(using: .utf8)!)
         }
+        await store.refresh()
     }
 
     private func setupNotificationsIfBundled() {
@@ -228,10 +272,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         NSApp.setActivationPolicy(.accessory)
 
         setupNotificationsIfBundled()
-        ensureCoreRunning()
-
-        Task { await store.refresh() }
         store.start()
+        Task { @MainActor in
+            await self.ensureCoreRunningAsync()
+        }
 
         // Dev-only: render the popover to a PNG without opening a window.
         if let out = ProcessInfo.processInfo.environment["LB_SNAPSHOT"] {

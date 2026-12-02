@@ -37,8 +37,8 @@ pub fn normalize_error_signature(err: Option<&str>) -> String {
         .take(8)
         .collect::<Vec<_>>()
         .join("_");
-    if short.len() > 80 {
-        short[..80].to_string()
+    if short.chars().count() > 80 {
+        short.chars().take(80).collect()
     } else {
         short
     }
@@ -50,8 +50,9 @@ pub fn recall_similar_runs(store: &SqliteStore, prompt: &str, limit: usize) -> V
         .search_runs_fts(prompt, limit)
         .into_iter()
         .map(|(run_id, mode, worker, err_sig, summary)| {
-            let trimmed_summary = if summary.len() > 140 {
-                format!("{}…", &summary[..140])
+            let trimmed_summary = if summary.chars().count() > 140 {
+                let prefix: String = summary.chars().take(140).collect();
+                format!("{prefix}…")
             } else {
                 summary
             };

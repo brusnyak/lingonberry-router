@@ -2,6 +2,7 @@ import SwiftUI
 import Combine
 import AppKit
 import UserNotifications
+import ServiceManagement
 
 enum SetupTab: String, CaseIterable, Identifiable {
     case keys = "Keys"
@@ -56,6 +57,13 @@ final class RouterStore: ObservableObject {
     @Published var latestGraphExport: String?
     @Published var criticalPathSummary: CriticalPathSummary?
     @Published var lastProposalAlertCount: Int = 0
+    @Published var briefPreview: BriefResponse?
+    @Published var launchAtLogin: Bool = {
+        if #available(macOS 13.0, *), Bundle.main.bundleIdentifier != nil {
+            return SMAppService.mainApp.status == .enabled
+        }
+        return false
+    }()
 
     // Setup / Keychain / Self-Config / Overnight state
     @Published var discoverData: DiscoverData?
@@ -393,9 +401,61 @@ final class RouterStore: ObservableObject {
         do {
             let updated = try await client.applySelfConfig(targets: targets)
             self.selfConfigPlan = updated
-            self.actionNotice = "Applied \(targets.count) self-config target(s)"
+            self.actionNotice = "Applied \(targets.count) MCP/hook target(s)"
         } catch {
             self.actionError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func removeSelfConfig() async {
+        isBusyAction = true
+        actionError = nil
+        actionNotice = nil
+        defer { isBusyAction = false }
+        do {
+            let updated = try await client.removeSelfConfig()
+            self.selfConfigPlan = updated
+            self.actionNotice = "Removed Lingonberry MCP & hook wiring cleanly"
+        } catch {
+            self.actionError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func testBrief(task: String, rerank: Bool = false) async {
+        isBusyAction = true
+        actionError = nil
+        defer { isBusyAction = false }
+        do {
+            let resp = try await client.brief(task: task, rerank: rerank)
+            self.briefPreview = resp
+            self.actionNotice = resp.abstained
+                ? "Abstained (no strong match for task)"
+                : "Matched \(resp.hits.count) asset(s)\(resp.reranked ? " via NIM rerank" : "")"
+        } catch {
+            self.actionError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func setLaunchAtLogin(_ enabled: Bool) {
+        guard #available(macOS 13.0, *), Bundle.main.bundleIdentifier != nil else {
+            self.actionError = "Launch at Login requires running from Lingonberry Router.app"
+            return
+        }
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            self.actionNotice = self.launchAtLogin ? "Enabled Launch at Login" : "Disabled Launch at Login"
+            self.actionError = nil
+        } catch {
+            self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            self.actionError = "Launch at Login update failed: \(error.localizedDescription)"
         }
     }
 

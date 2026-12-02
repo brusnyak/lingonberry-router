@@ -187,7 +187,7 @@ export function enforceDisjointPathGlobs(
     'ui/macos-swift/**',
     'docs/**',
     'scripts/**',
-    'cli/**',
+    'evals/**',
   ];
   branches.forEach((b, idx) => {
     const unique: string[] = [];

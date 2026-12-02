@@ -66,10 +66,16 @@ struct PopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
+    private var effectiveWidth: CGFloat {
+        (store.menuBarLayout == .compact && !store.showSetup) ? 440 : 880
+    }
+    private var effectiveHeight: CGFloat {
+        scrolls && store.menuBarLayout == .compact && !store.showSetup ? 540 : height
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HeaderView(store: store) {
+            HeaderView(store: store, showPopOut: true) {
                 Task { await store.quit() }
             }
             if store.showSetup {
@@ -84,7 +90,7 @@ struct PopoverView: View {
                 content
             }
         }
-        .frame(width: store.menuBarLayout == .compact && !store.showSetup ? 440 : 880, height: height, alignment: .top)
+        .frame(width: effectiveWidth, height: effectiveHeight, alignment: .top)
         .background(theme.bg)
         .onAppear { store.setPopoverVisible(true) }
         .onDisappear { store.setPopoverVisible(false) }
@@ -95,21 +101,61 @@ struct PopoverView: View {
             if store.menuBarLayout == .compact {
                 CompactPopoverBody(store: store)
             } else {
-                VStack(spacing: 12) {
-                    if let r = store.readiness, (!r.pi_installed || r.mode == "bare_minimum") {
-                        ReadinessBannerView(readiness: r, store: store)
-                    }
-                    StatStripView(store: store)
-                    GraphView(store: store)
-                    CardsRowView(store: store)
-                    if let name = store.selectedJob, let job = store.jobs.first(where: { $0.name == name }) {
-                        JobDetailView(job: job, store: store, onClose: { store.selectedJob = nil })
-                    }
-                    SessionsView(store: store)
-                }
-                .padding(14)
+                ClassicDashboardContent(store: store)
             }
         }
+    }
+}
+
+struct DashboardWindowView: View {
+    @ObservedObject var store: RouterStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HeaderView(store: store, showPopOut: false) {
+                Task { await store.quit() }
+            }
+            ScrollView {
+                if store.showSetup {
+                    SetupPanelView(store: store)
+                } else {
+                    ClassicDashboardContent(store: store)
+                }
+            }
+            .scrollIndicators(.visible)
+        }
+        .frame(minWidth: 880, minHeight: 680)
+        .background(theme.bg)
+        .onAppear {
+            NSApp.activate(ignoringOtherApps: true)
+            store.setPopoverVisible(true)
+        }
+    }
+}
+
+private struct ClassicDashboardContent: View {
+    @ObservedObject var store: RouterStore
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if let r = store.readiness,
+               r.free_keys_count == 0,
+               r.paid_keys_count == 0,
+               r.agents_count == 0 {
+                ReadinessBannerView(readiness: r, store: store)
+            }
+            StatStripView(store: store)
+            GraphView(store: store)
+            CardsRowView(store: store)
+            if let name = store.selectedJob, let job = store.jobs.first(where: { $0.name == name }) {
+                JobDetailView(job: job, store: store, onClose: { store.selectedJob = nil })
+            }
+            SessionsView(store: store)
+        }
+        .padding(14)
     }
 }
 
@@ -117,13 +163,15 @@ struct PopoverView: View {
 
 struct HeaderView: View {
     @ObservedObject var store: RouterStore
+    var showPopOut: Bool = true
     var onQuit: () -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openWindow) private var openWindow
 
     private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Text("Lingonberry")
                 .font(mono(13.5, .semibold))
                 .foregroundStyle(theme.text)
@@ -176,24 +224,42 @@ struct HeaderView: View {
 
             Spacer()
 
-            HStack(spacing: 2) {
-                ForEach(MenuBarLayoutMode.allCases) { mode in
-                    Button(action: { store.menuBarLayout = mode }) {
-                        Text(mode.rawValue)
-                            .font(mono(9.5, store.menuBarLayout == mode ? .semibold : .regular))
-                            .foregroundStyle(store.menuBarLayout == mode ? theme.text : theme.textMuted)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(store.menuBarLayout == mode ? theme.card2 : Color.clear)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
+            if showPopOut || store.menuBarLayout != .compact {
+                HStack(spacing: 2) {
+                    ForEach(MenuBarLayoutMode.allCases) { mode in
+                        Button(action: { store.menuBarLayout = mode }) {
+                            Text(mode.rawValue)
+                                .font(mono(9.5, store.menuBarLayout == mode ? .semibold : .regular))
+                                .foregroundStyle(store.menuBarLayout == mode ? theme.text : theme.textMuted)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(store.menuBarLayout == mode ? theme.card2 : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
                 }
+                .padding(2)
+                .background(theme.bg)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
             }
-            .padding(2)
-            .background(theme.bg)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+            if showPopOut {
+                Button(action: {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openWindow(id: "dashboard")
+                }) {
+                    Image(systemName: "macwindow")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.textMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .help("Open full Dashboard window")
+            }
 
             Button(action: {
                 store.showSetup.toggle()
@@ -213,7 +279,7 @@ struct HeaderView: View {
             }
             .buttonStyle(.plain)
             .focusable(false)
-            .help("Keychain keys, pi-rust, self-config, and Overnight tickets")
+            .help("Keychain keys, MCP tools & hooks, vaults, and Overnight tickets")
 
             Button(action: { Task { await store.refresh() } }) {
                 Image(systemName: "arrow.clockwise")
@@ -237,7 +303,7 @@ struct HeaderView: View {
             .buttonStyle(.plain)
             .focusable(false)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .frame(height: 42)
         .background(theme.card)
         .overlay(Rectangle().fill(theme.border).frame(height: 1), alignment: .bottom)
@@ -472,7 +538,7 @@ struct GraphView: View {
                                 .stroke(col.opacity(0.55), lineWidth: 2.5)
                             }
 
-                            // Caller pills (fixedSize prevents full-width HStack overflow)
+                            // Caller pills
                             ForEach(Array(callers.enumerated()), id: \.offset) { i, caller in
                                 let y = h * CGFloat(i + 1) / CGFloat(callers.count + 1)
                                 let parts = caller.split(separator: ":", maxSplits: 1).map(String.init)
@@ -481,7 +547,8 @@ struct GraphView: View {
                                     subtitle: parts.count > 1 ? parts[1] : nil,
                                     icon: callerIcon(caller),
                                     color: callerColor(i),
-                                    theme: theme
+                                    theme: theme,
+                                    maxWidth: columnW
                                 )
                                 .frame(width: columnW, alignment: .trailing)
                                 .position(x: pad + columnW / 2, y: y)
@@ -492,18 +559,19 @@ struct GraphView: View {
                                 let y = h * CGFloat(i + 1) / CGFloat(visibleRows.count + 1)
                                 let liveS = max(worker.elapsed_s, max(0, now - worker.started))
                                 let col = callerColor(callers.firstIndex(of: worker.caller ?? "unknown") ?? 0)
-                                let subtitleParts = [worker.model, worker.provider?.uppercased(), worker.key]
+                                let subtitleParts = [worker.model, worker.key]
                                     .compactMap { $0 }
                                     .filter { !$0.isEmpty }
                                     .joined(separator: " · ")
                                 let subtitle = subtitleParts.isEmpty ? String(format: "%.0fs", liveS) : "\(subtitleParts) · \(String(format: "%.0fs", liveS))"
-                                HStack(spacing: 6) {
+                                HStack(spacing: 5) {
                                     GraphNodeView(
                                         label: worker.worker,
                                         subtitle: subtitle,
                                         icon: workerIcon(worker.worker),
                                         color: col,
-                                        theme: theme
+                                        theme: theme,
+                                        maxWidth: max(columnW - 22, 120)
                                     )
                                     Button(action: { Task { await store.killWorker(pid: worker.pid) } }) {
                                         Image(systemName: "xmark.circle.fill")
@@ -514,8 +582,8 @@ struct GraphView: View {
                                     .focusable(false)
                                     .help("Stop worker run")
                                 }
-                                .fixedSize()
                                 .frame(width: columnW, alignment: .leading)
+                                .clipped()
                                 .position(x: w - pad - columnW / 2, y: y)
                             }
 
@@ -577,6 +645,7 @@ struct GraphNodeView: View {
     let icon: String
     let color: Color
     let theme: ThemePalette
+    var maxWidth: CGFloat = 220
 
     var body: some View {
         HStack(spacing: 6) {
@@ -588,17 +657,19 @@ struct GraphNodeView: View {
                 .foregroundStyle(theme.text)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(maxWidth: 120, alignment: .leading)
+                .layoutPriority(1)
             if let subtitle = subtitle {
                 Text(subtitle)
                     .font(mono(9.5))
                     .foregroundStyle(theme.textDim)
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
         }
-        .fixedSize()
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 9)
         .padding(.vertical, 6)
+        .frame(maxWidth: maxWidth, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .fill(color.opacity(0.12))
@@ -611,7 +682,7 @@ struct GraphNodeView: View {
 
 struct CardsRowView: View {
     @ObservedObject var store: RouterStore
-    private let cardHeight: CGFloat = 224
+    private let cardHeight: CGFloat = 256
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -814,13 +885,14 @@ struct ProvidersCard: View {
 
 struct JobsCard: View {
     @ObservedObject var store: RouterStore
+    @ViewState private var showHostJobs: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
 
     var body: some View {
         CardShell(title: "Jobs", meta: "\(store.managedJobs.count) managed · \(store.discoveredJobs.count) host") {
-            ScrollingStack {
+            ScrollingStack(limit: 204) {
                 LazyVStack(alignment: .leading, spacing: 5) {
                     if !store.managedJobs.isEmpty {
                         Text("Managed by Lingonberry")
@@ -838,18 +910,33 @@ struct JobsCard: View {
                     }
 
                     if !store.discoveredJobs.isEmpty {
-                        Text("Host Discovered (Read-Only)")
-                            .font(mono(9, .semibold))
-                            .foregroundStyle(theme.textDim)
+                        Button(action: { showHostJobs.toggle() }) {
+                            HStack(spacing: 5) {
+                                Image(systemName: showHostJobs ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text(showHostJobs
+                                     ? "Hide Host LaunchAgents (\(store.discoveredJobs.count))"
+                                     : "Show Host LaunchAgents (\(store.discoveredJobs.count))")
+                                    .font(mono(9, .semibold))
+                                Spacer()
+                            }
+                            .foregroundStyle(theme.textMuted)
                             .padding(.top, store.managedJobs.isEmpty ? 0 : 4)
-                        ForEach(store.discoveredJobs) { job in
-                            JobRowView(
-                                job: job,
-                                selected: store.selectedJob == job.name,
-                                onSelect: {
-                                    store.selectedJob = (store.selectedJob == job.name) ? nil : job.name
-                                }
-                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+
+                        if showHostJobs {
+                            ForEach(store.discoveredJobs) { job in
+                                JobRowView(
+                                    job: job,
+                                    selected: store.selectedJob == job.name,
+                                    onSelect: {
+                                        store.selectedJob = (store.selectedJob == job.name) ? nil : job.name
+                                    }
+                                )
+                            }
                         }
                     }
 
@@ -859,6 +946,7 @@ struct JobsCard: View {
                             .foregroundStyle(theme.textDim)
                     }
                 }
+                .padding(.bottom, 4)
             }
         }
     }
@@ -1425,6 +1513,7 @@ extension RouterStore {
 
 struct CompactPopoverBody: View {
     @ObservedObject var store: RouterStore
+    @ViewState private var showHostJobs: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
@@ -1451,13 +1540,19 @@ struct CompactPopoverBody: View {
     private var compactIdleView: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Orchestration")
+                Text("Router Status")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.text)
                 Spacer()
-                Text("> Idle")
-                    .font(mono(11))
-                    .foregroundStyle(theme.textMuted)
+                if let skills = store.snapshot?.indexed_skills_count {
+                    Text("\(skills) indexed · Idle")
+                        .font(mono(10.5))
+                        .foregroundStyle(theme.textMuted)
+                } else {
+                    Text("Idle")
+                        .font(mono(11))
+                        .foregroundStyle(theme.textMuted)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
@@ -1519,33 +1614,44 @@ struct CompactPopoverBody: View {
                 }
             }
 
-            Divider().background(theme.borderSoft)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Read-Only Host Cron")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.text)
-                ForEach(Array(store.discoveredJobs.prefix(4))) { job in
-                    let sched = (job.schedule ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let health = (job.health ?? "idle").trimmingCharacters(in: .whitespacesAndNewlines)
-                    HStack(spacing: 8) {
-                        Text(sched.isEmpty ? job.name : "\(sched) · \(job.name)")
-                            .font(mono(10.5))
-                            .foregroundStyle(theme.text)
-                            .lineLimit(1)
-                        Spacer()
-                        Circle()
-                            .fill(health == "running" ? theme.ok : theme.textDim)
-                            .frame(width: 6, height: 6)
-                        Text(health.capitalized)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(health == "running" ? theme.ok : theme.textMuted)
+            if !store.discoveredJobs.isEmpty {
+                Divider().background(theme.borderSoft)
+                VStack(alignment: .leading, spacing: 6) {
+                    Button(action: { showHostJobs.toggle() }) {
+                        HStack {
+                            Image(systemName: showHostJobs ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text("Host LaunchAgents (\(store.discoveredJobs.count) read-only)")
+                                .font(.system(size: 11, weight: .medium))
+                            Spacer()
+                            Text(showHostJobs ? "Hide" : "Show")
+                                .font(mono(9.5))
+                        }
+                        .foregroundStyle(theme.textMuted)
+                        .contentShape(Rectangle())
                     }
-                }
-                if store.discoveredJobs.isEmpty {
-                    Text("No host launchd / crontab entries detected")
-                        .font(mono(10))
-                        .foregroundStyle(theme.textDim)
+                    .buttonStyle(.plain)
+                    .focusable(false)
+
+                    if showHostJobs {
+                        ForEach(Array(store.discoveredJobs.prefix(5))) { job in
+                            let sched = (job.schedule ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            let health = (job.health ?? "idle").trimmingCharacters(in: .whitespacesAndNewlines)
+                            HStack(spacing: 8) {
+                                Text(sched.isEmpty ? job.name : "\(sched) · \(job.name)")
+                                    .font(mono(10.5))
+                                    .foregroundStyle(theme.text)
+                                    .lineLimit(1)
+                                Spacer()
+                                Circle()
+                                    .fill(health == "running" ? theme.ok : theme.textDim)
+                                    .frame(width: 6, height: 6)
+                                Text(health.capitalized)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(health == "running" ? theme.ok : theme.textMuted)
+                            }
+                        }
+                    }
                 }
             }
 

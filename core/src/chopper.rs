@@ -293,7 +293,7 @@ pub fn enforce_disjoint_path_globs(branches: &mut [(String, Vec<String>)]) -> us
         "ui/macos-swift/**",
         "docs/**",
         "scripts/**",
-        "cli/**",
+        "evals/**",
     ];
     for (idx, (_prompt, globs)) in branches.iter_mut().enumerate() {
         let mut unique = Vec::new();

@@ -24,13 +24,17 @@ fn now_sec() -> f64 {
 }
 
 
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let prefix: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", prefix.trim_end())
+}
+
 /// Truncates a skill description to at most 120 characters for compact search output.
 fn truncate_description(desc: &str) -> String {
-    if desc.len() <= 120 {
-        return desc.to_string();
-    }
-    let cut = desc[..desc.char_indices().nth(120).map(|(i, _)| i).unwrap_or(desc.len())].trim_end();
-    format!("{}…", cut)
+    truncate_chars(desc, 120)
 }
 
 #[derive(Clone)]
@@ -39,49 +43,96 @@ pub struct SqliteStore {
     jobs: Arc<Mutex<BTreeMap<String, JobRow>>>,
     last_live_cron: Arc<Mutex<(f64, Vec<LiveCronProcess>)>>,
 }
-/// Counts how many skills in the catalog contain `token` in their name,
-/// description, or tags. Used to identify common tokens that carry little
-/// discriminative signal (IDF-style filtering).
-fn token_doc_freq(conn: &rusqlite::Connection, token: &str) -> usize {
-    let hay_token = token.to_ascii_lowercase();
-    match conn.query_row(
-        "SELECT COUNT(*) FROM skills_catalog WHERE lower(name) LIKE ?1 OR lower(description) LIKE ?1",
-        params![format!("%{}%", hay_token)],
-        |r| r.get::<_, i64>(0),
-    ) {
-        Ok(count) => count.max(0) as usize,
-        Err(_) => 0,
+
+const BRIEF_SCORE_FLOOR: f64 = 1.65;
+
+const QUERY_STOPWORDS: &[&str] = &[
+    "a", "an", "the", "and", "or", "but", "if", "in", "on", "at", "to", "for",
+    "of", "with", "by", "from", "as", "is", "are", "was", "were", "be", "been",
+    "being", "have", "has", "had", "do", "does", "did", "doing", "will", "would",
+    "can", "could", "should", "may", "might", "must", "shall", "i", "me", "my",
+    "we", "our", "ours", "you", "your", "yours", "it", "its", "they", "them",
+    "their", "this", "that", "these", "those", "what", "which", "who", "whom",
+    "where", "when", "why", "how", "all", "any", "both", "each", "few", "more",
+    "most", "other", "some", "such", "no", "nor", "not", "only", "own", "same",
+    "so", "than", "too", "very", "just", "about", "into", "through", "during",
+    "before", "after", "above", "below", "between", "up", "down", "out", "off",
+    "over", "under", "again", "further", "then", "once", "here", "there",
+    "please", "help", "tell", "show", "give", "hi", "hello", "hey", "thanks",
+    "thank", "okay", "ok", "sure", "really", "basically", "actually", "currently",
+    "right", "now", "everything", "something", "anything", "nothing", "wrong",
+    "make", "want", "need", "go", "ahead", "good", "using", "use", "way",
+    "like", "know", "think", "say", "said", "keep", "never", "mind", "ignore",
+    "previous", "today",
+];
+
+fn normalize_phrase(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = true;
+    for ch in text.to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '+' | '/' | '-') {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
     }
+    out.trim().to_string()
 }
 
-/// Returns the query tokens that are NOT "common" — i.e. tokens that appear
-/// in fewer than `common_pct` percent of skills. Common tokens (e.g. "token",
-/// "lock", "project") match too many skills to be useful for routing and are
-/// excluded to prevent irrelevant high-scoring results on nothing queries.
-fn discriminative_tokens(
-    conn: &rusqlite::Connection,
-    terms: &[String],
-    total_skills: usize,
-    common_pct: f64,
-) -> Vec<String> {
-    if total_skills == 0 || terms.is_empty() {
-        return terms.to_vec();
-    }
-    let threshold = (total_skills as f64) * (common_pct / 100.0);
-    terms
-        .iter()
-        .filter(|t| {
-            let freq = token_doc_freq(conn, t);
-            freq as f64 <= threshold
-        })
-        .cloned()
+fn tokenize_alnum(text: &str) -> Vec<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .map(str::to_string)
         .collect()
 }
 
-/// Default threshold: a token is "common" if it appears in more than 20% of skills.
-const DEFAULT_COMMON_PCT: f64 = 20.0;
-/// Minimum BM25 score below which results are dropped (safety net, disabled by default).
-const DEFAULT_MIN_SCORE: f64 = 0.0;
+fn stem_lite(tok: &str) -> String {
+    for suf in ["ization", "ation", "ing", "ed", "ies", "es", "s"] {
+        if tok.len() > suf.len() + 2 && tok.ends_with(suf) {
+            if suf == "ies" {
+                return format!("{}y", &tok[..tok.len() - 3]);
+            }
+            return tok[..tok.len() - suf.len()].to_string();
+        }
+    }
+    tok.to_string()
+}
+
+fn shape_query_terms(query: &str) -> (String, Vec<String>) {
+    let norm = format!(" {} ", normalize_phrase(query));
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for tok in tokenize_alnum(query) {
+        if QUERY_STOPWORDS.contains(&tok.as_str()) {
+            continue;
+        }
+        if seen.insert(tok.clone()) {
+            terms.push(tok);
+            if terms.len() >= 16 {
+                break;
+            }
+        }
+    }
+    (norm, terms)
+}
+
+fn matches_field_term(
+    term: &str,
+    term_stem: &str,
+    field_tokens: &[String],
+    field_stems: &[String],
+) -> bool {
+    if field_tokens.iter().any(|t| t == term) || field_stems.iter().any(|s| s == term_stem) {
+        return true;
+    }
+    if term.len() >= 4 && field_tokens.iter().any(|t| t.starts_with(term)) {
+        return true;
+    }
+    false
+}
 
 impl SqliteStore {
     pub fn open_default() -> Result<Self> {
@@ -246,15 +297,34 @@ impl SqliteStore {
                 trigger_signature TEXT NOT NULL,
                 payload_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS skill_telemetry (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                event_kind TEXT NOT NULL,
+                query_text TEXT,
+                skill_id TEXT,
+                skill_name TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_skill_telemetry_ts ON skill_telemetry(ts);
             ",
         )?;
-        // FTS5 virtual table for zero-bloat cold skill lookup (porter + unicode61 tokenizer)
+        // Migrate skills_fts to 6 columns (id UNINDEXED, kind, name, aliases, tags, description) cleanly.
+        let has_aliases_col = conn
+            .prepare("SELECT 1 FROM pragma_table_info('skills_fts') WHERE name = 'aliases'")?
+            .exists([])
+            .unwrap_or(false);
+        if !has_aliases_col {
+            let _ = conn.execute_batch("DROP TABLE IF EXISTS skills_fts;");
+        }
+        // FTS5 virtual table for zero-bloat unified asset lookup (porter + unicode61 tokenizer)
         let _ = conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
                 id UNINDEXED,
+                kind,
                 name,
-                description,
+                aliases,
                 tags,
+                description,
                 tokenize='porter unicode61'
             );
             CREATE VIRTUAL TABLE IF NOT EXISTS runs_fts USING fts5(
@@ -434,15 +504,13 @@ impl SqliteStore {
         let mut runs = self.list_runs_limited(limit);
         for run in &mut runs {
             if let Some(out) = &mut run.output {
-                if out.len() > 800 {
-                    out.truncate(800);
-                    out.push_str("…");
+                if out.chars().count() > 800 {
+                    *out = truncate_chars(out, 800);
                 }
             }
             if let Some(cooked) = &mut run.cooked {
-                if cooked.cooked_prompt.len() > 600 {
-                    cooked.cooked_prompt.truncate(600);
-                    cooked.cooked_prompt.push_str("…");
+                if cooked.cooked_prompt.chars().count() > 600 {
+                    cooked.cooked_prompt = truncate_chars(&cooked.cooked_prompt, 600);
                 }
             }
         }
@@ -1285,9 +1353,11 @@ impl SqliteStore {
         // Dedup by id before inserting so FTS5 (plain INSERT) does not get
         // Keep the entry with the highest-priority source_kind (cold_vault > global > mini_harness).
         let source_rank = |k: &str| match k {
-            "cold_vault" => 3,
+            "cold_vault" => 4,
+            "workspace" => 3,
             "global" => 2,
             "mini_harness" => 1,
+            "cold_archive" => 0,
             _ => 0,
         };
         let mut best_by_id: std::collections::HashMap<String, &SkillIndexEntry> =
@@ -1320,10 +1390,12 @@ impl SqliteStore {
                 ],
             )?;
             if has_fts {
+                let aliases_text = entry.aliases.join(" ");
                 let tags_text = entry.tags.join(" ");
+                let kind = if entry.kind.is_empty() { "skill" } else { &entry.kind };
                 let _ = tx.execute(
-                    "INSERT INTO skills_fts (id, name, description, tags) VALUES (?1, ?2, ?3, ?4)",
-                    params![entry.id, entry.name, entry.description, tags_text],
+                    "INSERT INTO skills_fts (id, kind, name, aliases, tags, description) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![entry.id, kind, entry.name, aliases_text, tags_text, entry.description],
                 );
             }
         }
@@ -1338,6 +1410,23 @@ impl SqliteStore {
             .unwrap_or(0)
     }
 
+    pub fn list_skills_catalog(&self) -> Vec<SkillIndexEntry> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT payload_json FROM skills_catalog ORDER BY name ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .map(|rows| {
+                rows.flatten()
+                    .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn get_skill_by_id_or_name(&self, id_or_name: &str) -> Option<SkillIndexEntry> {
         let conn = self.conn.lock().unwrap();
         let json: String = conn
@@ -1349,18 +1438,118 @@ impl SqliteStore {
             .ok()?;
         serde_json::from_str(&json).ok()
     }
-    pub fn search_skills_fts(&self, query: &str, limit: usize) -> Vec<SkillIndexEntry> {
-        let cap = limit.clamp(1, 50);
-        let total_skills = self.count_skills();
-        let conn = self.conn.lock().unwrap();
-        let sanitized_terms: Vec<String> = query
-            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-            .map(str::trim)
-            .filter(|t| t.len() >= 2)
-            .map(|t| format!("\"{}\"*", t.replace('"', "")))
-            .collect();
 
-        if sanitized_terms.is_empty() {
+    pub fn log_skill_event(
+        &self,
+        event_kind: &str,
+        query_text: Option<&str>,
+        skill_id: Option<&str>,
+        skill_name: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO skill_telemetry (ts, event_kind, query_text, skill_id, skill_name) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![now_sec(), event_kind, query_text, skill_id, skill_name],
+        )?;
+        Ok(())
+    }
+
+    pub fn skill_usage_rollup(
+        &self,
+    ) -> (
+        BTreeMap<String, (usize, usize, Option<f64>)>,
+        BTreeMap<String, (usize, usize, Option<f64>)>,
+    ) {
+        let conn = self.conn.lock().unwrap();
+        let mut by_id: BTreeMap<String, (usize, usize, Option<f64>)> = BTreeMap::new();
+        let mut by_name: BTreeMap<String, (usize, usize, Option<f64>)> = BTreeMap::new();
+        let mut stmt = match conn.prepare(
+            "SELECT COALESCE(skill_id, ''), COALESCE(skill_name, ''), event_kind, ts FROM skill_telemetry",
+        ) {
+            Ok(s) => s,
+            Err(_) => return (by_id, by_name),
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, f64>(3)?,
+            ))
+        }) else {
+            return (by_id, by_name);
+        };
+        let mut bump = |map: &mut BTreeMap<String, (usize, usize, Option<f64>)>,
+                        key: &str,
+                        event_kind: &str,
+                        ts: f64| {
+            if key.trim().is_empty() {
+                return;
+            }
+            let entry = map.entry(key.trim().to_string()).or_insert((0, 0, None));
+            match event_kind {
+                "suggested" => entry.0 = entry.0.saturating_add(1),
+                "read" => entry.1 = entry.1.saturating_add(1),
+                _ => {}
+            }
+            entry.2 = Some(match entry.2 {
+                Some(prev) => prev.max(ts),
+                None => ts,
+            });
+        };
+        for row in rows.flatten() {
+            let (skill_id, skill_name, event_kind, ts) = row;
+            bump(&mut by_id, &skill_id, &event_kind, ts);
+            bump(&mut by_name, &skill_name, &event_kind, ts);
+        }
+        (by_id, by_name)
+    }
+
+    pub fn skill_telemetry_counts(&self) -> (usize, usize) {
+        let conn = self.conn.lock().unwrap();
+        let suggested = conn
+            .query_row(
+                "SELECT COUNT(*) FROM skill_telemetry WHERE event_kind = 'suggested'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        let read = conn
+            .query_row(
+                "SELECT COUNT(*) FROM skill_telemetry WHERE event_kind = 'read'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        (suggested, read)
+    }
+
+    pub fn search_skills_fts(&self, query: &str, limit: usize) -> Vec<SkillIndexEntry> {
+        self.search_skills_scored(query, limit, false)
+            .into_iter()
+            .map(|(entry, _why)| entry)
+            .collect()
+    }
+
+    pub fn search_skills_brief(&self, query: &str, limit: usize) -> Vec<(SkillIndexEntry, String)> {
+        self.search_skills_scored(query, limit, true)
+    }
+
+    fn search_skills_scored(
+        &self,
+        query: &str,
+        limit: usize,
+        strict_abstention: bool,
+    ) -> Vec<(SkillIndexEntry, String)> {
+        let cap = limit.clamp(1, 50);
+        let conn = self.conn.lock().unwrap();
+
+        if query.trim().is_empty() {
+            if strict_abstention {
+                return Vec::new();
+            }
             let mut stmt = match conn.prepare(
                 "SELECT payload_json FROM skills_catalog ORDER BY name ASC LIMIT ?1",
             ) {
@@ -1372,116 +1561,221 @@ impl SqliteStore {
                 .map(|rows| {
                     rows.flatten()
                         .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
+                        .map(|mut e| {
+                            e.description = truncate_description(&e.description);
+                            (e, "catalog".to_string())
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
         }
 
-        // BlockRunAI-style fail-closed routing: if any query token matches zero
-        // skills, return nothing (e.g. "bearer", "fnox", "keychain" have no skills).
-        // Strip FTS syntax (`"`, `*`) before checking doc frequency.
-        let plain_terms: Vec<String> = sanitized_terms
+        let (raw_padded, terms) = shape_query_terms(query);
+        if terms.is_empty() {
+            return Vec::new();
+        }
+
+        let catalog: Vec<SkillIndexEntry> = {
+            let mut stmt = match conn.prepare("SELECT payload_json FROM skills_catalog") {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .map(|rows| {
+                    rows.flatten()
+                        .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        if catalog.is_empty() {
+            return Vec::new();
+        }
+
+        let fts_expr = terms
             .iter()
-            .map(|t| t.replace('"', "").trim_end_matches('*').to_string())
-            .collect();
-        for t in &plain_terms {
-            let freq = token_doc_freq(&conn, t);
-            if freq == 0 {
-                return Vec::new();
+            .map(|t| format!("\"{}\"*", t.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let mut bm25_map: BTreeMap<String, f64> = BTreeMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, -bm25(skills_fts, 0.0, 0.4, 4.0, 3.5, 2.5, 1.0) AS raw_bm25
+             FROM skills_fts
+             WHERE skills_fts MATCH ?1
+             ORDER BY raw_bm25 DESC
+             LIMIT 25",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![fts_expr], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+            }) {
+                for (row_id, raw_bm25) in rows.flatten() {
+                    bm25_map.insert(row_id, raw_bm25);
+                }
             }
         }
 
-        // AND semantics: every token must match. OR semantics lets "pi proxy"
-        // match a skill containing just "pi" or just "proxy".
-        let match_expr = sanitized_terms.join(" OR ");
-        let fts_sql = "SELECT c.payload_json, -bm25(skills_fts, 3.0, 1.0, 2.0) AS rank_score,
-            c.source_kind
-            FROM skills_fts f
-            JOIN skills_catalog c ON c.id = f.id
-            WHERE skills_fts MATCH ?1
-            ORDER BY rank_score DESC
-            LIMIT ?2";
-        if let Ok(mut stmt) = conn.prepare(fts_sql) {
-            if let Ok(rows) = stmt.query_map(params![match_expr, cap as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, String>(2)?))
-            }) {
-                let mut results = Vec::new();
-                let mut seen_ids = std::collections::HashSet::new();
-                for (json, score, source_kind) in rows.flatten() {
-                    if !seen_ids.insert(json.clone()) {
-                        continue;
-                    }
-                    if let Ok(mut entry) = serde_json::from_str::<SkillIndexEntry>(&json) {
-                        // Boost by source kind so precise cold-vault skills rank above
-                        // generic global/mini-harness duplicates.
-                        let boost: f64 = match source_kind.as_str() {
-                            "cold_vault" => 1.35,
-                            "global" => 1.15,
-                            "mini_harness" => 1.05,
-                            _ => 1.0,
-                        };
-                        entry.score = (score * boost).max(0.01);
-                        if entry.score < DEFAULT_MIN_SCORE {
-                            continue;
-                        }
-                        entry.description = truncate_description(&entry.description);
-                        results.push(entry);
-                    }
-                }
-                if !results.is_empty() {
-                    return results;
-                }
-             }
+        let total_docs = catalog.len().max(1) as f64;
+        let term_stems: Vec<String> = terms.iter().map(|t| stem_lite(t)).collect();
+
+        struct IndexedToks {
+            name: Vec<String>,
+            name_stems: Vec<String>,
+            aliases: Vec<String>,
+            aliases_stems: Vec<String>,
+            tags: Vec<String>,
+            tags_stems: Vec<String>,
+            desc: Vec<String>,
+            desc_stems: Vec<String>,
         }
- 
-        // Fallback: AND semantics over discriminative tokens.
-        let raw_needle: Vec<String> = query
-            .split_whitespace()
-            .map(|s| s.to_ascii_lowercase())
-            .filter(|s| s.len() >= 2)
-            .collect();
-        // Fail-closed on zero-match tokens.
-        for t in &raw_needle {
-            if token_doc_freq(&conn, t) == 0 {
-                return Vec::new();
+
+        let mut prepared: Vec<(SkillIndexEntry, IndexedToks)> = Vec::with_capacity(catalog.len());
+        let mut term_df = vec![0usize; terms.len()];
+
+        for entry in catalog {
+            let name = tokenize_alnum(&entry.name);
+            let name_stems = name.iter().map(|t| stem_lite(t)).collect::<Vec<_>>();
+            let aliases = tokenize_alnum(&entry.aliases.join(" "));
+            let aliases_stems = aliases.iter().map(|t| stem_lite(t)).collect::<Vec<_>>();
+            let tags = tokenize_alnum(&entry.tags.join(" "));
+            let tags_stems = tags.iter().map(|t| stem_lite(t)).collect::<Vec<_>>();
+            let desc = tokenize_alnum(&entry.description);
+            let desc_stems = desc.iter().map(|t| stem_lite(t)).collect::<Vec<_>>();
+
+            for (idx, t) in terms.iter().enumerate() {
+                let ts = &term_stems[idx];
+                if matches_field_term(t, ts, &name, &name_stems)
+                    || matches_field_term(t, ts, &aliases, &aliases_stems)
+                    || matches_field_term(t, ts, &tags, &tags_stems)
+                    || matches_field_term(t, ts, &desc, &desc_stems)
+                {
+                    term_df[idx] += 1;
+                }
             }
+
+            prepared.push((
+                entry,
+                IndexedToks {
+                    name,
+                    name_stems,
+                    aliases,
+                    aliases_stems,
+                    tags,
+                    tags_stems,
+                    desc,
+                    desc_stems,
+                },
+            ));
         }
-        let needle_tokens = discriminative_tokens(&conn, &raw_needle, total_skills, DEFAULT_COMMON_PCT);
-        if needle_tokens.is_empty() {
-            return Vec::new();
+
+        let total_catalog = prepared.len();
+        let mut scored: Vec<(SkillIndexEntry, String)> = Vec::new();
+        for (mut entry, toks) in prepared {
+            let mut score = 0.0f64;
+            let mut why_parts: Vec<String> = Vec::new();
+            let mut strong_hits = 0usize;
+            let mut matched_terms = 0usize;
+
+            let name_phrase = entry.name.replace('-', " ").to_ascii_lowercase();
+            let name_needle = format!(" {name_phrase} ");
+            let slug_needle = format!(" {} ", entry.name.to_ascii_lowercase());
+            if raw_padded.contains(&name_needle) || raw_padded.contains(&slug_needle) {
+                score += 4.0;
+                strong_hits += 2;
+                why_parts.push(format!("name:{}", entry.name));
+            }
+
+            for alias in &entry.aliases {
+                let norm_alias = normalize_phrase(alias);
+                if !norm_alias.is_empty() && raw_padded.contains(&format!(" {norm_alias} ")) {
+                    score += 4.5;
+                    strong_hits += 2;
+                    why_parts.push(format!("alias:{alias}"));
+                    break;
+                }
+            }
+
+            for (idx, t) in terms.iter().enumerate() {
+                let df = term_df[idx];
+                if df == 0 {
+                    continue;
+                }
+                let idf = ((total_docs + 1.0) / (df as f64 + 0.5)).ln().max(0.25);
+                let ts = &term_stems[idx];
+                let mut term_hit = false;
+
+                if matches_field_term(t, ts, &toks.name, &toks.name_stems) {
+                    score += 2.2 * idf;
+                    strong_hits += 1;
+                    term_hit = true;
+                    why_parts.push(t.clone());
+                } else if matches_field_term(t, ts, &toks.aliases, &toks.aliases_stems) {
+                    score += 1.9 * idf;
+                    strong_hits += 1;
+                    term_hit = true;
+                    why_parts.push(t.clone());
+                } else if matches_field_term(t, ts, &toks.tags, &toks.tags_stems) {
+                    score += 1.5 * idf;
+                    strong_hits += 1;
+                    term_hit = true;
+                    why_parts.push(t.clone());
+                } else if matches_field_term(t, ts, &toks.desc, &toks.desc_stems) {
+                    score += 0.75 * idf;
+                    term_hit = true;
+                    why_parts.push(t.clone());
+                }
+                if term_hit {
+                    matched_terms += 1;
+                }
+            }
+
+            if matched_terms == 0 && strong_hits == 0 {
+                continue;
+            }
+
+            if let Some(&raw_bm25) = bm25_map.get(&entry.id) {
+                if raw_bm25 > 0.0 && matched_terms > 0 {
+                    score += raw_bm25.min(12.0) * 0.20;
+                }
+            }
+
+            if strict_abstention {
+                if strong_hits == 0 && matched_terms < 2 {
+                    continue;
+                }
+                if score < BRIEF_SCORE_FLOOR {
+                    continue;
+                }
+            } else if total_catalog >= 5 && strong_hits == 0 && matched_terms < 2 {
+                continue;
+            }
+
+            let source_tie = match entry.source_kind.as_str() {
+                "cold_vault" => 0.04,
+                "workspace" => 0.03,
+                "global" => 0.01,
+                _ => 0.0,
+            };
+            entry.score = ((score + source_tie) * 1000.0).round() / 1000.0;
+            entry.description = truncate_description(&entry.description);
+
+            let mut dedup_why = Vec::new();
+            for w in why_parts {
+                if !dedup_why.contains(&w) {
+                    dedup_why.push(w);
+                    if dedup_why.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            scored.push((entry, dedup_why.join(", ")));
         }
-        let mut stmt = match conn.prepare("SELECT payload_json FROM skills_catalog") {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let mut scored: Vec<SkillIndexEntry> = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map(|rows| {
-                rows.flatten()
-                    .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
-                    .filter_map(|mut entry| {
-                        let hay = format!(
-                            "{} {} {}",
-                            entry.name.to_ascii_lowercase(),
-                            entry.description.to_ascii_lowercase(),
-                            entry.tags.join(" ").to_ascii_lowercase()
-                        );
-                        // AND semantics: every needle token must be present.
-                        if needle_tokens.iter().all(|tok| hay.contains(tok.as_str())) {
-                            entry.score = needle_tokens.len() as f64;
-                            Some(entry)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+
         scored.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
+            b.0.score
+                .partial_cmp(&a.0.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.0.name.cmp(&b.0.name))
         });
         scored.truncate(cap);
         scored
@@ -1976,7 +2270,9 @@ mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
         let entry = |id: &str, name: &str, source_kind: &str| SkillIndexEntry {
             id: id.into(),
+            kind: "skill".into(),
             name: name.into(),
+            aliases: vec![],
             description: "A test skill used to verify dedup and boosting".into(),
             tags: vec![],
             vault_path: "x".into(),
@@ -1984,6 +2280,8 @@ mod tests {
             est_tokens: 16,
             sha256: "deadbeef".into(),
             source_kind: source_kind.into(),
+            invocation: None,
+            gate: None,
             score: 1.0,
         };
         // Same id inserted twice from different roots (the duplicate bug).
@@ -2002,7 +2300,11 @@ mod tests {
         assert_eq!(cold.source_kind, "cold_vault");
 
         // Description truncated to <=120 chars.
-        assert!(hits[0].description.len() <= 120);
+        assert!(hits[0].description.chars().count() <= 120);
+
+        // Conversational natural-language query with zero matches returns empty in brief mode.
+        let brief_none = store.search_skills_brief("what time is it in Tokyo right now?", 3);
+        assert!(brief_none.is_empty());
     }
 
     #[test]

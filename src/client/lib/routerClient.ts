@@ -1329,13 +1329,13 @@ class StaticSandbox {
         ),
       },
       {
-        target: 'Global Agentic Skills + Anti-Subagent Constitution',
+        target: 'Global 5-Tool MCP Skill (~/.agent-skills/lingonberry-router/SKILL.md)',
         scope: 'global' as const,
         path: '~/.agent-skills/lingonberry-router/SKILL.md',
         reason:
-          'Enforces parallel lingonberry_fanout dispatch and lazy skills_search retrieval without bloating context.',
+          'Guides agents to start with <1.5 KB lb_brief lookups, lazy-read with lb_skill, and fan out independent tasks via lb_fanout.',
         snippet:
-          '---\nname: lingonberry-router\ndescription: Delegate parallel and heavy work via lingonberry_fanout MCP.\n---\nNever invoke internal subagents; batch >=2 tasks into one lingonberry_fanout call.',
+          '---\nname: lingonberry-router\ndescription: Compact brief selector and pooled router via lb_brief, lb_skill, lb_run, lb_fanout, lb_status.\n---\n1. Call lb_brief before multi-step work.\n2. Read matching assets lazily with lb_skill.',
       },
       {
         target: 'Shared Cross-Channel Memory (MEMORY.md)',
@@ -1345,18 +1345,18 @@ class StaticSandbox {
         snippet: this.memoryNotes.join('\n'),
       },
       {
-        target: 'Session Context Hook',
+        target: 'UserPromptSubmit Brief Hook Script',
         scope: 'session-hook' as const,
-        path: '~/.lingonberry/hooks/session-context.sh',
-        reason: 'Injects compact worker headroom + skill vault counts at agent session start.',
-        snippet: 'exec lingonberry-core discover --quiet',
+        path: '~/.lingonberry/hooks/user-prompt-brief.sh',
+        reason: 'Injects <1.5 KB compact brief on matching prompts and prints nothing when no skill matches.',
+        snippet: 'exec lingonberry-core brief --hook 2>/dev/null || true',
       },
     ];
     return {
       os: 'macOS Primary (Apple Silicon · SwiftUI + Rust Core)',
       preferred_root: '~/.agent-skills',
       strategy:
-        'Native MCP server wiring + anti-subagent fanout constitution + lazy cold-vault FTS5 index.',
+        'Optional 5-tool MCP server wiring + <1.5 KB UserPromptSubmit brief hook + lazy cold-vault FTS5 index.',
       targets: entries.map((e) => ({
         ...e,
         status: this.applied.has(e.path) ? 'applied' : 'ready',

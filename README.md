@@ -2,10 +2,10 @@
 
 # Lingonberry Router
 
-**One local reasoning router for coding agents and free/local model pools on macOS.**  
-Verify `pi-rust`, store keys in macOS Keychain, cook prompts through an embedded mini-harness, enforce worktree & gate verification, and supervise active runs from a SwiftUI menu bar app.
+**A lightweight, standalone macOS router and context-lean asset selector for coding agents.**  
+Keep session prompts tiny (`< 1.5 KB` compact brief, lazy skill loading, 5 MCP tools), route cleanly across local CLIs and free/local model pools, isolate edits in git worktrees with real verification gates, and monitor everything from a native SwiftUI menu bar app & dashboard window.
 
-**[Live website](https://lingonberry-router.vercel.app)** · [Install](#install--build-macos) · [Architecture](#architecture) · [Self-Config & Mini-Harness](#self-configuration--mini-harness) · [CLI](#cli) · [HTTP API](#http-api)
+[Install (macOS)](#install-macos) · [Lean Context & Reliable Selection](#lean-context--reliable-selection) · [Workers & Reranker](#workers--reranker) · [CLI & HTTP API](#cli--http-api) · [Evals](#evals)
 
 ![Rust](https://img.shields.io/badge/core-Rust-orange)
 ![macOS](https://img.shields.io/badge/UI-SwiftUI%20MenuBar-blue)
@@ -15,175 +15,116 @@ Verify `pi-rust`, store keys in macOS Keychain, cook prompts through an embedded
 
 ---
 
-## Website (static SPA)
-
-The web dashboard is hosted on Vercel: https://lingonberry-router.vercel.app
-
-It is a static SPA (Vite build → `dist/`), deployed to its own Vercel project so only the ~8 MB `dist/` is uploaded — never the 1 GB Rust `core/target/`. Open it to inspect runs, keys, and readiness without touching the CLI.
-
----
-
 ## Why
 
 | Without Lingonberry Router | With Lingonberry Router |
 |---|---|
-| Raw provider keys copied into `~/.pi/agent/auth.json` or scripts | Keys stay in macOS Keychain (`kc:*`) or `~/.env`; `pi-rust` hits Lingonberry's authenticated `/v1/chat/completions` proxy |
-| Discovered host `launchd`/`cron` entries look indistinguishable or unsafe | Host jobs are monitored strictly read-only (`scope = "discovered"`); never dispatched as LLM calls |
-| Agents mutate your main working tree without checks | `--worktree` isolates runs in a real `git worktree` and `--gate` runs real `test`/`build`/`gitleaks` checks |
-| Metered paid APIs burn budget silently | Keys are classified (`local` / `free_tier` / `metered_paid`); paid tiers block unless `--approve` is given |
-| No starter skills/loops on a fresh machine | Built-in mini-harness seeds starter skills and Task Ledger workflows under `~/.lingonberry/harness/skills` |
+| Dozens of skills, commands, and prompts bloat every session's system context | `lb_brief` / `UserPromptSubmit` hook injects `< 1.5 KB` (top-3 hits + failure hints); `lb_skill` lazy-loads full markdown only when chosen |
+| 15+ verbose MCP tool schemas crowd agent context windows | Only 5 compact MCP tools (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_status`) |
+| Ambiguous skill triggers fire on casual chatter (`"what time is it?"`) | Strict BM25/synonym/alias matching with score-floor abstention (`0/12` false positives on evals) + optional `nvidia/nemotron-3.5-rerank-1b` tie-breaker |
+| Raw API keys scattered in agent config files or plaintext scripts | Keys live in macOS Keychain (`kc:<provider>:<label>`) behind an authenticated `/v1/chat/completions` proxy |
+| Unverified edits pollute `main` | `--worktree` isolates changes in a real `git worktree` and `--gate` enforces `test`, `build`, or `gitleaks` checks |
 
 ---
 
-## Architecture
+## Install (macOS)
 
-1. **Probe & Readiness** (`doctor`, `GET /api/readiness`): Checks for `pi`/`pi-rust`, CLI coding agents (`claude`, `codex`, `opencode`, `omp`), Ollama, Keychain/env keys, and external skills. Reports `full`, `mini_harness`, or `bare_minimum`, and supports one-click `pi-rust` installation.
-2. **Cook & Route** (`route`): Enriches raw prompts with matched skill files + Task Ledger `workflow_loop`, filters candidates by `read_only`, `allow_keys`, and cost tier (`local` / `free_tier` preferred; `metered_paid` gated behind `--approve`), and records a cryptographic receipt without running anything.
-3. **Lease & Proxy** (`registry`, `POST /v1/chat/completions`): Leases keys inside the provider boundary (`max_inflight_per_key: 3`, `rpm_per_key: 30`, `nim: 40`) with `LeaseGuard` RAII cleanup and automatic sibling failover on truncation/failure.
-4. **Execute & Verify** (`run`, `fanout`): Runs `pi` / CLI workers non-interactively with strict timeouts (`cli_timeout_s: 180`), optional `git worktree` isolation (`--worktree`), and verification gates (`--gate test|build|gitleaks|git-clean|<cmd>`).
-5. **Overnight Proposals** (`overnight`): Opt-in scanner proposes repo checks as `pending_approval` tickets with cost-tier caps. Nothing runs unattended without owner approval.
+### Option A — DMG / App Bundle (Zero Self-Config Required)
 
----
-
-## Install & Build (macOS)
-
-Requires Rust (`cargo`), Xcode Command Line Tools (`swift`), and `git`.
-
-### Option A — Install the designated app (recommended)
-
-Builds the SwiftUI menu bar app with `lingonberry-core` bundled inside and installs it to `/Applications/Lingonberry Router.app`. Launching the app never depends on shell PATH.
+Build `Lingonberry Router.app` (with `lingonberry-core` bundled inside `Contents/MacOS/`) and create a drag-and-drop `.dmg`:
 
 ```sh
-cd ~/Developer/lingonberry-router
-./scripts/build_mac_app.sh --install
+./scripts/build_mac_app.sh --install --dmg
 open "/Applications/Lingonberry Router.app"
 ```
 
-### Option B — Quick bootstrap (clean Mac)
+Or install via clean bootstrap script:
 
 ```sh
-git clone https://github.com/brusnyak/lingonberry-router.git
-cd lingonberry-router
-./scripts/install_mac.sh --install
-open "/Applications/Lingonberry Router.app"
+./scripts/install_mac.sh
 ```
 
-See [`docs/MAC_BOOTSTRAP.md`](docs/MAC_BOOTSTRAP.md) for a clean-slate local wipe, a copy-ready Agent Setup Prompt, and a full macOS verification checklist.
+On first launch, `Lingonberry Router.app` automatically initializes `~/.lingonberry`, generates a `0600` bearer token, starts `lingonberry-core serve` in the background, and lets you configure keys, Launch at Login, or optional MCP/hook wiring directly from **Setup** (or pop out the full resizable **Dashboard** window).
 
-### Option C — Manual CLI build
+### Option B — Homebrew Cask
+
+```sh
+brew install --cask ./packaging/LingonberryBar.rb
+```
+
+### Option C — Manual CLI
 
 ```sh
 cd core
-cargo test
-cargo install --path .
+cargo test --locked
+cargo install --path . --locked
 lingonberry-core init --yes
-lingonberry-core self-config --apply
 lingonberry-core doctor
 ```
 
-Run the native macOS SwiftUI Menu Bar app directly:
-
-```sh
-cd ui/macos-swift
-swift build -c release
-swift run lingonberry-tray
-```
-
-*(Note: `src/`, `tray/`, `ui/linux/`, and `ui/windows/` are deferred to future multi-OS phases; `core/` and `ui/macos-swift/` are the active Mac-first target.)*
+*(Optionally run `lingonberry-core self-config --apply` to wire MCP + `UserPromptSubmit` hook cleanly into detected agents, or `lingonberry-core self-config --remove` at any time to reverse it.)*
 
 ---
 
-## Self-Configuration & Mini-Harness
+## Lean Context & Reliable Selection
 
-1. **Embedded Mini-Harness**: If `~/.agent-skills` or external skill packs are sparse, `lingonberry-core` seeds lightweight starter skills under `~/.lingonberry/harness/skills`.
-2. **Global-First Pointers**: `self-config --apply` writes one shared skill/constitution in your global skill root and concise 2-line pointer blocks to detected agent configs (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.config/opencode/AGENTS.md`).
-3. **Encrypted Key Onboarding**: Add keys from the menu bar (**Setup → Keys**); they are verified live against `/models`, stored in macOS Keychain (`lingonberry-router`), and referenced only by slot name (`kc:<provider>:<label>`).
+1. **Unified Asset Index (`~/.lingonberry/router.db`)**: Indexes skills, commands, hooks, loops, and subagent definitions (`kind`, `aliases`, `invocation`, `gate`) across `~/.lingonberry/harness/skills`, `~/.agent-skills`, and tool-specific directories.
+2. **Ultra-Compact Brief (`< 1.5 KB`)**: `lingonberry-core brief "<task>"` (HTTP `GET /api/brief`, MCP `lb_brief`) returns at most 3 high-confidence matches plus up to 2 concise post-mortem failure hints—never dumping full `SKILL.md` bodies upfront.
+3. **Abstention Floor**: Casual greetings, math, or off-topic chat fall below the relevance floor and return zero hits (`hits: []`), keeping trivial turns fast and noise-free.
+4. **Optional Close-Tie Reranker**: Pass `--rerank` (or toggle in **Setup → Vaults**) when a NIM key is configured to call `nvidia/nemotron-3.5-rerank-1b` (`<= 800 ms` timeout) exclusively on close-scoring candidates.
 
-### Config Keys (`~/.lingonberry/config.json`)
+---
 
-| Key | Default | Meaning |
+## Workers & Reranker
+
+| Worker | Backend | Default / Notable Models |
 |---|---|---|
-| `port` | `8799` | Loopback HTTP port |
-| `default_worker` | `pi` | Default execution worker |
-| `max_inflight_per_key` | `3` | Concurrent runs per key slot |
-| `rpm_per_key` | `30` | Calls per key slot per 60 s (`provider_rpm.nim = 40`) |
-| `cooldown_s` | `60` | Cooldown seconds after failure |
-| `lease_wait_s` | `30` | Max seconds waiting for a free key lease |
-| `cli_timeout_s` | `180` | Max runtime before terminating child CLI workers |
-| `paid_keys_require_approval` | `true` | Require `--approve` before leasing `metered_paid` keys |
-| `overnight_enabled` | `false` | Opt-in Overnight proposal queue |
-| `overnight_budget_usd` | `0.0` | `0.0` restricts overnight proposals to free/local keys |
-| `overnight_max_runs_per_night` | `5` | Daily run cap for overnight tickets |
-
-State lives in `~/.lingonberry` (override with `$LINGONBERRY_HOME`). Loopback bearer token lives in `~/.lingonberry/api.token` (`0600`).
-
----
-
-## CLI
-
-| Command | Use |
-|---|---|
-| `init [--force] [--yes]` | Create config, mini-harness, and `api.token` (idempotent) |
-| `doctor` | Read-only health & readiness JSON check (`exit 1` if critical failure) |
-| `discover` | Discovered agents, key slots (redacted), providers, Keychain metadata |
-| `route "<prompt>" [--worktree] [--approve]` | Select worker and record receipt (dry-run) |
-| `run "<prompt>" [--worker <id>] [--caller <name>] [--gate <cmd>] [--worktree] [--read-only] [--approve]` | Execute one verified run |
-| `fanout "<p1>" "<p2>" [--approve]` | Parallel dispatch across available workers |
-| `serve [127.0.0.1:8799]` | Start authenticated loopback daemon |
-| `self-config [--apply]` | Inspect or apply global-first agent pointers |
-| `mcp` | JSON-RPC 2.0 stdio MCP bridge |
-
----
-
-## HTTP API (`127.0.0.1:8799`)
-
-All `POST`/`PUT`/`DELETE` routes and `/v1/chat/completions` require `Authorization: Bearer <token>` from `~/.lingonberry/api.token` and reject untrusted browser `Origin` headers.
-
-| Method | Path | Use |
-|---|---|---|
-| `GET` | `/health`, `/version`, `/snapshot`, `/api/readiness`, `/api/discover`, `/api/keys`, `/api/runs`, `/api/jobs`, `/api/self-config`, `/api/overnight` | Read-only state & diagnostics |
-| `POST` | `/api/route`, `/api/run`, `/api/fanout`, `/api/rescan`, `/shutdown` | Authenticated routing, dispatch, and daemon lifecycle |
-| `POST` | `/api/install/pi` | Consented `pi-rust` install (`cargo` or `brew`) + proxy setup |
-| `POST` / `DELETE` | `/api/keys/add`, `/api/keys/test`, `/api/keys/{slot}`, `/api/keys/{name}/reset`, `/api/keys/{name}/rpm` | Keychain onboarding, live probe, cooldown/RPM control |
-| `POST` | `/api/kill/{pid}`, `/api/jobs/kill/{pid}`, `/api/jobs/{name}/toggle`, `/api/jobs/{name}/run`, `/api/jobs/{name}/heal` | Process/job control (`403` on discovered read-only host jobs or unowned PIDs) |
-| `POST` | `/api/self-config/apply` | Apply selected global/pointer config targets |
-| `POST` | `/api/overnight/toggle`, `/api/overnight/scan`, `/api/overnight/tickets/{id}/approve`, `/api/overnight/tickets/{id}/defer` | Overnight policy & ticket approval flow |
-| `POST` | `/v1/chat/completions` | Authenticated OpenAI-compatible loopback proxy for `pi-rust` |
-
----
-
-## Workers (auto-discovered)
-
-| Worker | Backend | Models |
-|---|---|---|
-| `pi:nim` | NVIDIA NIM pool | `nvidia/nemotron-3-ultra-550b-a55b`, `nvidia/nemotron-3.5-super-vl-120b-a12b`, `nvidia/nemotron-3.5-bolt-e4b` |
-| `pi:google` | Google Studio | `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-4-neon` |
+| `pi:nim` | NVIDIA NIM pool | `nvidia/nemotron-3-ultra-550b-a55b`, `nvidia/nemotron-3.5-super-vl-120b-a12b`, `nvidia/nemotron-3.5-bolt-e4b`, `nvidia/nemotron-3.5-rerank-1b` |
+| `pi:google` | Google AI Studio | `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-4-neon` |
 | `pi:deepseek` | DeepSeek | `deepseek-chat`, `deepseek-v4-flash`, `deepseek-reasoner` |
 | `pi:groq` | Groq | `llama-3.3-70b-versatile`, `llama-3.1-8b-instant` |
-| `pi:openrouter` | OpenRouter | `openrouter/auto` (`metered_paid`, needs `--approve`) |
-| `claude`, `codex`, `opencode`, `kilo`, `omp` | Local CLI | own auth |
+| `pi:openrouter` | OpenRouter | `openrouter/auto` (`metered_paid`, requires `--approve`) |
+| `claude`, `codex`, `opencode`, `kilo`, `omp` | Local CLI agents | Own auth; can use Lingonberry cleanly via MCP `lb_*` tools or native tools |
 
-### Recommended pairs
+---
 
-- **Orchestrator** (planning, decomposition, spec verification): `claude`, `pi:google --model gemini-4-neon`, or `pi:nim --model nvidia/nemotron-3-ultra-550b-a55b`
-- **Executors** (parallel fanout / DAG branches): `pi:deepseek`, `pi:nim`, `pi:groq`
+## CLI & HTTP API
+
+State lives in `~/.lingonberry` (override via `$LINGONBERRY_HOME`). `127.0.0.1:8799` requires `Authorization: Bearer <token>` from `~/.lingonberry/api.token` on all `/api/*`, `/snapshot`, and `/v1/*` routes (`GET /health` and `GET /version` remain unauthenticated probes).
+
+| CLI Command | Purpose |
+|---|---|
+| `init [--force] [--yes]` | Initialize `~/.lingonberry`, starter harness, `api.token`, and proxy setup |
+| `brief "<task>" [--hook] [--rerank]` | Top-3 ranked assets + failure hints capped under `1500` bytes |
+| `doctor` | Readiness & health JSON report (`exit 1` on critical issues) |
+| `discover` | List detected agents, redacted key slots, providers, and workers |
+| `route "<prompt>" [--worktree] [--approve]` | Dry-run routing decision with receipt |
+| `run "<prompt>" [--worker <id>] [--gate <cmd>] [--worktree] [--read-only] [--approve]` | Execute one verified run |
+| `fanout "<p1>" "<p2>" [--approve]` | Parallel worker dispatch |
+| `serve [127.0.0.1:8799]` | Authenticated loopback HTTP daemon |
+| `self-config [--apply \| --remove]` | Inspect, apply, or reverse MCP + `UserPromptSubmit` hook wiring |
+| `mcp` | Lean 5-tool JSON-RPC 2.0 stdio MCP server |
+
+---
+
+## Evals
+
+Verify asset-selection precision, false-positive abstention, and `< 1.5 KB` payload budgets locally or via `promptfoo`:
+
+```sh
+python3 evals/fts_eval.py
+# Or run full promptfoo evaluation suite (uses evals/promptfooconfig.yaml):
+bash evals/run_promptfoo.sh
+```
+
+`evals/lingonberry_cli_provider.py` lets `promptfoo` evaluate the live compiled `lingonberry-core brief [--rerank]` binary directly on macOS.
 
 ---
 
 ## Development
 
 ```sh
-cd core
-cargo test --locked
-cargo build --release --locked
-cd ../ui/macos-swift
-swift build -c release
+./scripts/check.sh
 ```
 
-MCP integration:
-```json
-{"mcpServers":{"lingonberry-router":{"command":"lingonberry-core","args":["mcp"]}}}
-```
-Exposes: `lingonberry_route`, `lingonberry_discover`, `lingonberry_snapshot`, `lingonberry_self_config`.
-
-**Rule**: Always dispatch via `lingonberry-core run|fanout|route`. Never invoke a worker's internal subagents directly — Lingonberry enforces key isolation, gates, receipts, and escalation.
+Covers Rust `core/` tests & build, SwiftUI `ui/macos-swift/` XCTest & release build, selection evals, web checks, and `gitleaks` secret scan.

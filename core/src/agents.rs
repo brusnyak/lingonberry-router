@@ -1,13 +1,14 @@
 use crate::config::Config;
-use crate::discovery::{redact_secrets, resolve_key_value_with_scope};
+use crate::discovery::{redact_secrets, resolve_key_value, resolve_key_value_with_scope};
 use crate::harness::MINI_HARNESS_SKILLS;
 use crate::registry::Registry;
 use crate::storage::SqliteStore;
 use crate::types::{
-    CookedPromptInfo, DiscoveredWorker, DiscoveryData, EnvScope, KeyCostTier, Receipt,
-    ReceiptAlternativeScore, ReceiptArtifacts, ReceiptContent, ReceiptDependencies,
-    ReceiptDecision, ReceiptExclusion, ReceiptExclusionSummary, ReceiptIdentity, ReceiptLocation,
-    ReceiptSelection, SelfConfigPlan, SelfConfigTarget,
+    BriefFailureHint, BriefHit, BriefResponse, CookedPromptInfo, DiscoveredWorker, DiscoveryData,
+    EnvScope, KeyCostTier, Receipt, ReceiptAlternativeScore, ReceiptArtifacts, ReceiptContent,
+    ReceiptDependencies, ReceiptDecision, ReceiptExclusion, ReceiptExclusionSummary,
+    ReceiptIdentity, ReceiptLocation, ReceiptSelection, SelfConfigPlan, SelfConfigTarget,
+    SkillIndexEntry,
 };
 use chrono::Utc;
 use sha2::{Digest, Sha256};
@@ -434,9 +435,6 @@ pub fn cook_prompt_with_catalog(
         retrieval_sources.push("~/.lingonberry/harness/skills (built-in mini-harness)".to_string());
     } else {
         retrieval_sources.extend(discovery.library_dirs.iter().take(2).cloned());
-    }
-    if !discovery.git_projects.is_empty() {
-        retrieval_sources.extend(discovery.git_projects.iter().take(2).cloned());
     }
 
     let sanitized = redact_secrets(raw_prompt.trim());
@@ -1172,6 +1170,17 @@ pub fn build_self_config_plan(
         .join("session-context.sh")
         .to_string_lossy()
         .into_owned();
+    let prompt_hook_path = home
+        .join(".lingonberry")
+        .join("hooks")
+        .join("user-prompt-brief.sh")
+        .to_string_lossy()
+        .into_owned();
+    let claude_settings_path = home
+        .join(".claude")
+        .join("settings.json")
+        .to_string_lossy()
+        .into_owned();
 
     let claude_mcp_path = home.join(".claude.json").to_string_lossy().into_owned();
     let opencode_mcp_path = home
@@ -1211,20 +1220,36 @@ pub fn build_self_config_plan(
         "# lingonberry:start\n[mcp_servers.lingonberry_router]\ncommand = \"{exe_bin}\"\nargs = [\"mcp\"]\n# lingonberry:end"
     );
 
+    let claude_hook_snippet = serde_json::to_string_pretty(&serde_json::json!({
+        "hooks": {
+            "UserPromptSubmit": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": prompt_hook_path
+                        }
+                    ]
+                }
+            ]
+        }
+    }))
+    .unwrap_or_default();
+
     let skill_body = "---\n\
 name: lingonberry-router\n\
-description: Route parallel coding/audit subtasks, orchestrator-to-executor DAGs, and lazy skill/prompt lookups through lingonberry-core MCP & CLI.\n\
+description: Lightweight MCP & FTS5 brief router for lazy skill/command/hook/loop selection, pooled key fanout, and verification gates.\n\
 ---\n\
-# Mandatory Anti-Drift & Delegation Rules\n\
-1. NEVER spawn internal subagents (Agent/Task/Explore tools). Route subtasks through `lingonberry_run`, `lingonberry_fanout`, or `lingonberry_graph_run`.\n\
-2. Verify tools, workers, and CLI flags via `lingonberry_discover` / `lingonberry_snapshot` (or inspect source files) before invoking commands—never invent flags, files, or model IDs.\n\
-3. Orchestrator-to-Executor Split: plan architecture and disjoint `path_globs` with a strong orchestrator (`claude`, `gemini`, or `nemotron-3-ultra`), then dispatch parallel execution waves to fast/cheap workers (`deepseek-v4-flash`, `nemotron-3.5-bolt-e4b`, `groq`) via ONE `lingonberry_fanout` or `lingonberry_graph_run` call.\n\
-4. Stay strictly inside worktrees / approved file globs, and finish changes with a real gate (`cargo test --locked`, `npm run build`, or `--gate test|build`). Never report success without running and observing exit-0 verification.\n\
-5. Keep session context clean: query cold skills lazily via `lingonberry_skills_search` -> `lingonberry_skills_read`, render prompts via `lingonberry_prompts_list` -> `lingonberry_prompts_render`, and verify project secrets with `lingonberry_trust_status`.\n";
+# Lingonberry Router Usage\n\
+1. Start multi-step or unfamiliar tasks with `lb_brief` (or `lingonberry-core brief \"<task>\"`) to surface matching skills, commands, hooks, loops, and past failure hints in <1.5 KB.\n\
+2. Read full skill bodies only on demand with `lb_skill` (`action: \"read\"`) so session context stays minimal.\n\
+3. Offload 2+ independent subtasks concurrently across pooled workers via `lb_fanout` (pass `--worktree` or disjoint `path_globs` for edits), or single tasks via `lb_run`.\n\
+4. Inspect live workers, key headroom, and workspace trust via `lb_status` before assuming flags or model IDs.\n\
+5. Always verify code edits with a real gate (`--gate test|build|gitleaks`) before reporting completion.\n";
 
     let mut targets = vec![
         SelfConfigTarget {
-            target: "Global Agentic Skill + Anti-Subagent Rules".into(),
+            target: "Global Router Skill (~/.agent-skills/lingonberry-router/SKILL.md)".into(),
             scope: "global".into(),
             path: global_skill_path.clone(),
             status: if applied.contains(&global_skill_path) || PathBuf::from(&global_skill_path).exists() {
@@ -1232,11 +1257,11 @@ description: Route parallel coding/audit subtasks, orchestrator-to-executor DAGs
             } else {
                 "ready".into()
             },
-            reason: "Mandates parallel fanout, orchestrator/executor split, schema verification, and lazy FTS5 skill/prompt retrieval.".into(),
+            reason: "Documents compact `lb_brief`, lazy `lb_skill`, pooled `lb_fanout`, and `lb_status` workflows.".into(),
             snippet: skill_body.into(),
         },
         SelfConfigTarget {
-            target: "Shared Router Constitution".into(),
+            target: "Shared Router Reference".into(),
             scope: "global".into(),
             path: constitution_path.clone(),
             status: if applied.contains(&constitution_path) || PathBuf::from(&constitution_path).exists() {
@@ -1244,8 +1269,8 @@ description: Route parallel coding/audit subtasks, orchestrator-to-executor DAGs
             } else {
                 "ready".into()
             },
-            reason: "Defines anti-drift verification rules, workspace trust boundaries, and key isolation across all callers.".into(),
-            snippet: "# Lingonberry Constitution Pointer\n1. Use MCP tools (`lingonberry_fanout`, `lingonberry_graph_run`, `lingonberry_skills_search`, `lingonberry_prompts_render`) or `ROUTER_CALLER=<agent> lingonberry-core` (127.0.0.1:8799).\n2. Verify real flags/paths before calling, isolate writes with worktrees/path_globs, and require passing gates before completion.".into(),
+            reason: "Summarizes the 5 lean MCP tools, workspace trust boundaries, and key isolation across callers.".into(),
+            snippet: "# Lingonberry Router Reference\n1. Use `lb_brief` / `lb_skill` for lazy catalog lookup (<1.5 KB) before loading full skill files.\n2. Use `lb_run` / `lb_fanout` for pooled dispatch with worktree isolation and gates, and `lb_status` for live health/headroom.".into(),
         },
         SelfConfigTarget {
             target: "MCP Tool Bridge Manifest (lingonberry-core mcp)".into(),
@@ -1256,7 +1281,7 @@ description: Route parallel coding/audit subtasks, orchestrator-to-executor DAGs
             } else {
                 "ready".into()
             },
-            reason: "Standalone MCP server definition exposing execution, fanout, DAGs, lazy vaults, prompts, and workspace trust.".into(),
+            reason: "Standalone MCP server definition exposing 5 lean tools (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_status`).".into(),
             snippet: mcp_snippet.clone(),
         },
         SelfConfigTarget {
@@ -1272,7 +1297,7 @@ description: Route parallel coding/audit subtasks, orchestrator-to-executor DAGs
             } else {
                 "ready".into()
             },
-            reason: "Safely merges `lingonberry-router` into Claude Code's active MCP server registry without clobbering existing servers.".into(),
+            reason: "Safely merges `lingonberry-router` into Claude Code's MCP registry without clobbering existing servers.".into(),
             snippet: mcp_snippet.clone(),
         },
         SelfConfigTarget {
@@ -1308,6 +1333,36 @@ description: Route parallel coding/audit subtasks, orchestrator-to-executor DAGs
             snippet: opencode_snippet,
         },
         SelfConfigTarget {
+            target: "UserPromptSubmit Brief Hook Script".into(),
+            scope: "script".into(),
+            path: prompt_hook_path.clone(),
+            status: if applied.contains(&prompt_hook_path) || PathBuf::from(&prompt_hook_path).exists() {
+                "applied".into()
+            } else {
+                "ready".into()
+            },
+            reason: "Outputs a compact (<1.5 KB) `[lingonberry brief]` on matching prompts and prints nothing when no asset matches.".into(),
+            snippet: format!(
+                "#!/usr/bin/env sh\nexec \"{exe_bin}\" brief --hook 2>/dev/null || true\n"
+            ),
+        },
+        SelfConfigTarget {
+            target: "Claude Code UserPromptSubmit Hook (~/.claude/settings.json)".into(),
+            scope: "claude-hook".into(),
+            path: claude_settings_path.clone(),
+            status: if applied.contains(&claude_settings_path)
+                || fs::read_to_string(&claude_settings_path)
+                    .map(|s| s.contains("user-prompt-brief.sh"))
+                    .unwrap_or(false)
+            {
+                "applied".into()
+            } else {
+                "ready".into()
+            },
+            reason: "Safely adds a reversible `UserPromptSubmit` hook entry that injects <1.5 KB skill/command/loop briefs on demand.".into(),
+            snippet: claude_hook_snippet,
+        },
+        SelfConfigTarget {
             target: "Live Pool Session Context Hook".into(),
             scope: "script".into(),
             path: session_hook_path.clone(),
@@ -1328,33 +1383,36 @@ description: Route parallel coding/audit subtasks, orchestrator-to-executor DAGs
         (
             "claude",
             home.join(".claude").join("CLAUDE.md"),
-            "<!-- lingonberry:start -->\nNEVER spawn internal Agent/Task subagents. Plan architecture & disjoint globs first, verify CLI/schema via `lingonberry_discover`, then batch >=2 parallel subtasks with MCP `lingonberry_fanout` (or `lingonberry_graph_run`) and confirm a passing gate before finishing. Lazy-load skills via `lingonberry_skills_search`. See `~/.agent-skills/lingonberry-router/SKILL.md`.\n<!-- lingonberry:end -->",
+            "<!-- lingonberry:start -->\nLingonberry Router MCP is available (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_status`). Call `lb_brief` when looking up skills/commands/hooks/loops, lazy-load full bodies with `lb_skill`, and offload parallel tasks across pooled workers via `lb_fanout`.\n<!-- lingonberry:end -->",
         ),
         (
             "codex",
             home.join(".codex").join("AGENTS.md"),
-            "<!-- lingonberry:start -->\nNEVER spawn redundant internal loops for parallel tasks. Verify tools via `lingonberry_discover`, batch >=2 subtasks via MCP `lingonberry_fanout` or `lingonberry-core fanout`, keep changes inside target globs, and confirm exit-0 gates. Search cold skills with `lingonberry_skills_search`. See `~/.agent-skills/lingonberry-router/SKILL.md`.\n<!-- lingonberry:end -->",
+            "<!-- lingonberry:start -->\nLingonberry Router MCP is available (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_status`). Use `lb_brief` for compact skill/command lookup, `lb_skill` to read on demand, and `lb_fanout` to parallelize independent branches.\n<!-- lingonberry:end -->",
         ),
         (
             "opencode",
             home.join(".config").join("opencode").join("AGENTS.md"),
-            "<!-- lingonberry:start -->\nRoute multi-branch work through MCP `lingonberry_fanout` / `lingonberry_run` (no internal subagent storms). Verify paths/commands before executing and lazy-load skills via `lingonberry_skills_search` -> `lingonberry_skills_read`.\n<!-- lingonberry:end -->",
+            "<!-- lingonberry:start -->\nLingonberry Router MCP is available (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_status`). Query compact skill metadata with `lb_brief`/`lb_skill` and dispatch parallel subtasks via `lb_fanout`.\n<!-- lingonberry:end -->",
         ),
     ] {
         let path_str = p.to_string_lossy().into_owned();
+        let has_block = fs::read_to_string(&p)
+            .map(|s| s.contains("<!-- lingonberry:start -->"))
+            .unwrap_or(false);
         targets.push(SelfConfigTarget {
-            target: format!("{name} (delegation rules + pointer)"),
+            target: format!("{name} (MCP + brief pointer)"),
             scope: "light-pointer".into(),
             path: path_str.clone(),
-            status: if applied.contains(&path_str) {
+            status: if applied.contains(&path_str) || has_block {
                 "applied".into()
             } else {
                 "ready".into()
             },
             reason: if discovered.contains(name) {
-                format!("Discovered {name}: compact anti-subagent + parallel-fanout rules + lazy skill pointer.")
+                format!("Discovered {name}: compact MCP + lazy-brief pointer (reversible via `--remove`).")
             } else {
-                format!("Ready for {name}: dormant until {name} is on PATH.")
+                format!("Ready for {name}: dormant until {name} is installed.")
             },
             snippet: snippet.into(),
         });
@@ -1363,7 +1421,7 @@ description: Route parallel coding/audit subtasks, orchestrator-to-executor DAGs
     SelfConfigPlan {
         os: os_name.into(),
         preferred_root: global_dir,
-        strategy: "Native MCP + anti-subagent wiring: registers `lingonberry-router` MCP directly in Claude/Codex/OpenCode alongside compact fanout-first rules and lazy FTS5 vault pointers.".into(),
+        strategy: "Clean, reversible MCP + UserPromptSubmit brief hook wiring: registers `lingonberry-router` MCP (5 lean tools) and an optional <1.5 KB prompt-brief hook without blocking native workflows.".into(),
         targets,
     }
 }
@@ -1381,6 +1439,24 @@ fn upsert_marked_block(existing: &str, start_marker: &str, end_marker: &str, blo
     } else {
         format!("{}\n\n{}\n", existing.trim_end(), trimmed_block)
     }
+}
+
+fn remove_marked_block(existing: &str, start_marker: &str, end_marker: &str) -> Option<String> {
+    let start = existing.find(start_marker)?;
+    let end = existing.find(end_marker)?;
+    if end < start {
+        return None;
+    }
+    let after_end = end + end_marker.len();
+    let before = existing[..start].trim_end();
+    let after = existing[after_end..].trim_start();
+    let out = match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("{before}\n"),
+        (true, false) => format!("{after}\n"),
+        (false, false) => format!("{before}\n\n{after}\n"),
+    };
+    Some(out)
 }
 
 fn merge_json_mcp(path: &PathBuf, top_key: &str, entry_json: &str) -> bool {
@@ -1411,6 +1487,92 @@ fn merge_json_mcp(path: &PathBuf, top_key: &str, entry_json: &str) -> bool {
     let bucket_obj = bucket.as_object_mut().unwrap();
     for (k, v) in patch_inner {
         bucket_obj.insert(k.clone(), v.clone());
+    }
+    serde_json::to_string_pretty(&root)
+        .ok()
+        .and_then(|txt| fs::write(path, format!("{txt}\n")).ok())
+        .is_some()
+}
+
+fn merge_claude_hook(path: &PathBuf, hook_cmd: &str) -> bool {
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let mut root: serde_json::Value = fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .filter(|v: &serde_json::Value| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let root_obj = root.as_object_mut().unwrap();
+    let hooks_val = root_obj
+        .entry("hooks".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !hooks_val.is_object() {
+        *hooks_val = serde_json::json!({});
+    }
+    let hooks_obj = hooks_val.as_object_mut().unwrap();
+    let ups = hooks_obj
+        .entry("UserPromptSubmit".to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    if !ups.is_array() {
+        *ups = serde_json::json!([]);
+    }
+    let arr = ups.as_array_mut().unwrap();
+    let already_present = arr.iter().any(|item| item.to_string().contains("user-prompt-brief.sh"));
+    if !already_present {
+        arr.push(serde_json::json!({
+            "hooks": [{
+                "type": "command",
+                "command": hook_cmd
+            }]
+        }));
+    }
+    serde_json::to_string_pretty(&root)
+        .ok()
+        .and_then(|txt| fs::write(path, format!("{txt}\n")).ok())
+        .is_some()
+}
+
+fn remove_json_mcp_key(path: &PathBuf, top_key: &str, entry_key: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(bucket) = root.get_mut(top_key).and_then(|v| v.as_object_mut()) else {
+        return false;
+    };
+    if bucket.remove(entry_key).is_none() {
+        return false;
+    }
+    serde_json::to_string_pretty(&root)
+        .ok()
+        .and_then(|txt| fs::write(path, format!("{txt}\n")).ok())
+        .is_some()
+}
+
+fn remove_claude_hook(path: &PathBuf) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(arr) = root
+        .get_mut("hooks")
+        .and_then(|h| h.get_mut("UserPromptSubmit"))
+        .and_then(|u| u.as_array_mut())
+    else {
+        return false;
+    };
+    let before = arr.len();
+    arr.retain(|item| !item.to_string().contains("user-prompt-brief.sh"));
+    if arr.len() == before {
+        return false;
     }
     serde_json::to_string_pretty(&root)
         .ok()
@@ -1487,10 +1649,319 @@ pub fn apply_self_config_targets(plan: &SelfConfigPlan, chosen: &BTreeSet<String
                     applied.push(target.path.clone());
                 }
             }
+            "claude-hook" => {
+                let hook_cmd = serde_json::from_str::<serde_json::Value>(&target.snippet)
+                    .ok()
+                    .and_then(|v| {
+                        v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+                            .as_str()
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_default();
+                if !hook_cmd.is_empty() && merge_claude_hook(&path, &hook_cmd) {
+                    applied.push(target.path.clone());
+                }
+            }
             _ => {}
         }
     }
     applied
+}
+
+pub fn remove_self_config_targets(plan: &SelfConfigPlan) -> Vec<String> {
+    let mut removed = Vec::new();
+    for target in &plan.targets {
+        let path = PathBuf::from(&target.path);
+        match target.scope.as_str() {
+            "global" | "script" => {
+                if path.exists() && fs::remove_file(&path).is_ok() {
+                    removed.push(target.path.clone());
+                }
+            }
+            "light-pointer" => {
+                if let Ok(existing) = fs::read_to_string(&path) {
+                    if let Some(updated) = remove_marked_block(
+                        &existing,
+                        "<!-- lingonberry:start -->",
+                        "<!-- lingonberry:end -->",
+                    ) {
+                        if fs::write(&path, updated).is_ok() {
+                            removed.push(target.path.clone());
+                        }
+                    }
+                }
+            }
+            "toml-mcp" => {
+                if let Ok(existing) = fs::read_to_string(&path) {
+                    if let Some(updated) = remove_marked_block(
+                        &existing,
+                        "# lingonberry:start",
+                        "# lingonberry:end",
+                    ) {
+                        if fs::write(&path, updated).is_ok() {
+                            removed.push(target.path.clone());
+                        }
+                    }
+                }
+            }
+            "json-mcp" => {
+                if remove_json_mcp_key(&path, "mcpServers", "lingonberry-router") {
+                    removed.push(target.path.clone());
+                }
+            }
+            "opencode-mcp" => {
+                if remove_json_mcp_key(&path, "mcp", "lingonberry-router") {
+                    removed.push(target.path.clone());
+                }
+            }
+            "claude-hook" => {
+                if remove_claude_hook(&path) {
+                    removed.push(target.path.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    removed
+}
+
+/// Optional close-tie NVIDIA NIM semantic reranker (`nvidia/nemotron-3.5-rerank-1b`).
+/// Only fires when `cfg.rerank_enabled` (or caller forces it), there are at least 2 candidates,
+/// and the lexical top-1 vs top-2 margin is under `1.25`. Fails open back to lexical order.
+pub async fn nim_rerank_candidates(
+    query: &str,
+    candidates: &[(SkillIndexEntry, String)],
+    cfg: &Config,
+    force: bool,
+) -> Option<Vec<(SkillIndexEntry, String)>> {
+    if (!cfg.rerank_enabled && !force) || candidates.len() < 2 {
+        return None;
+    }
+    let gap = (candidates[0].0.score - candidates[1].0.score).abs();
+    if !force && gap >= 1.25 {
+        return None;
+    }
+    let api_key = ["NVIDIA_API_KEY", "NIM_1", "NIM_2", "NIM_3"]
+        .iter()
+        .find_map(|slot| resolve_key_value(slot))?;
+
+    let passages: Vec<serde_json::Value> = candidates
+        .iter()
+        .map(|(e, _)| {
+            let text = format!(
+                "{} ({}): {} [tags: {}] [aliases: {}]",
+                e.name,
+                e.kind,
+                e.description,
+                e.tags.join(", "),
+                e.aliases.join(", ")
+            );
+            serde_json::json!({ "text": text })
+        })
+        .collect();
+
+    let model = if cfg.rerank_model.trim().is_empty() {
+        "nvidia/nemotron-3.5-rerank-1b"
+    } else {
+        cfg.rerank_model.trim()
+    };
+
+    let endpoint = format!(
+        "https://ai.api.nvidia.com/v1/retrieval/{model}/reranking"
+    );
+    let client = shared_http_client();
+    let resp = client
+        .post(&endpoint)
+        .timeout(std::time::Duration::from_secs(2))
+        .bearer_auth(api_key)
+        .json(&serde_json::json!({
+            "model": model,
+            "query": { "text": query },
+            "passages": passages,
+            "truncate": "END"
+        }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let rankings = json["rankings"].as_array()?;
+    if rankings.is_empty() {
+        return None;
+    }
+
+    let mut reordered: Vec<(SkillIndexEntry, String)> = Vec::with_capacity(candidates.len());
+    let mut seen = BTreeSet::new();
+    for item in rankings {
+        let idx = item["index"].as_u64()? as usize;
+        if idx < candidates.len() && seen.insert(idx) {
+            let (mut entry, why) = candidates[idx].clone();
+            if let Some(logit) = item["logit"].as_f64() {
+                entry.score = ((entry.score + (logit.tanh() * 0.5)) * 1000.0).round() / 1000.0;
+            }
+            let updated_why = if why.is_empty() {
+                "rerank:nim-1b".to_string()
+            } else {
+                format!("{why}, rerank:nim-1b")
+            };
+            reordered.push((entry, updated_why));
+        }
+    }
+    for (idx, item) in candidates.iter().enumerate() {
+        if seen.insert(idx) {
+            reordered.push(item.clone());
+        }
+    }
+    Some(reordered)
+}
+
+fn take_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let prefix: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+pub async fn build_brief_response(
+    task: &str,
+    force_rerank: bool,
+    cfg: &Config,
+    store: &SqliteStore,
+) -> BriefResponse {
+    if store.count_skills() == 0 {
+        let disc = crate::discovery::scan_discovery();
+        let _ = crate::library::index_skill_catalog(cfg, &disc, None, store);
+    }
+
+    let candidate_limit = if cfg.rerank_enabled || force_rerank { 5 } else { 3 };
+    let mut matched = store.search_skills_brief(task, candidate_limit);
+    let mut reranked = false;
+    if let Some(reordered) = nim_rerank_candidates(task, &matched, cfg, force_rerank).await {
+        matched = reordered;
+        reranked = true;
+    }
+    matched.truncate(3);
+
+    let hits: Vec<BriefHit> = matched
+        .into_iter()
+        .map(|(entry, why)| BriefHit {
+            id: entry.id,
+            kind: if entry.kind.is_empty() {
+                "skill".to_string()
+            } else {
+                entry.kind
+            },
+            name: entry.name,
+            one_line: take_chars(&entry.description, 110),
+            path: entry.skill_path,
+            why,
+            score: entry.score,
+        })
+        .collect();
+
+    if let Some(top) = hits.first() {
+        let _ = store.log_skill_event("suggested", Some(&take_chars(task, 160)), Some(&top.id), Some(&top.name));
+    }
+
+    let past_failures: Vec<BriefFailureHint> = store
+        .search_runs_fts(task, 5)
+        .into_iter()
+        .filter(|(_, _, _, error_sig, _)| !error_sig.trim().is_empty())
+        .take(2)
+        .map(|(run_id, _, worker, error_sig, _)| BriefFailureHint {
+            run_id,
+            worker,
+            error: take_chars(error_sig.trim(), 80),
+        })
+        .collect();
+
+    BriefResponse {
+        task: take_chars(task.trim(), 180),
+        abstained: hits.is_empty(),
+        hits,
+        reranked,
+        past_failures,
+    }
+}
+
+pub fn serialize_brief_under_limit(resp: &BriefResponse, max_bytes: usize) -> String {
+    let mut trimmed = resp.clone();
+    if let Ok(s) = serde_json::to_string_pretty(&trimmed) {
+        if s.len() <= max_bytes {
+            return s;
+        }
+    }
+    while trimmed.past_failures.len() > 1 {
+        trimmed.past_failures.pop();
+        if let Ok(s) = serde_json::to_string_pretty(&trimmed) {
+            if s.len() <= max_bytes {
+                return s;
+            }
+        }
+    }
+    trimmed.past_failures.clear();
+    while trimmed.hits.len() > 1 {
+        trimmed.hits.pop();
+        if let Ok(s) = serde_json::to_string_pretty(&trimmed) {
+            if s.len() <= max_bytes {
+                return s;
+            }
+        }
+    }
+    for hit in &mut trimmed.hits {
+        hit.one_line = take_chars(&hit.one_line, 64);
+    }
+    trimmed.task = take_chars(&trimmed.task, 80);
+    if let Ok(s) = serde_json::to_string_pretty(&trimmed) {
+        if s.len() <= max_bytes {
+            return s;
+        }
+    }
+    serde_json::to_string(&trimmed).unwrap_or_else(|_| "{\"abstained\":true,\"hits\":[]}".into())
+}
+
+pub fn format_brief_hook_text(resp: &BriefResponse) -> Option<String> {
+    if resp.abstained || resp.hits.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["[lingonberry brief]".to_string()];
+    for hit in resp.hits.iter().take(3) {
+        let why_part = if hit.why.is_empty() {
+            String::new()
+        } else {
+            format!(" [why: {}]", hit.why)
+        };
+        lines.push(format!(
+            "- {}: {} — {} ({}){}",
+            hit.kind,
+            hit.name,
+            take_chars(&hit.one_line, 96),
+            hit.path,
+            why_part
+        ));
+    }
+    for fail in resp.past_failures.iter().take(1) {
+        lines.push(format!(
+            "- past failure ({}, {}): {}",
+            fail.worker,
+            fail.run_id,
+            take_chars(&fail.error, 72)
+        ));
+    }
+    if let Some(top) = resp.hits.first() {
+        lines.push(format!(
+            "Read full: lingonberry-core skills read {} --max-bytes 12000",
+            top.name
+        ));
+    }
+    let mut joined = lines.join("\n");
+    if joined.len() > 1450 {
+        joined = take_chars(&joined, 1200);
+    }
+    Some(joined)
 }
 
 pub async fn call_provider_api(
@@ -2200,6 +2671,35 @@ mod tests {
         let toml_text = fs::read_to_string(&codex_toml).unwrap();
         assert!(toml_text.contains("model = \"o3\""));
         assert_eq!(toml_text.matches("# lingonberry:start").count(), 1);
+
+        let removed = remove_self_config_targets(&plan);
+        assert_eq!(removed.len(), 2);
+        let claude_after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&claude_json).unwrap()).unwrap();
+        assert!(claude_after["mcpServers"]["existing-tool"].is_object());
+        assert!(claude_after["mcpServers"]["lingonberry-router"].is_null());
+        let toml_after = fs::read_to_string(&codex_toml).unwrap();
+        assert!(toml_after.contains("model = \"o3\""));
+        assert!(!toml_after.contains("lingonberry:start"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_config_plan_has_no_anti_subagent_bans() {
+        let disc = DiscoveryData {
+            agents: vec![crate::types::Agent { id: "claude".into(), path: Some("/bin/true".into()) }],
+            keys: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        let plan = build_self_config_plan(&disc, &Config::default(), &BTreeSet::new());
+        assert!(!plan.strategy.contains("anti-subagent"));
+        assert!(plan.targets.iter().all(|t| !t.snippet.contains("NEVER spawn internal")));
+        assert!(plan.targets.iter().any(|t| t.scope == "claude-hook"));
     }
 }

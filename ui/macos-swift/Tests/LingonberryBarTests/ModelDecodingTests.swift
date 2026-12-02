@@ -244,5 +244,63 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(cp.wave_count, 3)
         XCTAssertEqual(cp.critical_node_ids.count, 3)
     }
+
+    func testDecodesBriefResponseAndAssetEntry() throws {
+        let briefJson = """
+        {
+          "task": "debug failing rust test",
+          "abstained": false,
+          "reranked": true,
+          "hits": [
+            {
+              "id": "skill-123",
+              "kind": "skill",
+              "name": "systematic-debugging",
+              "one_line": "Trace root cause before changing code.",
+              "path": "/Users/dev/.agent-skills/systematic-debugging/SKILL.md",
+              "why": "name:systematic, fts:bm25, rerank:nim-1b",
+              "score": 4.82
+            }
+          ],
+          "past_failures": [
+            {
+              "run_id": "run-abc",
+              "worker": "pi:nim",
+              "error": "cargo test timed out"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let brief = try JSONDecoder().decode(BriefResponse.self, from: briefJson)
+        XCTAssertFalse(brief.abstained)
+        XCTAssertTrue(brief.reranked)
+        XCTAssertEqual(brief.hits.first?.kind, "skill")
+        XCTAssertEqual(brief.past_failures.first?.run_id, "run-abc")
+
+        let entryJson = """
+        {
+          "id": "cmd-verify",
+          "name": "verify",
+          "description": "Run test and build gates",
+          "vault_path": "/Users/dev/.claude/commands",
+          "skill_path": "/Users/dev/.claude/commands/verify.md",
+          "source_kind": "global_skill",
+          "kind": "command",
+          "tags": ["gate", "test"],
+          "aliases": ["check"],
+          "invocation": "/verify",
+          "gate": "test",
+          "est_tokens": 120,
+          "sha256": "deadbeef",
+          "score": 3.5
+        }
+        """.data(using: .utf8)!
+        let entry = try JSONDecoder().decode(SkillIndexEntry.self, from: entryJson)
+        XCTAssertEqual(entry.kind, "command")
+        XCTAssertEqual(entry.aliases, ["check"])
+        XCTAssertEqual(entry.invocation, "/verify")
+        XCTAssertEqual(entry.gate, "test")
+    }
 }
+
 

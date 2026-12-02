@@ -1,14 +1,16 @@
 use crate::agents::{
-    apply_self_config_targets, build_self_config_plan, call_chunked_with_scope,
-    call_provider_api_with_scope, classify_complexity, cook_prompt_with_catalog,
-    is_output_truncated, proxy_provider_chat_with_headers, route_prompt_with_context,
-    select_escalation_candidate, validate_explicit_worker_policy, ProxyTraceHeaders,
+    apply_self_config_targets, build_brief_response, build_self_config_plan,
+    call_chunked_with_scope, call_provider_api_with_scope, classify_complexity,
+    cook_prompt_with_catalog, is_output_truncated, proxy_provider_chat_with_headers,
+    remove_self_config_targets, route_prompt_with_context, select_escalation_candidate,
+    serialize_brief_under_limit, validate_explicit_worker_policy, ProxyTraceHeaders,
 };
 use crate::capabilities::capability_matrix_payload;
 use crate::channels::{
     append_shared_memory_note, build_channel_gateway_status, normalize_channel_session_key,
     spawn_channel_adapters,
 };
+use crate::check::{archive_skills_to_cold_vault, restore_archived_skill, run_check_audit};
 use crate::chopper::{
     chop_prompt_structurally, classify_development_stage, run_chop_eval, should_auto_promote,
 };
@@ -131,7 +133,11 @@ fn caller_from_name(raw: &str) -> Option<String> {
     if name.contains("lingonberry-tray") || name.contains("lingonberrybar") {
         return Some("menubar".to_string());
     }
-    const SILENT: &[&str] = &["zsh", "bash", "sh", "fish", "dash", "login", "env", "timeout", "sudo", "launchd", "tmux", "node", "bun", "xargs", "make"];
+    const SILENT: &[&str] = &[
+        "zsh", "bash", "sh", "fish", "dash", "login", "env", "timeout", "sudo", "launchd",
+        "tmux", "node", "bun", "xargs", "make", "pbcopy", "copy", "pbpaste", "xclip", "xsel",
+        "cat", "tee", "curl",
+    ];
     if name.is_empty() || SILENT.contains(&name) || name.starts_with("python") {
         return None;
     }
@@ -2319,6 +2325,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/jobs/:name", delete(delete_job))
         .route("/api/self-config", get(get_self_config))
         .route("/api/self-config/apply", post(post_self_config_apply))
+        .route("/api/self-config/remove", post(post_self_config_remove))
         .route("/api/overnight", get(get_overnight))
         .route("/api/overnight/toggle", post(post_overnight_toggle))
         .route("/api/overnight/scan", post(post_overnight_scan))
@@ -2346,6 +2353,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/swarm", get(get_swarm))
         .route("/api/channels", get(get_channels))
         .route("/api/doctor", get(get_doctor))
+        .route("/api/check", get(get_check))
+        .route("/api/check/archive", post(post_check_archive))
+        .route("/api/check/restore", post(post_check_restore))
+        .route("/api/brief", get(get_brief))
         .route("/api/skills/search", get(get_skills_search))
         .route("/api/skills/read", get(get_skills_read))
         .route("/api/skills/reindex", post(post_skills_reindex))
@@ -2565,8 +2576,9 @@ async fn guard(
     let path = req.uri().path().to_string();
     let is_proxy = path.starts_with("/v1/");
     let mutating = matches!(*req.method(), Method::POST | Method::PUT | Method::DELETE);
+    let is_public_probe = !mutating && matches!(path.as_str(), "/health" | "/version" | "/api/version");
 
-    if (mutating || is_proxy) && origin.is_some() && !owner_origin {
+    if !is_public_probe && origin.is_some() && !owner_origin {
         return (StatusCode::FORBIDDEN, "browser origins cannot modify state or spend keys")
             .into_response();
     }
@@ -2577,7 +2589,7 @@ async fn guard(
         // A sandboxed worker may not approve paid keys for itself.
         req.headers_mut().remove("x-lingonberry-allow-paid");
     }
-    if (mutating || is_proxy) && !sandbox_proxy && !has_valid_bearer(req.headers(), &state.api_token) {
+    if !is_public_probe && !sandbox_proxy && !has_valid_bearer(req.headers(), &state.api_token) {
         return (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response();
     }
 
@@ -3458,6 +3470,21 @@ async fn post_self_config_apply(
         let mut applied = state.applied_targets.lock().unwrap();
         for target in written {
             applied.insert(target);
+        }
+    }
+    let applied = state.applied_targets.lock().unwrap().clone();
+    Json(build_self_config_plan(&disc, &cfg, &applied))
+}
+
+async fn post_self_config_remove(State(state): State<AppState>) -> Json<SelfConfigPlan> {
+    let disc = state.discovery.lock().unwrap().clone();
+    let cfg = state.config.lock().unwrap().clone();
+    let plan = build_self_config_plan(&disc, &cfg, &BTreeSet::new());
+    let removed = remove_self_config_targets(&plan);
+    {
+        let mut applied = state.applied_targets.lock().unwrap();
+        for target in removed {
+            applied.remove(&target);
         }
     }
     let applied = state.applied_targets.lock().unwrap().clone();
@@ -4426,6 +4453,13 @@ struct SkillsSearchQuery {
 }
 
 #[derive(Deserialize, Default)]
+struct BriefQuery {
+    task: Option<String>,
+    q: Option<String>,
+    rerank: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
 struct SkillsReadQuery {
     id: String,
     max_bytes: Option<usize>,
@@ -4499,6 +4533,104 @@ async fn get_doctor(
         "readiness": readiness,
         "workspace_trust": trust,
     }))
+}
+
+#[derive(Deserialize, Default)]
+struct CheckQuery {
+    cwd: Option<String>,
+    task: Option<String>,
+    stale_days: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+struct CheckArchiveBody {
+    #[serde(default)]
+    targets: Vec<String>,
+    cwd: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct CheckRestoreBody {
+    name: String,
+    cwd: Option<String>,
+}
+
+async fn get_check(
+    State(state): State<AppState>,
+    Query(q): Query<CheckQuery>,
+) -> impl IntoResponse {
+    let cfg = state.config.lock().unwrap().clone();
+    let disc = state.discovery.lock().unwrap().clone();
+    let cwd_path = q.cwd.as_deref().map(PathBuf::from);
+    let report = run_check_audit(
+        &cfg,
+        &disc,
+        cwd_path.as_deref(),
+        q.task.as_deref(),
+        q.stale_days.unwrap_or(30),
+        &state.store,
+    )
+    .await;
+    Json(report)
+}
+
+async fn post_check_archive(
+    State(state): State<AppState>,
+    Json(body): Json<CheckArchiveBody>,
+) -> impl IntoResponse {
+    if body.targets.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "targets array is required" })),
+        )
+            .into_response();
+    }
+    let cfg = state.config.lock().unwrap().clone();
+    let disc = state.discovery.lock().unwrap().clone();
+    let cwd_path = body.cwd.as_deref().map(PathBuf::from);
+    match archive_skills_to_cold_vault(&body.targets, &cfg, &disc, cwd_path.as_deref(), &state.store) {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_check_restore(
+    State(state): State<AppState>,
+    Json(body): Json<CheckRestoreBody>,
+) -> impl IntoResponse {
+    if body.name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "name is required" })),
+        )
+            .into_response();
+    }
+    let cfg = state.config.lock().unwrap().clone();
+    let disc = state.discovery.lock().unwrap().clone();
+    let cwd_path = body.cwd.as_deref().map(PathBuf::from);
+    match restore_archived_skill(&body.name, &cfg, &disc, cwd_path.as_deref(), &state.store) {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_brief(
+    State(state): State<AppState>,
+    Query(q): Query<BriefQuery>,
+) -> impl IntoResponse {
+    let task = q.task.or(q.q).unwrap_or_default();
+    let cfg = state.config.lock().unwrap().clone();
+    let resp = build_brief_response(&task, q.rerank.unwrap_or(false), &cfg, &state.store).await;
+    let body = serialize_brief_under_limit(&resp, 1500);
+    ([(axum::http::header::CONTENT_TYPE, "application/json")], body)
 }
 
 async fn get_skills_search(
@@ -5273,16 +5405,45 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_and_jobs_endpoints_return_200() {
-        let app = build_router(test_state());
-        let resp = app
+        let st = test_state();
+        let auth = format!("Bearer {}", st.api_token);
+        let app = build_router(st);
+
+        let unauth = app
             .clone()
             .oneshot(Request::builder().uri("/snapshot").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let health = app
+            .clone()
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/snapshot")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let jobs = app
-            .oneshot(Request::builder().uri("/api/jobs").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/jobs")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(jobs.status(), StatusCode::OK);
@@ -5316,6 +5477,8 @@ mod tests {
     #[test]
     fn caller_skips_interpreters_and_reads_versioned_claude_path() {
         assert_eq!(caller_from_name("python3.14"), None);
+        assert_eq!(caller_from_name("pbcopy"), None);
+        assert_eq!(caller_from_name("copy"), None);
         assert_eq!(caller_from_name("omp").as_deref(), Some("omp"));
         assert_eq!(caller_from_exe("/Users/x/.local/share/claude/versions/2.1.0").as_deref(), Some("claude"));
         assert!(is_generic_caller("shell") && !is_generic_caller("omp"));
@@ -5649,7 +5812,13 @@ mod tests {
 
         let status_resp = app
             .clone()
-            .oneshot(Request::builder().uri("/api/status").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .header("authorization", &auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(status_resp.status(), StatusCode::OK);
@@ -5680,6 +5849,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/api/hermes/status")
+                    .header("authorization", &auth)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5724,6 +5894,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/graphs/{gid}/export?format=mermaid"))
+                    .header("authorization", &auth)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5735,6 +5906,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/graphs/{gid}/critical-path"))
+                    .header("authorization", &auth)
                     .body(Body::empty())
                     .unwrap(),
             )

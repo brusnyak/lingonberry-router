@@ -178,7 +178,7 @@ fn build_readiness_report_inner(
     }
     if mcp_configured_agents.is_empty() {
         recommendations.push(
-            "Run `lingonberry-core self-config --apply` to register native MCP tools and parallel fanout rules in Claude, Codex, and OpenCode.".into(),
+            "Optional: wire 5 lean MCP tools (lb_brief, lb_skill, lb_run, lb_fanout, lb_status) via Setup -> Self-Config or `lingonberry-core self-config --apply`.".into(),
         );
     }
     if indexed_cold_skills_count <= MINI_HARNESS_SKILLS.len() && disc.library_dirs.len() <= 1 {

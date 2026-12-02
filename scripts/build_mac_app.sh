@@ -2,13 +2,66 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CORE_DIR="$ROOT_DIR/core"
 SWIFT_DIR="$ROOT_DIR/ui/macos-swift"
-APP_DIR="$ROOT_DIR/dist/LingonberryBar.app"
+APP_NAME="Lingonberry Router.app"
+APP_DIR="$ROOT_DIR/dist/$APP_NAME"
+DMG_PATH="$ROOT_DIR/dist/Lingonberry-Router.dmg"
 ICON_SRC="$SWIFT_DIR/Sources/LingonberryBar/Resources/appicon_1024.png"
+
+INSTALL=0
+CREATE_DMG=0
+SKIP_CORE=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --install) INSTALL=1 ;;
+    --dmg) CREATE_DMG=1 ;;
+    --skip-core) SKIP_CORE=1 ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: ./scripts/build_mac_app.sh [--install] [--dmg] [--skip-core]
+  --install     Copy Lingonberry Router.app into /Applications
+  --dmg         Create drag-and-drop installer dist/Lingonberry-Router.dmg
+  --skip-core   Reuse prebuilt core/target/release/lingonberry-core or PATH binary
+EOF
+      exit 0
+      ;;
+    *)
+      echo "error: unknown flag '$arg'" >&2
+      exit 1
+      ;;
+  esac
+done
 
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
-echo "==> Building SwiftUI tray release binary..."
+if [[ "$SKIP_CORE" -eq 0 ]]; then
+  if command -v cargo >/dev/null 2>&1; then
+    echo "==> Building lingonberry-core release binary..."
+    cargo build --release --locked --manifest-path "$CORE_DIR/Cargo.toml"
+  else
+    echo "warn: cargo not found; attempting to bundle prebuilt lingonberry-core..." >&2
+  fi
+fi
+
+CORE_BIN=""
+for candidate in \
+  "$CORE_DIR/target/release/lingonberry-core" \
+  "$(command -v lingonberry-core || true)" \
+  "$HOME/.cargo/bin/lingonberry-core"; do
+  if [[ -n "$candidate" && -x "$candidate" ]]; then
+    CORE_BIN="$candidate"
+    break
+  fi
+done
+
+if [[ -z "$CORE_BIN" ]]; then
+  echo "error: lingonberry-core release binary not found. Build core first with cargo build --release --locked." >&2
+  exit 1
+fi
+
+echo "==> Building SwiftUI menu bar release binary..."
 (
   cd "$SWIFT_DIR"
   swift build -c release
@@ -24,20 +77,13 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$TRAY_BIN" "$APP_DIR/Contents/MacOS/lingonberry-tray"
+cp "$CORE_BIN" "$APP_DIR/Contents/MacOS/lingonberry-core"
+chmod +x "$APP_DIR/Contents/MacOS/lingonberry-tray" "$APP_DIR/Contents/MacOS/lingonberry-core"
 cp "$SWIFT_DIR/Sources/LingonberryBar/Info.plist" "$APP_DIR/Contents/Info.plist"
 
-# Bundle lingonberry-core inside the .app so launching the menu bar never depends on shell PATH
-CORE_BIN="$(command -v lingonberry-core || true)"
-if [[ -z "$CORE_BIN" && -x "$HOME/.cargo/bin/lingonberry-core" ]]; then
-  CORE_BIN="$HOME/.cargo/bin/lingonberry-core"
-fi
-if [[ -n "$CORE_BIN" && -x "$CORE_BIN" ]]; then
-  cp "$CORE_BIN" "$APP_DIR/Contents/MacOS/lingonberry-core"
-fi
-
-# Generate icon.icns from appicon_1024.png using macOS sips + iconutil
 if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
-  ICONSET_DIR="$(mktemp -d)/icon.iconset"
+  ICONSET_PARENT="$(mktemp -d)"
+  ICONSET_DIR="$ICONSET_PARENT/icon.iconset"
   mkdir -p "$ICONSET_DIR"
   sips -z 16 16     "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16.png"      >/dev/null
   sips -z 32 32     "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16@2x.png"   >/dev/null
@@ -50,17 +96,36 @@ if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconuti
   sips -z 512 512   "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512.png"    >/dev/null
   sips -z 1024 1024 "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
   iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/icon.icns"
-  rm -rf "$(dirname "$ICONSET_DIR")"
+  rm -rf "$ICONSET_PARENT"
 fi
 
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+  SIGN_ID="${CODESIGN_IDENTITY:--}"
+  codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
 fi
 
-if [[ "${1:-}" == "--install" ]]; then
-  rm -rf "/Applications/Lingonberry Router.app"
-  cp -R "$APP_DIR" "/Applications/Lingonberry Router.app"
-  echo "Installed /Applications/Lingonberry Router.app"
-else
-  echo "Built $APP_DIR (pass --install to copy to /Applications/Lingonberry Router.app)"
+if [[ "$INSTALL" -eq 1 ]]; then
+  rm -rf "/Applications/$APP_NAME"
+  cp -R "$APP_DIR" "/Applications/$APP_NAME"
+  echo "Installed /Applications/$APP_NAME"
 fi
+
+if [[ "$CREATE_DMG" -eq 1 ]]; then
+  if ! command -v hdiutil >/dev/null 2>&1; then
+    echo "error: hdiutil is required on macOS to package .dmg" >&2
+    exit 1
+  fi
+  DMG_STAGE="$(mktemp -d)"
+  cp -R "$APP_DIR" "$DMG_STAGE/$APP_NAME"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  rm -f "$DMG_PATH"
+  hdiutil create \
+    -volname "Lingonberry Router" \
+    -srcfolder "$DMG_STAGE" \
+    -ov -format UDZO \
+    "$DMG_PATH" >/dev/null
+  rm -rf "$DMG_STAGE"
+  echo "Created $DMG_PATH"
+fi
+
+echo "Done: $APP_DIR (core + tray bundled cleanly inside Contents/MacOS/)"
