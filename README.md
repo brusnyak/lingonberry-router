@@ -32,37 +32,49 @@ Run `lingonberry check .` before starting a task to spot bloated always-loaded p
 
 Lingonberry Router is distributed cleanly as an ad-hoc signed standalone macOS app (no Apple Developer ID required).
 
-### Option A — GitHub Release `.dmg` (Drag & Drop)
+### Install or update from a verified DMG
 
-1. Download **`Lingonberry-Router.dmg`** from [GitHub Releases](https://github.com/brusnyak/lingonberry-router/releases/latest) (built automatically on `v*` tags via GitHub Actions).
-2. Open the `.dmg` and drag **`Lingonberry Router.app`** into **Applications**.
-3. Clear macOS download quarantine once (required for ad-hoc signed apps), then open:
-
-```sh
-xattr -dr com.apple.quarantine "/Applications/Lingonberry Router.app"
-open "/Applications/Lingonberry Router.app"
-```
-
-### Option B — Homebrew Cask (`--no-quarantine`)
+Download `Lingonberry-Router.dmg` and `SHA256SUMS.txt` from
+[GitHub Releases](https://github.com/brusnyak/lingonberry-router/releases/latest).
+Verify the checksum before opening the image:
 
 ```sh
-brew install --cask --no-quarantine ./packaging/LingonberryBar.rb
+shasum -a 256 -c SHA256SUMS.txt
+open Lingonberry-Router.dmg
+bash "/Volumes/Lingonberry Router/Lingonberry Router.app/Contents/Resources/install_app.sh"
 ```
 
-Installs `/Applications/Lingonberry Router.app` and links both `lingonberry` and `lingonberry-core` on `PATH`.
+Use the same command for the next version. No uninstall or state reset is needed.
+The bundled installer validates the signature, stops the identified old daemon,
+replaces the app, and migrates legacy CLI executables to stable links into the
+bundle. Existing agent configurations using `~/.cargo/bin/lingonberry-core` keep
+working. Restart existing MCP sessions to load the updated tools.
 
-### Option C — Build & Install Locally from Source
+Previous executables are retained under
+`~/Library/Application Support/Lingonberry Router/backups/`. A failed replacement
+restores them. `~/.lingonberry` and Keychain are preserved. The app records its
+source revision and CPU architecture in `Contents/Resources/build-info.json`.
+Ad-hoc signing is not notarization; approve a downloaded app in macOS Privacy &
+Security if requested. The DMG targets the architecture recorded in its metadata.
 
-```sh
-./scripts/build_mac_app.sh --install --dmg
-open "/Applications/Lingonberry Router.app"
-```
+### Build and update from source
 
-Or run the clean bootstrap script (`cargo test`, builds `.app`, initializes `~/.lingonberry`, symlinks `lingonberry` + `lingonberry-core`):
+From the desired, CI-passing checkout:
 
 ```sh
 ./scripts/install_mac.sh
 ```
+
+This runs Rust and Swift tests, builds a matching app/core, and uses the same
+transactional installer. To install a previously built app without rebuilding:
+
+```sh
+./scripts/install_mac.sh --app "/path/to/Lingonberry Router.app"
+```
+
+Packaging only: `./scripts/build_mac_app.sh --dmg`. CI exercises the installer
+transaction and builds/verifies the actual app and DMG. Release publication
+requires successful main CI for the exact tagged commit.
 
 On first launch, `Lingonberry Router.app` automatically initializes `~/.lingonberry`, generates a `0600` bearer token, starts `lingonberry-core serve` in the background, and lets you configure keys, Launch at Login, Context Hygiene (`check`), or optional MCP/hook wiring directly from **Setup** (or pop out the full resizable **Dashboard** window).
 

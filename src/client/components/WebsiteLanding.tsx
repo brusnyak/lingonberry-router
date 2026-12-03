@@ -91,11 +91,11 @@ function buildHandoffArtifacts(agent: TargetAgent, preset: HandoffPreset) {
   }
 
   if (preset === 'bootstrap') {
-    const command = 'brew install --cask --no-quarantine ./packaging/LingonberryBar.rb && lingonberry check .';
-    const prompt = `Bootstrap Lingonberry Router cleanly on this Mac for ${agentFlag}:
-1. Install without Apple Developer ID quarantine prompts using \`brew install --cask --no-quarantine ./packaging/LingonberryBar.rb\` (or open dist/Lingonberry-Router.dmg, drag to Applications, and run \`xattr -dr com.apple.quarantine "/Applications/Lingonberry Router.app"\`).
-2. Launch "/Applications/Lingonberry Router.app" so it creates ~/.lingonberry, api.token (0600), and 127.0.0.1:8799.
-3. Run \`lingonberry check . "<task>"\` so unused skills are archived to cold storage and only the top-3 matched skills (<1.5 KB) stay in context.`;
+    const command = 'bash "/Volumes/Lingonberry Router/Lingonberry Router.app/Contents/Resources/install_app.sh"';
+    const prompt = `Install or update Lingonberry Router on this Mac for ${agentFlag}:
+1. Download a CI-passing release DMG and verify its SHA256 checksum. Mount it and run \`${command}\`.
+2. Preserve ~/.lingonberry and Keychain. The installer replaces the app and CLI together, then verifies daemon health. Restart agent MCP sessions.
+3. Run \`lingonberry check . "<task>"\` to review the context audit; ask before archiving any skills.`;
     return { command, prompt };
   }
 
@@ -316,7 +316,7 @@ export const WebsiteLanding: React.FC<WebsiteLandingProps> = ({
               )}
               <div className="text-xs font-mono text-zinc-500 dark:text-zinc-400">
                 <span className="text-indigo-600 dark:text-indigo-400 font-semibold">
-                  macOS 14+ · Rust Core + SwiftUI · Unsigned DMG + Brew
+                  macOS 14+ · Rust Core + SwiftUI · App + CLI upgrades
                 </span>
                 <div className="text-zinc-400 dark:text-zinc-500 mt-0.5">
                   Pre-Flight Context Check · Cold Skill Vault · &lt;1.5 KB Brief

@@ -8,8 +8,7 @@ on:
     inputs:
       tag:
         description: 'Release tag name (e.g. v0.1.0)'
-        required: false
-        default: 'v0.1.0'
+        required: true
 
 permissions:
   contents: write
@@ -20,6 +19,26 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Require passing main CI for this exact release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA=$(git rev-parse HEAD)
+          VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' core/Cargo.toml | head -1)
+          test "$RELEASE_TAG" = "v$VERSION"
+          test "$(git rev-parse "$RELEASE_TAG^{commit}")" = "$HEAD_SHA"
+          git merge-base --is-ancestor "$HEAD_SHA" origin/main
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&event=push" \
+            --jq '.workflow_runs | sort_by(.created_at) | last | .conclusion' | grep -qx success
+
+      - name: Test installer transaction
+        run: python3 scripts/test_install_app.py -v
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -44,8 +63,12 @@ jobs:
         run: ./scripts/build_mac_app.sh --dmg --skip-core
 
       - name: Generate SHA256 checksums
-        working-directory: dist
-        run: shasum -a 256 Lingonberry-Router.dmg > SHA256SUMS.txt && cat SHA256SUMS.txt
+        run: |
+          VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' core/Cargo.toml | head -1)
+          SHA=$(shasum -a 256 dist/Lingonberry-Router.dmg | cut -d ' ' -f1)
+          printf '%s  Lingonberry-Router.dmg\n' "$SHA" > dist/SHA256SUMS.txt
+          sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256@/$SHA/" \
+            packaging/LingonberryBar.rb.in > dist/LingonberryBar.rb
 
       - name: Upload DMG & checksums to GitHub Release
         uses: softprops/action-gh-release@v2
@@ -58,23 +81,22 @@ jobs:
           files: |
             dist/Lingonberry-Router.dmg
             dist/SHA256SUMS.txt
+            dist/LingonberryBar.rb
           body: |
-            ## Lingonberry Router for macOS (Apple Silicon & Intel)
+            ## Lingonberry Router for macOS
 
             Self-contained **Lingonberry Router.app** bundling the SwiftUI menu bar supervisor, `lingonberry-core`, and the `lingonberry` CLI alias (including `lingonberry check` context hygiene + `< 1.5 KB` brief).
 
-            ### Ad-hoc Code Signing Note (No Apple Developer ID Required)
+            Built for the macOS runner architecture, recorded in the app's `Contents/Resources/build-info.json`.
+
+            ### Install or upgrade without resetting settings
             This build is ad-hoc signed (`codesign -s -`). Install cleanly without Gatekeeper quarantine prompts using **either** method:
 
-            **Option 1 — Homebrew Cask (`--no-quarantine`)**:
-            ```sh
-            brew install --cask --no-quarantine ./packaging/LingonberryBar.rb
-            ```
-
-            **Option 2 — Direct `.dmg` Drag-and-Drop**:
-            1. Download `Lingonberry-Router.dmg`, open it, and drag **Lingonberry Router.app** to **Applications**.
-            2. Clear the macOS download quarantine attribute once before opening:
+            1. Verify the downloaded DMG against `SHA256SUMS.txt`, then open it.
+            2. Run the bundled installer from the mounted image:
                ```sh
-               xattr -dr com.apple.quarantine "/Applications/Lingonberry Router.app"
-               open "/Applications/Lingonberry Router.app"
+               bash "/Volumes/Lingonberry Router/Lingonberry Router.app/Contents/Resources/install_app.sh"
                ```
+            The installer replaces the app, migrates existing CLI links, retains previous executables for rollback, and preserves the database, bearer token, settings and Keychain. Restart existing agent MCP sessions afterwards.
+
+            Ad-hoc signing is not Apple notarization. macOS may require explicit approval in Privacy & Security before opening the downloaded app.

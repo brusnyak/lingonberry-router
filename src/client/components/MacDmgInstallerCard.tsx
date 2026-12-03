@@ -13,7 +13,7 @@ import {
   Terminal,
 } from 'lucide-react';
 
-type InstallMethod = 'dmg' | 'brew' | 'source';
+type InstallMethod = 'dmg' | 'upgrade' | 'source';
 
 interface MacDmgInstallerCardProps {
   onShowToast: (msg: string) => void;
@@ -24,10 +24,8 @@ const REPO_URL = 'https://github.com/brusnyak/lingonberry-router';
 const DMG_DOWNLOAD_URL =
   'https://github.com/brusnyak/lingonberry-router/releases/latest/download/Lingonberry-Router.dmg';
 const RELEASES_URL = 'https://github.com/brusnyak/lingonberry-router/releases';
-const XATTR_CLEAR_COMMAND =
-  'xattr -dr com.apple.quarantine "/Applications/Lingonberry Router.app"';
-const BREW_COMMAND = 'brew install --cask --no-quarantine ./packaging/LingonberryBar.rb';
-const LOCAL_DMG_COMMAND = './scripts/build_mac_app.sh --install --dmg';
+const UPGRADE_COMMAND = 'bash "/Volumes/Lingonberry Router/Lingonberry Router.app/Contents/Resources/install_app.sh"';
+const LOCAL_DMG_COMMAND = './scripts/install_mac.sh --dmg';
 const SOURCE_INSTALL_COMMAND = './scripts/install_mac.sh';
 
 export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
@@ -71,7 +69,7 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
           {(
             [
               { id: 'dmg', label: 'DMG App' },
-              { id: 'brew', label: 'Homebrew' },
+              { id: 'upgrade', label: 'Upgrade' },
               { id: 'source', label: 'From Source' },
             ] as const
           ).map((item) => (
@@ -101,7 +99,7 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
           } rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-[#09090B] p-5 flex flex-col justify-between gap-4`}
         >
           <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
-            <span>macOS 14+ · Apple Silicon &amp; Intel</span>
+            <span>macOS 14+ · See release architecture</span>
             <button
               type="button"
               onClick={() => setDragInstalled((prev) => !prev)}
@@ -196,13 +194,12 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
             <>
               <div className="space-y-1">
                 <h3 className="text-base font-semibold text-zinc-950 dark:text-white">
-                  Drag to Applications — zero self-config required
+                  Download, verify, then install or update
                 </h3>
                 <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                  First launch initializes <code className="font-mono">~/.lingonberry</code>,
-                  generates a <code className="font-mono">0600</code> bearer token, and starts the
-                  menu bar daemon. Since builds are ad-hoc signed without an Apple Developer ID, run
-                  the quarantine clear command once after dragging.
+                  Verify the release checksum and open the DMG. Run the bundled installer below
+                  to replace the app and CLI together while keeping settings and keys.
+                  macOS may request approval in Privacy &amp; Security for ad-hoc signed apps.
                 </p>
               </div>
 
@@ -240,7 +237,7 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
                 <div className="flex items-center gap-2 truncate">
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
                   <code className="text-zinc-700 dark:text-zinc-300 truncate">
-                    {XATTR_CLEAR_COMMAND}
+                    {UPGRADE_COMMAND}
                   </code>
                 </div>
                 <button
@@ -248,8 +245,8 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
                   onClick={() =>
                     void copyCommand(
                       'xattr',
-                      XATTR_CLEAR_COMMAND,
-                      'Gatekeeper xattr clear command copied'
+                      UPGRADE_COMMAND,
+                      'Installer command copied'
                     )
                   }
                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 shrink-0"
@@ -259,40 +256,39 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
                   ) : (
                     <Copy className="w-3 h-3" />
                   )}
-                  <span>Copy Fix</span>
+                  <span>Copy Install</span>
                 </button>
               </div>
             </>
           )}
 
-          {method === 'brew' && (
+          {method === 'upgrade' && (
             <>
               <div className="space-y-1">
                 <h3 className="text-base font-semibold text-zinc-950 dark:text-white">
-                  Install app + CLI aliases via Homebrew Cask (--no-quarantine)
+                  Install the next version with the same command
                 </h3>
                 <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                  Installs <code className="font-mono">/Applications/Lingonberry Router.app</code>{' '}
-                  and links both <code className="font-mono">lingonberry</code> and{' '}
-                  <code className="font-mono">lingonberry-core</code> on PATH while skipping
-                  macOS quarantine prompts for ad-hoc signed releases.
+                  Open the new verified DMG, then run its installer. Existing CLI and agent paths
+                  follow the replacement bundle. Settings, database, token, and Keychain stay
+                  in place; previous executables are backed up. Restart agent MCP sessions.
                 </p>
               </div>
               <div className="p-3 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 font-mono text-xs">
-                <code className="text-zinc-800 dark:text-zinc-200 truncate">{BREW_COMMAND}</code>
+                <code className="text-zinc-800 dark:text-zinc-200 truncate">{UPGRADE_COMMAND}</code>
                 <button
                   type="button"
                   onClick={() =>
-                    void copyCommand('brew', BREW_COMMAND, 'Homebrew --no-quarantine command copied')
+                    void copyCommand('upgrade', UPGRADE_COMMAND, 'Upgrade command copied')
                   }
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 shrink-0"
                 >
-                  {copiedKey === 'brew' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  {copiedKey === 'upgrade' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                   <span>Copy</span>
                 </button>
               </div>
               <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
-                Clean removal later: <code>brew uninstall --cask --zap lingonberry-bar</code>
+                No uninstall or settings reset is needed for an upgrade.
               </div>
             </>
           )}

@@ -1,47 +1,48 @@
-# Clean-Slate macOS Bootstrap, Real E2E & Agent Continuation
+# macOS installation and upgrades
 
-Use this guide to wipe older local Lingonberry state on your Mac, let your local coding agent bootstrap the build from GitHub, run real end-to-end (E2E) + git worktree lifecycle checks, and implement the final native macOS polish items.
+Upgrade executable components without resetting configuration, history, tokens,
+or Keychain. Do not remove `~/.lingonberry` or agent MCP configuration to upgrade.
 
----
+## 1. Verify the desired revision
 
-## 1. Build or Download First (Non-Destructive)
+Use a commit with passing CI. Release publication checks main CI for the exact
+commit; CI tests the installer transaction and builds the app and DMG.
 
-Verify the new standalone bundle builds or downloads cleanly **before** removing your older `~/.lingonberry` state:
+## 2. Install or replace
+
+From source, run `./scripts/install_mac.sh`. It tests Rust and Swift, builds a
+matching bundle, then installs it. From a release, verify the downloaded DMG's
+SHA256 checksum, mount it, then run:
 
 ```sh
-# Build standalone .app + .dmg from repo:
-cd core && cargo test --locked && cargo build --release --locked
-cd ../ui/macos-swift && swift test && swift build -c release
-cd .. && ./scripts/build_mac_app.sh --dmg
+bash "/Volumes/Lingonberry Router/Lingonberry Router.app/Contents/Resources/install_app.sh"
 ```
 
-*(Or download `Lingonberry-Router.dmg` from `https://github.com/brusnyak/lingonberry-router/releases/latest` or install with `brew install --cask --no-quarantine ./packaging/LingonberryBar.rb`.)*
+The installer checks the bundle, stops only an identified Lingonberry listener,
+backs up the previous app and CLI executables, replaces them, and checks daemon
+health. Existing Cargo/local/Homebrew command paths become links to the bundled
+core, so later updates use the same path. Restart agent MCP sessions afterwards.
+Do not run the bundled installer from the already installed app; use the new
+mounted/staged app as its source.
 
----
+Backups: `~/Library/Application Support/Lingonberry Router/backups/upgrade-*`.
+Each contains `previous.app`, numbered legacy executables, and `link-paths.txt`.
+Failed replacements restore the old executables automatically. The installer also saves a consistent SQLite snapshot plus config and token
+copies with restricted permissions. Automatic rollback restores executables;
+restore the database snapshot separately if a schema migration needs reversal.
+Keychain entries are retained in place.
 
-## 2. Green-Light Clean-Slate Wipe & Install (macOS)
-
-Once `dist/Lingonberry-Router.dmg` exists (or release `.dmg` is downloaded):
-
-```sh
-pkill -f lingonberry-core || true
-pkill -f lingonberry-tray || true
-lingonberry-core self-config --remove 2>/dev/null || true
-rm -rf ~/.lingonberry ~/.cargo/bin/lingonberry-core /usr/local/bin/lingonberry-core /usr/local/bin/lingonberry "/Applications/Lingonberry Router.app"
-open dist/Lingonberry-Router.dmg
-```
-
-*(Note: `~/.ssh`, your macOS Login Keychain entries, and your unrelated `~/.claude` / `~/.codex` settings stay untouched. If installing from a downloaded `.dmg`, run `xattr -dr com.apple.quarantine "/Applications/Lingonberry Router.app"` once before opening.)*
-
-Drag **`Lingonberry Router.app`** into **Applications** and open it. First launch auto-initializes `~/.lingonberry`, generates a `0600` bearer token, starts `lingonberry-core` on `127.0.0.1:8799`, and lets you add keys or optionally wire 5-tool MCP + `UserPromptSubmit` hooks via **Setup**.
-
-Verify pre-flight check, brief selection, and health:
+Inspect the installed revision and verify readiness:
 
 ```sh
-"/Applications/Lingonberry Router.app/Contents/MacOS/lingonberry" check . "fix flaky sqlite concurrency test"
-bash evals/run_promptfoo.sh
+cat "/Applications/Lingonberry Router.app/Contents/Resources/build-info.json"
+lingonberry-core doctor
+lingonberry check . "fix flaky sqlite concurrency test"
 curl -sf http://127.0.0.1:8799/health
 ```
+
+These checks do not prove that a provider can execute a real task; run a bounded
+live-worker smoke check separately after configuring the chosen provider.
 
 ---
 

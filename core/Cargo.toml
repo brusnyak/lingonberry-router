@@ -1,6 +1,6 @@
 [package]
 name = "lingonberry-core"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Local cross-OS AI agent router, prompt cooker, key-slot pool, and loopback HTTP control plane"
 license = "MIT"

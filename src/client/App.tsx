@@ -728,12 +728,12 @@ export default function App() {
             className="absolute inset-0 bg-zinc-950/60 backdrop-blur-xs"
             onClick={() => setInstallOpen(false)}
           />
-          <div className="relative w-full max-w-2xl rounded-xl bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 shadow-2xl p-6 z-10 space-y-4">
+          <div className="relative w-full max-w-2xl max-h-[90dvh] overflow-y-auto rounded-xl bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 shadow-2xl p-6 z-10 space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-zinc-200 dark:border-zinc-800">
               <div className="flex items-center gap-2">
                 <Download className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                 <h3 className="text-sm font-semibold text-zinc-950 dark:text-white">
-                  Install Lingonberry Router (.dmg · Homebrew · Source)
+                  Install or update Lingonberry Router
                 </h3>
               </div>
               <button

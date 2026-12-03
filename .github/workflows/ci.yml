@@ -38,8 +38,27 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
       - run: swift test --package-path ui/macos-swift
-      - run: swift build -c release --package-path ui/macos-swift
+      - run: ./scripts/build_mac_app.sh --dmg
+      - run: codesign --verify --deep --strict 'dist/Lingonberry Router.app'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: |
+            dist/Lingonberry-Router.dmg
+            dist/Lingonberry Router.app/Contents/Resources/build-info.json
+
+  installer:
+    name: Installer upgrade and rollback
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: bash -n scripts/install_app.sh scripts/install_mac.sh scripts/build_mac_app.sh
+      - run: python3 scripts/test_install_app.py -v
 
   evals:
     name: Selection Evals (FTS5 + Promptfoo Contract)
