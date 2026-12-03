@@ -2047,6 +2047,37 @@ pub async fn call_provider_api_with_scope(
 /// Forwards an OpenAI-compatible chat-completions JSON payload from `pi-rust` through an owner
 /// key slot without exposing the raw API key to `pi-rust`.
 /// Upstream is always called without streaming. Providers reject `stream_options` in that case.
+/// Pi always sends `store`; Gemini's compatibility endpoint rejects unknown fields with HTTP 400.
+fn drop_openai_only_fields(base_url: &str, payload: &mut serde_json::Value) {
+    if !base_url.contains("api.openai.com") {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("store");
+            if let Some(messages) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                for message in messages {
+                    if message["role"] == "developer" {
+                        message["role"] = "system".into();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proxy_payload_tests {
+    #[test]
+    fn store_is_only_sent_to_openai() {
+        let run = |url| {
+            let mut p = serde_json::json!({"model": "m", "store": false, "messages": [{"role": "developer"}]});
+            super::drop_openai_only_fields(url, &mut p);
+            assert_eq!(p["messages"][0]["role"] == "developer", p.get("store").is_some());
+            p.get("store").is_some()
+        };
+        assert!(!run("https://generativelanguage.googleapis.com/v1beta/openai"));
+        assert!(run("https://api.openai.com/v1"));
+    }
+}
+
 fn force_non_stream(payload: &mut serde_json::Value) {
     if let Some(obj) = payload.as_object_mut() {
         obj.remove("stream_options");
@@ -2179,6 +2210,7 @@ pub async fn proxy_provider_chat_with_scope(
         }
     }
     force_non_stream(&mut payload);
+    drop_openai_only_fields(base_url, &mut payload);
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let client = shared_http_client();
     let mut req = client.post(&endpoint).bearer_auth(api_key).json(&payload);

@@ -381,19 +381,10 @@ async fn main() -> Result<()> {
             let mut pi_install_note: Option<String> = None;
             if !readiness.pi_installed {
                 if let Some((prog, args)) = recommended_pi_install_cmd() {
-                    if yes {
-                        let status = std::process::Command::new(prog).args(&args).status();
-                        pi_install_note = Some(match status {
-                            Ok(s) if s.success() => "pi-rust installed".into(),
-                            Ok(s) => format!("pi-rust install exited {:?}", s.code()),
-                            Err(e) => format!("pi-rust install error: {e}"),
-                        });
-                    } else {
-                        pi_install_note = Some(format!(
-                            "pi-rust missing; run `{prog} {}` or re-run with `lingonberry-core init --yes`",
-                            args.join(" ")
-                        ));
-                    }
+                    pi_install_note = Some(format!(
+                        "optional: pi is not installed; to add it run `{prog} {}`",
+                        args.join(" ")
+                    ));
                 }
             }
             let refreshed_plan = build_self_config_plan(&disc, &cfg, &applied);
@@ -1107,14 +1098,15 @@ async fn ensure_daemon_running_for_mcp(cfg: &lingonberry_core::config::Config) -
 
     if let Ok(exe) = std::env::current_exe() {
         let addr = format!("127.0.0.1:{}", cfg.port);
-        if std::process::Command::new(exe)
+        if let Ok(mut child) = std::process::Command::new(exe)
             .args(["serve", &addr])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .is_ok()
         {
+            // Reap the daemon when it exits, so it never lingers as a zombie.
+            std::thread::spawn(move || child.wait());
             for _ in 0..20 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 if check_alive().await {

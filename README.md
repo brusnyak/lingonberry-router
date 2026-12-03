@@ -32,6 +32,16 @@ Run `lingonberry check .` before starting a task to spot bloated always-loaded p
 
 Lingonberry Router is distributed cleanly as an ad-hoc signed standalone macOS app (no Apple Developer ID required).
 
+### One command (install or upgrade)
+
+```sh
+curl -fsSL https://github.com/brusnyak/lingonberry-router/releases/latest/download/get.sh | bash -s -- --wire
+```
+
+It verifies the DMG checksum and bundle signature, installs the app, and with
+`--wire` adds the MCP tools and brief hook to Claude, Codex and OpenCode
+(undo with `lingonberry-core self-config --remove`). Leave out `--wire` to skip that.
+
 ### Install or update from a verified DMG
 
 Download `Lingonberry-Router.dmg` and `SHA256SUMS.txt` from

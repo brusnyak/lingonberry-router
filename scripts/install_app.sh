@@ -75,6 +75,13 @@ if [[ -n "$PID" ]]; then
   esac
 fi
 
+# kill -0 also succeeds on a zombie (exited, not yet reaped by its parent).
+alive() {
+  local state
+  state="$(ps -o stat= -p "$1" 2>/dev/null || true)"
+  [[ -n "$state" && "$state" != *Z* ]]
+}
+
 # Inspect the executable before terminating a menu bar process. No AppleScript
 # lookup: a fresh install has no registered app id, and must still succeed.
 stop_ui() {
@@ -83,10 +90,10 @@ stop_ui() {
     if [[ "$ui_exe" == "$DEST/Contents/MacOS/lingonberry-tray" ]]; then
       kill -TERM "$ui_pid" 2>/dev/null || true
       for _ in {1..50}; do
-        if ! kill -0 "$ui_pid" 2>/dev/null; then break; fi
+        if ! alive "$ui_pid"; then break; fi
         sleep 0.1
       done
-      if kill -0 "$ui_pid" 2>/dev/null; then return 1; fi
+      if alive "$ui_pid"; then return 1; fi
     fi
   done
 }
@@ -127,10 +134,10 @@ stop_ui || fail 'menu bar app did not stop; installation cancelled'
 if [[ -n "$PID" ]]; then
   kill -TERM "$PID" 2>/dev/null || true
   for _ in {1..50}; do
-    if ! kill -0 "$PID" 2>/dev/null; then break; fi
+    if ! alive "$PID"; then break; fi
     sleep 0.1
   done
-  if kill -0 "$PID" 2>/dev/null; then fail 'daemon did not stop; installation cancelled'; fi
+  if alive "$PID"; then fail 'daemon did not stop; installation cancelled'; fi
 fi
 
 # SQLite's online backup includes committed WAL data; copying the .db alone does not.

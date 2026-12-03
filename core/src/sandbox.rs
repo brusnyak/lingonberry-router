@@ -134,12 +134,24 @@ pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only
     profile
 }
 
-pub fn write_seatbelt_profile(run_id: &str, home: &Path, worktree_path: &Path, read_only: bool) -> Option<(PathBuf, String)> {
+/// Codex cannot start unless it can write sessions and refresh auth in `~/.codex`.
+/// Files that change what a later, unsandboxed Codex executes stay read-only.
+fn codex_state_rules(home: &Path) -> String {
+    let c = format!("{}/.codex", home.to_string_lossy().replace('"', "\\\""));
+    format!(
+        "(allow file-write* (subpath \"{c}\"))\n(deny file-write* (literal \"{c}/config.toml\") (literal \"{c}/AGENTS.md\") (literal \"{c}/hooks.json\") (subpath \"{c}/hooks\"))\n"
+    )
+}
+
+pub fn write_seatbelt_profile(agent: &str, run_id: &str, home: &Path, worktree_path: &Path, read_only: bool) -> Option<(PathBuf, String)> {
     let dir = lingonberry_home().join("sandboxes");
     fs::create_dir_all(&dir).ok()?;
     // Seatbelt matches resolved paths; /var and /tmp are symlinks on macOS.
     let resolved = worktree_path.canonicalize().unwrap_or_else(|_| worktree_path.to_path_buf());
-    let sbpl = build_macos_seatbelt_profile(home, &resolved, read_only);
+    let mut sbpl = build_macos_seatbelt_profile(home, &resolved, read_only);
+    if agent == "codex" {
+        sbpl.push_str(&codex_state_rules(home));
+    }
     let mut hasher = Sha256::new();
     hasher.update(sbpl.as_bytes());
     let hash = format!("{:x}", hasher.finalize())[..12].to_string();
@@ -330,5 +342,16 @@ mod tests {
         assert!(args.contains(&"--die-with-parent".to_string()));
         assert!(args.contains(&"--unshare-pid".to_string()));
         assert!(args.contains(&"/tmp/worktree-1".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod codex_rule_tests {
+    #[test]
+    fn codex_state_is_writable_but_its_config_is_not() {
+        let r = super::codex_state_rules(std::path::Path::new("/Users/x"));
+        let allow = r.find("(allow file-write* (subpath \"/Users/x/.codex\"))").unwrap();
+        let deny = r.find("(deny file-write* (literal \"/Users/x/.codex/config.toml\")").unwrap();
+        assert!(allow < deny, "the later SBPL rule wins");
     }
 }

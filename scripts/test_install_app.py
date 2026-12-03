@@ -123,6 +123,16 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("unrecognized legacy command", result.stderr)
         self.assertEqual(self.core_version(), "lingonberry-core old")
 
+    def test_daemon_left_as_zombie_counts_as_stopped(self):
+        # An MCP bridge that spawned the daemon may not reap it; kill -0 still succeeds.
+        daemon = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(daemon.wait)
+        self.addCleanup(daemon.kill)
+        core = self.dest / "Contents/MacOS/lingonberry-core"
+        self.command(self.mocks / "lsof", f'if [[ "$*" == *"-d txt"* ]]; then echo "n{core}"; else echo {daemon.pid}; fi')
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_foreign_port_owner_is_not_stopped(self):
         self.command(self.mocks / "lsof", 'if [[ "$*" == *"-d txt"* ]]; then echo n/other/server; else echo 12345; fi')
         result = self.install()

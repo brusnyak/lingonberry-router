@@ -1552,14 +1552,16 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             let model = worker.model.clone().unwrap_or_else(|| {
                                 "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string()
                             });
-                            vec![
+                            let mut a: Vec<String> = vec![
                                 "-p".into(),
                                 "--provider".into(),
-                                provider,
+                                crate::discovery::pi_provider_name(&provider).to_string(),
                                 "--model".into(),
                                 model,
-                                cooked.cooked_prompt.clone(),
-                            ]
+                            ];
+                            a.extend(lean_pi_args(&provider, read_only));
+                            a.push(cooked.cooked_prompt.clone());
+                            a
                         }
                         _ => vec![cooked.cooked_prompt.clone()],
                     };
@@ -1574,7 +1576,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
 
                     let mut cmd = if selected_sandbox == SandboxTier::Seatbelt {
                         if let Some((sb_path, _)) = dirs::home_dir()
-                            .and_then(|h| write_seatbelt_profile(&run_id, &h, &work_dir, read_only))
+                            .and_then(|h| write_seatbelt_profile(&worker.agent, &run_id, &h, &work_dir, read_only))
                         {
                             let mut c = TokioCommand::new("/usr/bin/sandbox-exec");
                             c.arg("-f").arg(sb_path).arg(bin_path).args(&args);
@@ -2073,6 +2075,18 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
 }
 
 /// A requested gate that did not pass (failed or never ran) means the run is not done.
+/// Groq's free tier caps a request below the size of Pi's default context (HTTP 413).
+fn lean_pi_args(provider: &str, read_only: bool) -> Vec<String> {
+    if provider != "groq" {
+        return Vec::new();
+    }
+    let tools = if read_only { "read,grep" } else { "read,grep,edit,write,bash" };
+    ["--no-skills", "--no-mcp", "--no-context-files", "--no-prompt-templates", "--tools", tools]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
 fn state_after_gate(requested: Option<&str>, status: &str) -> RunState {
     let requested = requested.map(str::trim).is_some_and(|g| !g.is_empty() && g != "none");
     if status == "failed" || (requested && status != "passed") {
@@ -3866,7 +3880,7 @@ pub async fn run_graph_step_wave(state: AppState, execution_id: String, graph: G
                     let gate_cmd = node.gate_cmd.as_deref().unwrap_or("test");
                     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     let gate_res = execute_verification_gate(Some(gate_cmd), &cwd_path);
-                    let passed = gate_res.status == "passed" || gate_res.status == "not_run";
+                    let passed = state_after_gate(Some(gate_cmd), &gate_res.status) == RunState::Done;
                     let attempts = exec
                         .node_results
                         .get(&node.id)
@@ -5040,22 +5054,17 @@ async fn post_v1_chat_completions(
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let (provider, stripped_model) = if let Some(p) = header_prov {
+    // Order matters: "openai/gpt-oss-120b" is a Groq model id, not an "openai/" route.
+    let listed = crate::discovery::provider_for_model(disc.keys.keys(), &requested_model);
+    let prefixed = requested_model
+        .split_once('/')
+        .filter(|(prefix, _)| disc.providers.contains_key(*prefix));
+    let (provider, stripped_model) = if let Some(p) = header_prov.or(listed) {
         (p, None)
-    } else if let Some((prefix, rest)) = requested_model.split_once('/') {
-        if disc.providers.contains_key(prefix) {
-            (prefix.to_string(), Some(rest.to_string()))
-        } else {
-            let p = disc
-                .keys
-                .keys()
-                .find(|k| *k == "nim")
-                .or_else(|| disc.keys.keys().next())
-                .cloned()
-                .unwrap_or_else(|| "nim".into());
-            (p, None)
-        }
+    } else if let Some((prefix, rest)) = prefixed {
+        (prefix.to_string(), Some(rest.to_string()))
     } else {
+        // "nim" first: it also serves ids that carry a vendor prefix.
         let p = disc
             .keys
             .keys()
@@ -5197,7 +5206,11 @@ async fn post_v1_chat_completions(
                         .retry_after_s
                         .or(outcome.rate_headers.reset_after_s)
                         .unwrap_or(20);
-                    guard.complete(false, Some(retry_s));
+                    // A rejected request (400, 404) is not the key's fault: cooling it would
+                    // replace the real upstream error with "no free key" on the retry.
+                    let key_fault = matches!(outcome.status_code, 401 | 402 | 403 | 429)
+                        || outcome.status_code >= 500;
+                    guard.complete(!key_fault, Some(retry_s));
                     let msg = outcome
                         .error_message
                         .unwrap_or_else(|| format!("HTTP {}", outcome.status_code));
@@ -5468,6 +5481,8 @@ mod tests {
     #[test]
     fn requested_gate_unrun_is_not_done() {
         assert_eq!(state_after_gate(Some("test"), "not_run"), RunState::Failed);
+        // Graph gate nodes share this helper: no inline "not_run counts as passed".
+        assert!(!include_str!("server.rs").contains(concat!("|| gate_res.status == ", "\"not_run\"")));
         assert_eq!(state_after_gate(Some("test"), "failed"), RunState::Failed);
         assert_eq!(state_after_gate(Some("test"), "passed"), RunState::Done);
         assert_eq!(state_after_gate(Some("none"), "not_run"), RunState::Done);

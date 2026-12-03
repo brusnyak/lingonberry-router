@@ -26,7 +26,17 @@ fn filler_vault() -> String {
     dir.path().to_string_lossy().into_owned()
 }
 
+fn isolate_state_dir() {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let dir = tempdir().unwrap();
+        std::env::set_var("LINGONBERRY_HOME", dir.path());
+        dir
+    });
+}
+
 fn build_test_state(mut skill_vault_paths: Vec<String>) -> AppState {
+    isolate_state_dir();
     let mut cfg = Config::default();
     cfg.user_asset_roots = Vec::new(); // keep the real home directory out of tests
     skill_vault_paths.push(filler_vault());
