@@ -82,6 +82,7 @@ jobs:
             dist/Lingonberry-Router.dmg
             dist/SHA256SUMS.txt
             dist/LingonberryBar.rb
+            scripts/get.sh
           body: |
             ## Lingonberry Router for macOS
 

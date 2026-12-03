@@ -2052,6 +2052,13 @@ fn drop_openai_only_fields(base_url: &str, payload: &mut serde_json::Value) {
     if !base_url.contains("api.openai.com") {
         if let Some(obj) = payload.as_object_mut() {
             obj.remove("store");
+            if let Some(messages) = obj.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                for message in messages {
+                    if message["role"] == "developer" {
+                        message["role"] = "system".into();
+                    }
+                }
+            }
         }
     }
 }
@@ -2061,8 +2068,9 @@ mod proxy_payload_tests {
     #[test]
     fn store_is_only_sent_to_openai() {
         let run = |url| {
-            let mut p = serde_json::json!({"model": "m", "store": false});
+            let mut p = serde_json::json!({"model": "m", "store": false, "messages": [{"role": "developer"}]});
             super::drop_openai_only_fields(url, &mut p);
+            assert_eq!(p["messages"][0]["role"] == "developer", p.get("store").is_some());
             p.get("store").is_some()
         };
         assert!(!run("https://generativelanguage.googleapis.com/v1beta/openai"));

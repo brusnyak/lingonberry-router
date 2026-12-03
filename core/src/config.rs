@@ -228,6 +228,10 @@ pub fn lingonberry_home() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
+    // Unit tests must never write into the owner's real state directory.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("lingonberry-test-{}", std::process::id()));
+    }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".lingonberry")

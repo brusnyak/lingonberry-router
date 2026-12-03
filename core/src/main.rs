@@ -381,19 +381,10 @@ async fn main() -> Result<()> {
             let mut pi_install_note: Option<String> = None;
             if !readiness.pi_installed {
                 if let Some((prog, args)) = recommended_pi_install_cmd() {
-                    if yes {
-                        let status = std::process::Command::new(prog).args(&args).status();
-                        pi_install_note = Some(match status {
-                            Ok(s) if s.success() => "pi-rust installed".into(),
-                            Ok(s) => format!("pi-rust install exited {:?}", s.code()),
-                            Err(e) => format!("pi-rust install error: {e}"),
-                        });
-                    } else {
-                        pi_install_note = Some(format!(
-                            "pi-rust missing; run `{prog} {}` or re-run with `lingonberry-core init --yes`",
-                            args.join(" ")
-                        ));
-                    }
+                    pi_install_note = Some(format!(
+                        "optional: pi is not installed; to add it run `{prog} {}`",
+                        args.join(" ")
+                    ));
                 }
             }
             let refreshed_plan = build_self_config_plan(&disc, &cfg, &applied);

@@ -1552,14 +1552,16 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             let model = worker.model.clone().unwrap_or_else(|| {
                                 "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string()
                             });
-                            vec![
+                            let mut a: Vec<String> = vec![
                                 "-p".into(),
                                 "--provider".into(),
                                 crate::discovery::pi_provider_name(&provider).to_string(),
                                 "--model".into(),
                                 model,
-                                cooked.cooked_prompt.clone(),
-                            ]
+                            ];
+                            a.extend(lean_pi_args(&provider, read_only));
+                            a.push(cooked.cooked_prompt.clone());
+                            a
                         }
                         _ => vec![cooked.cooked_prompt.clone()],
                     };
@@ -1574,7 +1576,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
 
                     let mut cmd = if selected_sandbox == SandboxTier::Seatbelt {
                         if let Some((sb_path, _)) = dirs::home_dir()
-                            .and_then(|h| write_seatbelt_profile(&run_id, &h, &work_dir, read_only))
+                            .and_then(|h| write_seatbelt_profile(&worker.agent, &run_id, &h, &work_dir, read_only))
                         {
                             let mut c = TokioCommand::new("/usr/bin/sandbox-exec");
                             c.arg("-f").arg(sb_path).arg(bin_path).args(&args);
@@ -2073,6 +2075,18 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
 }
 
 /// A requested gate that did not pass (failed or never ran) means the run is not done.
+/// Groq's free tier caps a request below the size of Pi's default context (HTTP 413).
+fn lean_pi_args(provider: &str, read_only: bool) -> Vec<String> {
+    if provider != "groq" {
+        return Vec::new();
+    }
+    let tools = if read_only { "read,grep" } else { "read,grep,edit,write,bash" };
+    ["--no-skills", "--no-mcp", "--no-context-files", "--no-prompt-templates", "--tools", tools]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
 fn state_after_gate(requested: Option<&str>, status: &str) -> RunState {
     let requested = requested.map(str::trim).is_some_and(|g| !g.is_empty() && g != "none");
     if status == "failed" || (requested && status != "passed") {
