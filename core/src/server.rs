@@ -5040,18 +5040,23 @@ async fn post_v1_chat_completions(
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
+    // Order matters: "openai/gpt-oss-120b" is a Groq model id, not an "openai/" route.
+    let listed = crate::discovery::provider_for_model(disc.keys.keys(), &requested_model);
     let prefixed = requested_model
         .split_once('/')
         .filter(|(prefix, _)| disc.providers.contains_key(*prefix));
-    let (provider, stripped_model) = if let Some(p) = header_prov {
+    let (provider, stripped_model) = if let Some(p) = header_prov.or(listed) {
         (p, None)
     } else if let Some((prefix, rest)) = prefixed {
         (prefix.to_string(), Some(rest.to_string()))
     } else {
         // "nim" first: it also serves ids that carry a vendor prefix.
-        let p = crate::discovery::provider_for_model(disc.keys.keys(), &requested_model)
-            .or_else(|| disc.keys.keys().find(|k| *k == "nim").cloned())
-            .or_else(|| disc.keys.keys().next().cloned())
+        let p = disc
+            .keys
+            .keys()
+            .find(|k| *k == "nim")
+            .or_else(|| disc.keys.keys().next())
+            .cloned()
             .unwrap_or_else(|| "nim".into());
         (p, None)
     };
@@ -5187,7 +5192,11 @@ async fn post_v1_chat_completions(
                         .retry_after_s
                         .or(outcome.rate_headers.reset_after_s)
                         .unwrap_or(20);
-                    guard.complete(false, Some(retry_s));
+                    // A rejected request (400, 404) is not the key's fault: cooling it would
+                    // replace the real upstream error with "no free key" on the retry.
+                    let key_fault = matches!(outcome.status_code, 401 | 402 | 403 | 429)
+                        || outcome.status_code >= 500;
+                    guard.complete(!key_fault, Some(retry_s));
                     let msg = outcome
                         .error_message
                         .unwrap_or_else(|| format!("HTTP {}", outcome.status_code));

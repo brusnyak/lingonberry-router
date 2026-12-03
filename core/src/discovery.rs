@@ -71,7 +71,7 @@ pub fn known_provider(id: &str) -> Option<(&'static str, Option<&'static str>, O
         "groq" => Some((
             "https://api.groq.com/openai/v1",
             Some("openai-completions"),
-            Some("llama-3.3-70b-versatile"),
+            Some("openai/gpt-oss-120b"),
         )),
         "anthropic" => Some((
             "https://api.anthropic.com/v1",
@@ -739,8 +739,9 @@ pub fn provider_models(provider: &str, default_model: &str) -> Vec<String> {
             "deepseek-reasoner",
         ],
         "groq" => &[
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "qwen/qwen3.8-27b",
         ],
         _ => &[],
     };
@@ -913,7 +914,7 @@ mod tests {
     fn bare_pi_models_resolve_to_their_provider() {
         let keyed: Vec<String> = ["nim", "groq", "google"].iter().map(|s| s.to_string()).collect();
         let find = |m| super::provider_for_model(keyed.iter(), m);
-        assert_eq!(find("llama-3.3-70b-versatile").as_deref(), Some("groq"));
+        assert_eq!(find("openai/gpt-oss-120b").as_deref(), Some("groq"));
         assert_eq!(find("gemini-2.5-flash").as_deref(), Some("google"));
         assert_eq!(find("nvidia/nemotron-3.5-bolt-e4b").as_deref(), Some("nim"));
         assert_eq!(find("unknown-model"), None);
