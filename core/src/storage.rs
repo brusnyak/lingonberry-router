@@ -1740,7 +1740,9 @@ impl SqliteStore {
             }
 
             if strict_abstention {
-                if strong_hits == 0 && matched_terms < 2 {
+                // One word that merely appears in a name ("time") is not a match:
+                // require two terms, or an exact name/alias phrase (strong_hits >= 2).
+                if strong_hits < 2 && matched_terms < 2 {
                     continue;
                 }
                 if score < BRIEF_SCORE_FLOOR {

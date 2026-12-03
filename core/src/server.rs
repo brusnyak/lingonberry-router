@@ -3866,7 +3866,7 @@ pub async fn run_graph_step_wave(state: AppState, execution_id: String, graph: G
                     let gate_cmd = node.gate_cmd.as_deref().unwrap_or("test");
                     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     let gate_res = execute_verification_gate(Some(gate_cmd), &cwd_path);
-                    let passed = gate_res.status == "passed" || gate_res.status == "not_run";
+                    let passed = state_after_gate(Some(gate_cmd), &gate_res.status) == RunState::Done;
                     let attempts = exec
                         .node_results
                         .get(&node.id)
@@ -5468,6 +5468,8 @@ mod tests {
     #[test]
     fn requested_gate_unrun_is_not_done() {
         assert_eq!(state_after_gate(Some("test"), "not_run"), RunState::Failed);
+        // Graph gate nodes share this helper: no inline "not_run counts as passed".
+        assert!(!include_str!("server.rs").contains(concat!("|| gate_res.status == ", "\"not_run\"")));
         assert_eq!(state_after_gate(Some("test"), "failed"), RunState::Failed);
         assert_eq!(state_after_gate(Some("test"), "passed"), RunState::Done);
         assert_eq!(state_after_gate(Some("none"), "not_run"), RunState::Done);
