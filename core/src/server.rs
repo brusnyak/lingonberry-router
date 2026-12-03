@@ -1555,7 +1555,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             vec![
                                 "-p".into(),
                                 "--provider".into(),
-                                provider,
+                                crate::discovery::pi_provider_name(&provider).to_string(),
                                 "--model".into(),
                                 model,
                                 cooked.cooked_prompt.clone(),
@@ -5040,28 +5040,18 @@ async fn post_v1_chat_completions(
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
+    let prefixed = requested_model
+        .split_once('/')
+        .filter(|(prefix, _)| disc.providers.contains_key(*prefix));
     let (provider, stripped_model) = if let Some(p) = header_prov {
         (p, None)
-    } else if let Some((prefix, rest)) = requested_model.split_once('/') {
-        if disc.providers.contains_key(prefix) {
-            (prefix.to_string(), Some(rest.to_string()))
-        } else {
-            let p = disc
-                .keys
-                .keys()
-                .find(|k| *k == "nim")
-                .or_else(|| disc.keys.keys().next())
-                .cloned()
-                .unwrap_or_else(|| "nim".into());
-            (p, None)
-        }
+    } else if let Some((prefix, rest)) = prefixed {
+        (prefix.to_string(), Some(rest.to_string()))
     } else {
-        let p = disc
-            .keys
-            .keys()
-            .find(|k| *k == "nim")
-            .or_else(|| disc.keys.keys().next())
-            .cloned()
+        // "nim" first: it also serves ids that carry a vendor prefix.
+        let p = crate::discovery::provider_for_model(disc.keys.keys(), &requested_model)
+            .or_else(|| disc.keys.keys().find(|k| *k == "nim").cloned())
+            .or_else(|| disc.keys.keys().next().cloned())
             .unwrap_or_else(|| "nim".into());
         (p, None)
     };

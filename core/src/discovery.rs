@@ -701,6 +701,23 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
 }
 
 /// Models offered to `pi` and `/v1/models` per provider: the configured default, plus known pool models.
+/// Pi speaks the native Gemini API to a provider literally named "google", which the
+/// OpenAI-compatible proxy cannot serve, so register it with Pi under an alias.
+pub fn pi_provider_name(provider: &str) -> &str {
+    if provider == "google" { "lb-google" } else { provider }
+}
+
+/// Pi sends only a bare model id: find the keyed provider that lists it.
+pub fn provider_for_model<'a>(mut keyed: impl Iterator<Item = &'a String>, model: &str) -> Option<String> {
+    keyed
+        .find(|p| {
+            known_provider(p)
+                .and_then(|(_, _, m)| m)
+                .is_some_and(|m| provider_models(p, m).iter().any(|id| id == model))
+        })
+        .cloned()
+}
+
 pub fn provider_models(provider: &str, default_model: &str) -> Vec<String> {
     let mut models = vec![default_model.to_string()];
     let extras: &[&str] = match provider {
@@ -765,14 +782,14 @@ pub fn configure_pi_rust(home: &Path, disc: &DiscoveryData) -> Result<(), Box<dy
         };
 
         auth.insert(
-            prov.clone(),
+            pi_provider_name(prov).to_string(),
             serde_json::json!({
                 "type": "api_key",
                 "key": local_token,
             }),
         );
         providers.insert(
-            prov.clone(),
+            pi_provider_name(prov).to_string(),
             serde_json::json!({
                 "baseUrl": proxy_base,
                 "api": "openai-completions",
@@ -890,6 +907,17 @@ mod tests {
         let mut out = "a nvapi-FILE-ONLY-VALUE b keep-this-value".to_string();
         super::redact_env_text(&mut out, file);
         assert_eq!(out, "a [REDACTED:NIM_9] b keep-this-value");
+    }
+
+    #[test]
+    fn bare_pi_models_resolve_to_their_provider() {
+        let keyed: Vec<String> = ["nim", "groq", "google"].iter().map(|s| s.to_string()).collect();
+        let find = |m| super::provider_for_model(keyed.iter(), m);
+        assert_eq!(find("llama-3.3-70b-versatile").as_deref(), Some("groq"));
+        assert_eq!(find("gemini-2.5-flash").as_deref(), Some("google"));
+        assert_eq!(find("nvidia/nemotron-3.5-bolt-e4b").as_deref(), Some("nim"));
+        assert_eq!(find("unknown-model"), None);
+        assert_eq!(super::pi_provider_name("google"), "lb-google");
     }
 
     #[test]
