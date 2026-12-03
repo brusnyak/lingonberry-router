@@ -316,7 +316,7 @@ export const WebsiteLanding: React.FC<WebsiteLandingProps> = ({
               )}
               <div className="text-xs font-mono text-zinc-500 dark:text-zinc-400">
                 <span className="text-indigo-600 dark:text-indigo-400 font-semibold">
-                  macOS 14+ · Rust Core + SwiftUI · Unsigned DMG + Brew
+                  macOS 14+ · Rust Core + SwiftUI · App + CLI upgrades
                 </span>
                 <div className="text-zinc-400 dark:text-zinc-500 mt-0.5">
                   Pre-Flight Context Check · Cold Skill Vault · &lt;1.5 KB Brief
