@@ -33,8 +33,8 @@ fail() { echo "error: $*" >&2; exit 1; }
 SOURCE="$(cd "$SOURCE" && pwd -P)"
 CORE="$SOURCE/Contents/MacOS/lingonberry-core"
 [[ -x "$CORE" && -x "$SOURCE/Contents/MacOS/lingonberry-tray" ]] || fail 'incomplete app bundle'
-[[ "$("$CORE" --version)" == 'lingonberry-core '* ]] || fail 'unexpected core executable'
 codesign --verify --deep --strict "$SOURCE"
+[[ "$("$CORE" --version)" == 'lingonberry-core '* ]] || fail 'unexpected core executable'
 mkdir -p "$APPLICATIONS" "$BACKUPS"
 DEST="$APPLICATIONS/$APP_NAME"
 [[ "$SOURCE" != "$DEST" ]] || fail 'run the installer from the downloaded/staged app, not the installed app'

@@ -97,7 +97,9 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.core_version(), "lingonberry-core new")
 
     def test_invalid_signature_leaves_install_untouched(self):
+        self.command(self.source / "Contents/MacOS/lingonberry-core", 'touch "$HOME/source-ran"\necho "lingonberry-core new"')
         self.assertNotEqual(self.install(FAIL_SIGNATURE="1").returncode, 0)
+        self.assertFalse((self.home / "source-ran").exists())
         self.assertEqual(self.core_version(), "lingonberry-core old")
         self.assertFalse((self.bin / "lingonberry-core").is_symlink())
 
