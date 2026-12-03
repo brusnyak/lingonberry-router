@@ -3,6 +3,8 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+python3 scripts/test_install_app.py -v
+
 cargo test --locked --manifest-path core/Cargo.toml
 cargo build --locked --manifest-path core/Cargo.toml
 swift test --package-path ui/macos-swift

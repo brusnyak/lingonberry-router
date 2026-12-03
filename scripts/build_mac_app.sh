@@ -23,7 +23,7 @@ for arg in "$@"; do
 Usage: ./scripts/build_mac_app.sh [--install] [--dmg] [--skip-core]
   --install     Copy Lingonberry Router.app into /Applications
   --dmg         Create drag-and-drop installer dist/Lingonberry-Router.dmg
-  --skip-core   Reuse prebuilt core/target/release/lingonberry-core or PATH binary
+  --skip-core   Reuse only core/target/release/lingonberry-core
 EOF
       exit 0
       ;;
@@ -34,6 +34,7 @@ EOF
   esac
 done
 
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 if [[ "$SKIP_CORE" -eq 0 ]]; then
@@ -45,35 +46,27 @@ if [[ "$SKIP_CORE" -eq 0 ]]; then
   fi
 fi
 
-CORE_BIN=""
-for candidate in \
-  "$CORE_DIR/target/release/lingonberry-core" \
-  "$(command -v lingonberry-core || true)" \
-  "$HOME/.cargo/bin/lingonberry-core"; do
-  if [[ -n "$candidate" && -x "$candidate" ]]; then
-    CORE_BIN="$candidate"
-    break
-  fi
-done
-
-if [[ -z "$CORE_BIN" ]]; then
-  echo "error: lingonberry-core release binary not found. Build core first with cargo build --release --locked." >&2
+CORE_BIN="$CORE_DIR/target/release/lingonberry-core"
+if [[ ! -x "$CORE_BIN" ]]; then
+  echo "error: missing $CORE_BIN; build this checkout first" >&2
   exit 1
 fi
 
 echo "==> Building SwiftUI menu bar release binary..."
 (
   cd "$SWIFT_DIR"
-  swift build -c release
+  swift build -c release --jobs "${SWIFT_BUILD_JOBS:-2}"
 )
 
-TRAY_BIN="$(cd "$SWIFT_DIR" && swift build -c release --show-bin-path)/lingonberry-tray"
+TRAY_BIN="$(cd "$SWIFT_DIR" && swift build -c release --jobs "${SWIFT_BUILD_JOBS:-2}" --show-bin-path)/lingonberry-tray"
 if [[ ! -x "$TRAY_BIN" ]]; then
   echo "error: lingonberry-tray binary not found at $TRAY_BIN" >&2
   exit 1
 fi
 
-rm -rf "$APP_DIR"
+if [[ -e "$APP_DIR" ]]; then
+  mv "$APP_DIR" "$ROOT_DIR/dist/previous-app-$(date +%Y%m%d-%H%M%S)-$$"
+fi
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$TRAY_BIN" "$APP_DIR/Contents/MacOS/lingonberry-tray"
@@ -81,6 +74,14 @@ cp "$CORE_BIN" "$APP_DIR/Contents/MacOS/lingonberry-core"
 chmod +x "$APP_DIR/Contents/MacOS/lingonberry-tray" "$APP_DIR/Contents/MacOS/lingonberry-core"
 ln -sf lingonberry-core "$APP_DIR/Contents/MacOS/lingonberry"
 cp "$SWIFT_DIR/Sources/LingonberryBar/Info.plist" "$APP_DIR/Contents/Info.plist"
+cp "$ROOT_DIR/scripts/install_app.sh" "$APP_DIR/Contents/Resources/install_app.sh"
+VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$CORE_DIR/Cargo.toml" | head -1)"
+REVISION="$(git -C "$ROOT_DIR" rev-parse HEAD)"
+BUILD="$(git -C "$ROOT_DIR" rev-list --count HEAD)"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_DIR/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" "$APP_DIR/Contents/Info.plist"
+printf '{"version":"%s","revision":"%s","architecture":"%s"}\n' \
+  "$VERSION" "$REVISION" "$(uname -m)" > "$APP_DIR/Contents/Resources/build-info.json"
 
 if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   ICONSET_PARENT="$(mktemp -d)"
@@ -97,18 +98,17 @@ if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconuti
   sips -z 512 512   "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512.png"    >/dev/null
   sips -z 1024 1024 "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
   iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/icon.icns"
-  rm -rf "$ICONSET_PARENT"
+  mv "$ICONSET_PARENT" "$ROOT_DIR/dist/icon-build-$$"
 fi
 
 if command -v codesign >/dev/null 2>&1; then
   SIGN_ID="${CODESIGN_IDENTITY:--}"
   codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+  codesign --verify --deep --strict "$APP_DIR"
 fi
 
 if [[ "$INSTALL" -eq 1 ]]; then
-  rm -rf "/Applications/$APP_NAME"
-  cp -R "$APP_DIR" "/Applications/$APP_NAME"
-  echo "Installed /Applications/$APP_NAME"
+  /bin/bash "$ROOT_DIR/scripts/install_app.sh" --app "$APP_DIR"
 fi
 
 if [[ "$CREATE_DMG" -eq 1 ]]; then
@@ -119,13 +119,13 @@ if [[ "$CREATE_DMG" -eq 1 ]]; then
   DMG_STAGE="$(mktemp -d)"
   cp -R "$APP_DIR" "$DMG_STAGE/$APP_NAME"
   ln -s /Applications "$DMG_STAGE/Applications"
-  rm -f "$DMG_PATH"
+  if [[ -e "$DMG_PATH" ]]; then mv "$DMG_PATH" "$DMG_PATH.previous-$$"; fi
   hdiutil create \
     -volname "Lingonberry Router" \
     -srcfolder "$DMG_STAGE" \
     -ov -format UDZO \
     "$DMG_PATH" >/dev/null
-  rm -rf "$DMG_STAGE"
+  mv "$DMG_STAGE" "$ROOT_DIR/dist/dmg-stage-$$"
   echo "Created $DMG_PATH"
 fi
 
