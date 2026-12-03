@@ -75,6 +75,22 @@ if [[ -n "$PID" ]]; then
   esac
 fi
 
+# Inspect the executable before terminating a menu bar process. No AppleScript
+# lookup: a fresh install has no registered app id, and must still succeed.
+stop_ui() {
+  for ui_pid in $(pgrep -u "$(id -u)" -x lingonberry-tray 2>/dev/null || true); do
+    ui_exe="$(lsof -a -p "$ui_pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
+    if [[ "$ui_exe" == "$DEST/Contents/MacOS/lingonberry-tray" ]]; then
+      kill -TERM "$ui_pid" 2>/dev/null || true
+      for _ in {1..50}; do
+        if ! kill -0 "$ui_pid" 2>/dev/null; then break; fi
+        sleep 0.1
+      done
+      if kill -0 "$ui_pid" 2>/dev/null; then return 1; fi
+    fi
+  done
+}
+
 APP_MOVED=0
 NEW_APP=0
 LINK_COUNT=0
@@ -84,7 +100,7 @@ rollback() {
   if [[ "$status" -ne 0 ]]; then
     echo "Installation failed; restoring previous app and CLI links from $BACKUP" >&2
     if [[ "$NEW_APP" -eq 1 && "$LAUNCH" -eq 1 ]]; then
-      osascript -e 'if application id "dev.lingonberry.router" is running then tell application id "dev.lingonberry.router" to quit' >/dev/null || true
+      stop_ui || true
       new_pid="$(lsof -nP -t -iTCP:8799 -sTCP:LISTEN 2>/dev/null || true)"
       if [[ -n "$new_pid" && "$new_pid" != *$'\n'* ]]; then
         new_exe="$(lsof -a -p "$new_pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
@@ -107,7 +123,7 @@ rollback() {
 trap rollback EXIT
 
 # Quit only our menu bar UI. It otherwise retains the old version in memory.
-osascript -e 'if application id "dev.lingonberry.router" is running then tell application id "dev.lingonberry.router" to quit' >/dev/null
+stop_ui || fail 'menu bar app did not stop; installation cancelled'
 if [[ -n "$PID" ]]; then
   kill -TERM "$PID" 2>/dev/null || true
   for _ in {1..50}; do

@@ -43,7 +43,7 @@ class InstallerTests(unittest.TestCase):
             "codesign": '[ "${FAIL_SIGNATURE:-0}" != 1 ]',
             "ditto": 'cp -R "$1" "$2"',
             "lsof": 'exit 1',
-            "osascript": 'exit 0',
+            "pgrep": 'exit 1',
             "open": '[ "${FAIL_OPEN:-0}" != 1 ] || exit 1\ntouch "$HOME/started"',
             "curl": 'exit 0',
             "ln": '[ "${FAIL_LINK:-0}" != 1 ] || exit 1\nexec /bin/ln "$@"',
@@ -94,6 +94,12 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
         # A second upgrade replaces the same bundle; existing links still follow it.
         self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.core_version(), "lingonberry-core new")
+
+    def test_fresh_install_without_registered_app(self):
+        self.dest.rename(self.root / "removed-old.app")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.core_version(), "lingonberry-core new")
 
     def test_invalid_signature_leaves_install_untouched(self):
