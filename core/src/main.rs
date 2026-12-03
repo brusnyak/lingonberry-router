@@ -1107,14 +1107,15 @@ async fn ensure_daemon_running_for_mcp(cfg: &lingonberry_core::config::Config) -
 
     if let Ok(exe) = std::env::current_exe() {
         let addr = format!("127.0.0.1:{}", cfg.port);
-        if std::process::Command::new(exe)
+        if let Ok(mut child) = std::process::Command::new(exe)
             .args(["serve", &addr])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .is_ok()
         {
+            // Reap the daemon when it exits, so it never lingers as a zombie.
+            std::thread::spawn(move || child.wait());
             for _ in 0..20 {
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 if check_alive().await {
