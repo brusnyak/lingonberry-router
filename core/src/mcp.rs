@@ -75,6 +75,7 @@ pub fn mcp_tools_catalog() -> Value {
                         "dry_run": { "type": "boolean", "default": false },
                         "cwd": { "type": "string" },
                         "fnox_profiles": { "type": "array", "items": { "type": "string" } },
+                        "execution_timeout_s": { "type": "integer", "minimum": 5, "maximum": 3600, "description": "Hard wall-clock budget including verification; defaults to cli_timeout_s" },
                         "wait_ms": { "type": "integer", "default": 15000 }
                     },
                     "required": ["prompt"]
@@ -463,6 +464,7 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
             let run = dispatch_run_async(
                 state.clone(),
                 DispatchOptions {
+                    execution_timeout_s: args["execution_timeout_s"].as_u64(),
                     prompt,
                     caller: args["caller"]
                         .as_str()

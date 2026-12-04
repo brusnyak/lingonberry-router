@@ -179,3 +179,152 @@ async fn truthful_outcomes() {
     }
     assert!(defects.is_empty(), "{}", defects.join("\n"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_worker_progress() {
+    isolated_home();
+    let dir = tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    fs::write(repo.join("result"), "before").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "initial"]);
+    let state = state(stub(dir.path(), "sleep 0.4\nprintf 'partial output '\nsleep 0.4\nprintf after > result\nsleep 2\nprintf after > result\nsleep 1"));
+    let run = dispatch_run_async(state.clone(), DispatchOptions {
+        prompt: "update result".into(), worker_id: Some("codex".into()),
+        cwd: Some(repo.to_string_lossy().into_owned()), use_worktree: true,
+        sandbox_tier: Some("worktree_only".into()), gate_cmd: Some("true".into()),
+        ..Default::default()
+    });
+    let start = std::time::Instant::now();
+    let mut partial_seen = false;
+    let mut delta_seen = false;
+    let mut stable = None;
+    while start.elapsed().as_secs_f32() < 3.5 {
+        let current = state.store.get_run(&run.id).unwrap();
+        if let Some(path) = current.log_path.as_deref() {
+            let log = fs::read_to_string(path).unwrap_or_default();
+            partial_seen |= log.contains("partial output") && current.state == RunState::Running;
+            if log.contains("[worktree]") && current.state == RunState::Running {
+                delta_seen = true;
+                if start.elapsed().as_secs_f32() > 1.8 && stable.is_none() {
+                    stable = current.last_activity_at.clone();
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    let before_exit = state.store.get_run(&run.id).unwrap();
+    let final_run = terminal(&state, &run.id).await;
+    assert!(partial_seen, "unterminated output was buffered until exit");
+    assert!(delta_seen, "silent worktree delta was not logged before exit");
+    assert_eq!(stable, before_exit.last_activity_at, "unchanged content advanced activity");
+    let log = fs::read_to_string(final_run.log_path.unwrap()).unwrap();
+    assert_eq!(log.matches("[worktree]").count(), 1, "same content counted twice");
+    assert_eq!(final_run.state, RunState::Done);
+    let activity = final_run.last_activity_at;
+    state.store.touch_run_activity(&run.id);
+    let after_touch = state.store.get_run(&run.id).unwrap();
+    assert_eq!(after_touch.state, RunState::Done);
+    assert_eq!(after_touch.last_activity_at, activity, "late output changed a terminal run");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deadline_vs_stall() {
+    use lingonberry_core::hermes::detect_stalls_and_loops;
+    let dir = tempdir().unwrap();
+    let state = state(stub(dir.path(), "sleep 6"));
+    let result = mcp(&state, "lb_run", json!({"prompt":"simple task", "worker":"codex",
+        "cwd":dir.path(), "gate":"true", "wait_ms":0, "execution_timeout_s":5})).await;
+    let id = result["run"]["id"].as_str().unwrap();
+    let original = state.store.get_run(id).unwrap();
+    let mut data = serde_json::to_value(&original).unwrap();
+    data["execution_timeout_s"] = json!(600);
+    data["created_at"] = json!((chrono::Utc::now() - chrono::Duration::seconds(121)).to_rfc3339());
+    data["last_activity_at"] = Value::Null;
+    let simulated = serde_json::from_value(data.clone()).unwrap();
+    let simulated_store = SqliteStore::open_in_memory().unwrap();
+    simulated_store.insert_run(&simulated).unwrap();
+    let cfg = state.config.lock().unwrap().clone();
+    assert_eq!(detect_stalls_and_loops(&simulated_store, &state.registry, &cfg), 0,
+        "nominal stall timer killed a silent one-shot");
+    data["created_at"] = json!((chrono::Utc::now() - chrono::Duration::seconds(601)).to_rfc3339());
+    data["last_activity_at"] = json!(chrono::Utc::now().to_rfc3339());
+    simulated_store.insert_run(&serde_json::from_value(data).unwrap()).unwrap();
+    let expired = detect_stalls_and_loops(&simulated_store, &state.registry, &cfg);
+    let class = simulated_store.get_run(id).unwrap().failure_class;
+    assert_eq!(simulated_store.get_run(id).unwrap().stall_count, 0);
+    let mut dead = serde_json::to_value(&original).unwrap();
+    dead["os_pid"] = json!(u32::MAX);
+    simulated_store.insert_run(&serde_json::from_value(dead).unwrap()).unwrap();
+    assert_eq!(detect_stalls_and_loops(&simulated_store, &state.registry, &cfg), 1);
+    assert_eq!(simulated_store.get_run(id).unwrap().failure_class.as_deref(), Some("stall_dead_pid"));
+    // The independent live stub must obey the same short deadline.
+    let final_run = terminal(&state, id).await;
+    assert_eq!(expired, 1, "progress extended the hard deadline");
+    assert_eq!(class.as_deref(), Some("execution_timeout"));
+    assert_eq!(final_run.failure_class.as_deref(), Some("execution_timeout"));
+    assert!(final_run.elapsed_ms.unwrap() < 6000);
+    // Bound a caller's budget, rather than allowing an unbounded implementation run.
+    let result = mcp(&state, "lb_run", json!({"prompt":"simple task", "worker":"codex",
+        "cwd":dir.path(), "wait_ms":0, "execution_timeout_s":u64::MAX})).await;
+    assert_eq!(result["run"]["execution_timeout_s"], 3600);
+    // Cancel via the in-process owner; never leave the stub running after this test.
+    let pid = result["run"]["pid"].as_u64().unwrap() as u32;
+    if let Some(tx) = state.active_cancels.lock().unwrap().remove(&pid) { let _ = tx.send(()); }
+    terminal(&state, result["run"]["id"].as_str().unwrap()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_submission() {
+    use lingonberry_core::server::build_router;
+    isolated_home();
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let mut state = state(stub(dir.path(), "sleep 1.5\nprintf 'survived client exit\\n'"));
+    state.store = SqliteStore::open_path(&home.join("router.db")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert_ne!(port, 8799);
+    state.config.lock().unwrap().port = port;
+    fs::write(home.join("config.json"), serde_json::to_vec(&*state.config.lock().unwrap()).unwrap()).unwrap();
+    // Test-only token, never a live token/key.
+    fs::write(home.join("api.token"), &state.api_token).unwrap();
+    let app = build_router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lingonberry-core"));
+    cmd.env_clear().env("HOME", &home).env("LINGONBERRY_HOME", &home)
+        .env("PATH", "/usr/bin:/bin").current_dir(dir.path());
+    let start = std::time::Instant::now();
+    let out = cmd.args(["run", "simple task", "--worker", "codex", "--submit",
+        "--execution-timeout-s", "20", "--gate", "true", "--cwd", dir.path().to_str().unwrap()]).output().unwrap();
+    let elapsed = start.elapsed();
+    if !out.status.success() {
+        server.abort();
+        panic!("submit failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let id = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let final_run = terminal(&state, &id).await;
+    let inspected = Command::new(env!("CARGO_BIN_EXE_lingonberry-core"))
+        .env_clear().env("HOME", &home).env("LINGONBERRY_HOME", &home)
+        .env("PATH", "/usr/bin:/bin").args(["inspect", &id]).output().unwrap();
+    server.abort();
+    let _ = server.await;
+    let count = state.store.list_runs().len();
+    let refused = Command::new(env!("CARGO_BIN_EXE_lingonberry-core"))
+        .env_clear().env("HOME", &home).env("LINGONBERRY_HOME", &home)
+        .env("PATH", "/usr/bin:/bin").args(["run", "simple task", "--submit"]).output().unwrap();
+    assert!(!refused.status.success(), "submit silently fell back to local execution");
+    assert_eq!(state.store.list_runs().len(), count);
+    assert!(inspected.status.success());
+    let polled: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(polled["run"]["state"], "done");
+    assert!(elapsed.as_secs_f32() < 1.0, "submit blocked for {elapsed:?}");
+    assert_eq!(final_run.state, RunState::Done);
+    assert_eq!(final_run.output.as_deref().unwrap().trim(), "survived client exit");
+    assert_eq!(serde_json::to_value(final_run).unwrap()["execution_timeout_s"], 20);
+}

@@ -179,6 +179,9 @@ pub struct Run {
     pub pgid: Option<u32>,
     #[serde(default)]
     pub last_activity_at: Option<String>,
+    /// Hard wall-clock execution budget, including verification.
+    #[serde(default)]
+    pub execution_timeout_s: Option<u64>,
     #[serde(default)]
     pub worktree_status: Option<String>,
 }

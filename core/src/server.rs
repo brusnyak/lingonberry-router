@@ -74,7 +74,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use sysinfo::{Disks, System};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::oneshot;
@@ -148,6 +148,7 @@ fn caller_from_name(raw: &str) -> Option<String> {
 
 #[derive(Clone, Debug, Default)]
 pub struct DispatchOptions {
+    pub execution_timeout_s: Option<u64>,
     pub prompt: String,
     pub caller: Option<String>,
     pub worker_id: Option<String>,
@@ -627,6 +628,7 @@ pub struct RouteBody {
 
 #[derive(Debug, Deserialize)]
 pub struct RunBody {
+    pub execution_timeout_s: Option<u64>,
     pub prompt: String,
     pub caller: Option<String>,
     pub worker: Option<String>,
@@ -943,6 +945,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             log_path: None,
             pgid: None,
             last_activity_at: None,
+            execution_timeout_s: None,
             worktree_status: None,
         };
         let _ = state.store.insert_run(&failed);
@@ -1290,6 +1293,8 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         tone: "active".into(),
     });
 
+    let cli_timeout_s = opts.execution_timeout_s.unwrap_or(cfg.cli_timeout_s).clamp(5, 3600);
+    let execution_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(cli_timeout_s);
     let run_id = Uuid::new_v4().to_string()[..8].to_string();
     let pid = state.next_pid.fetch_add(1, Ordering::Relaxed);
     // Persist the execution pid on the routing receipt for who-traceability.
@@ -1345,6 +1350,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         log_path: None,
         pgid: None,
         last_activity_at: Some(Utc::now().to_rfc3339()),
+        execution_timeout_s: Some(cli_timeout_s),
         worktree_status: None,
     };
     let _ = state.store.insert_run(&run);
@@ -1385,7 +1391,6 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     state.active_cancels.lock().unwrap().insert(pid, cancel_tx);
 
     let run_clone = run.clone();
-    let cli_timeout_s = cfg.cli_timeout_s.clamp(5, 3600);
     let server_port = cfg.port;
     let simulate_fault = opts.simulate_fault.clone();
     let read_only = opts.read_only;
@@ -1396,8 +1401,20 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     let node_id_for_task = opts.node_id.clone();
 
     tokio::spawn(async move {
-        let _slot_permit = state.swarm.acquire_worker_slot().await;
         let run_started = std::time::Instant::now();
+        let _slot_permit = match tokio::time::timeout_at(
+            execution_deadline, state.swarm.acquire_worker_slot(),
+        ).await {
+            Ok(permit) => permit,
+            Err(_) => {
+                state.active_cancels.lock().unwrap().remove(&pid);
+                state.store.set_run_failure_class(&run_id, Some("execution_timeout".into()));
+                state.store.finish_run_with_gate(&run_id, RunState::Failed,
+                    Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
+                    Some("execution deadline exceeded while queued".into()), None, None, None);
+                return;
+            }
+        };
         let base_cwd = opts_cwd_for_task
             .as_deref()
             .map(PathBuf::from)
@@ -1571,7 +1588,40 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         let log_file_path = crate::config::lingonberry_home()
             .join("logs")
             .join(format!("run-{run_id}.log"));
+        if let Some(log_dir) = log_file_path.parent() {
+            let _ = std::fs::create_dir_all(log_dir);
+        }
+        let shared_log_file = Arc::new(std::sync::Mutex::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_file_path)
+                .ok(),
+        ));
+
         let active_pgid = Arc::new(std::sync::Mutex::new(None::<u32>));
+
+        let initial_files = if effective_worktree { worktree_fingerprint(&work_dir).await } else { None };
+        let progress = async {
+            let mut previous = initial_files;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if !effective_worktree { continue; }
+                if let Some(current) = worktree_fingerprint(&work_dir).await {
+                    if previous.as_ref().is_some_and(|p| p != &current) {
+                        if let Ok(mut guard) = shared_log_file.lock() {
+                            if let Some(f) = guard.as_mut() {
+                                use std::io::Write;
+                                let _ = writeln!(f, "[worktree] file content delta");
+                            }
+                        }
+                        state.store.touch_run_activity(&run_id);
+                    }
+                    previous = Some(current);
+                }
+            }
+        };
 
         let work = async {
             let fault = simulate_fault.as_deref().unwrap_or("none");
@@ -1817,18 +1867,6 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         cmd.env("LINGONBERRY_NODE_ID", nid);
                     }
 
-                    if let Some(log_dir) = log_file_path.parent() {
-                        let _ = std::fs::create_dir_all(log_dir);
-                    }
-                    let shared_log_file = Arc::new(std::sync::Mutex::new(
-                        std::fs::OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .truncate(true)
-                            .open(&log_file_path)
-                            .ok(),
-                    ));
-
                     match cmd.spawn() {
                         Ok(mut child) => {
                             let child_os_pid = child.id();
@@ -1854,7 +1892,6 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
 
                             let stdout_pipe = child.stdout.take();
                             let stderr_pipe = child.stderr.take();
-                            let last_hb_sec = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
                             let out_reader = spawn_stream_collector(
                                 stdout_pipe,
@@ -1862,7 +1899,6 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                 Arc::clone(&shared_log_file),
                                 state.store.clone(),
                                 run_id.clone(),
-                                Arc::clone(&last_hb_sec),
                             );
                             let err_reader = spawn_stream_collector(
                                 stderr_pipe,
@@ -1870,11 +1906,10 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                 Arc::clone(&shared_log_file),
                                 state.store.clone(),
                                 run_id.clone(),
-                                Arc::clone(&last_hb_sec),
                             );
 
-                            let wait_res = tokio::time::timeout(
-                                std::time::Duration::from_secs(cli_timeout_s),
+                            let wait_res = tokio::time::timeout_at(
+                                execution_deadline,
                                 child.wait(),
                             )
                             .await;
@@ -1981,7 +2016,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                     }
                                     let elapsed_ms = run_started.elapsed().as_millis() as u64;
                                     let partial = read_log_tail(&log_file_path, 8192);
-                                    state.store.set_run_failure_class(&run_id, Some("stall_timeout".into()));
+                                    state.store.set_run_failure_class(&run_id, Some("execution_timeout".into()));
                                     state.store.finish_run_with_gate(
                                         &run_id,
                                         RunState::Failed,
@@ -2249,20 +2284,17 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         };
 
         tokio::select! {
-            _ = work => {
-                state.active_cancels.lock().unwrap().remove(&pid);
-                state.active_os_pids.lock().unwrap().remove(&pid);
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_secs(cli_timeout_s + 30)) => {
+            biased;
+            _ = tokio::time::sleep_until(execution_deadline) => {
                 let os_pid = state.active_os_pids.lock().unwrap().remove(&pid);
                 let pgid_val = *active_pgid.lock().unwrap();
                 kill_process_group_or_pid(pgid_val.or(os_pid), os_pid).await;
                 state.active_cancels.lock().unwrap().remove(&pid);
                 let partial = read_log_tail(&log_file_path, 8192);
-                state.store.set_run_failure_class(&run_id, Some("stall_timeout".into()));
+                state.store.set_run_failure_class(&run_id, Some("execution_timeout".into()));
                 state.store.finish_run_with_gate(&run_id, RunState::Failed,
                     Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
-                    Some(format!("one-shot deadline exceeded {}s", cli_timeout_s + 30)), partial, None, None);
+                    Some(format!("one-shot deadline exceeded {}s", cli_timeout_s)), partial, None, None);
             }
             _ = &mut cancel_rx => {
                 let os_pid = state.active_os_pids.lock().unwrap().remove(&pid);
@@ -2283,6 +2315,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     None,
                 );
             }
+            _ = work => {
+                state.active_cancels.lock().unwrap().remove(&pid);
+                state.active_os_pids.lock().unwrap().remove(&pid);
+            }
+            _ = progress => unreachable!(),
         }
         if let Some(ref wt) = worktree_handle {
             // Successful finalization already applied/cleaned the worktree. Preserve
@@ -2399,29 +2436,80 @@ fn build_worker_cli_args(
     }
 }
 
+async fn worktree_fingerprint(root: &std::path::Path) -> Option<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+    use sha2::{Digest, Sha256};
+    let output = TokioCommand::new("git")
+        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+        .current_dir(root).output().await.ok()?;
+    if !output.status.success() { return None; }
+    let mut files = std::collections::BTreeMap::new();
+    for name in output.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(name))
+        };
+        #[cfg(not(unix))]
+        let path = PathBuf::from(std::str::from_utf8(name).ok()?);
+        let full = root.join(&path);
+        if full.is_dir() && !full.is_symlink() { continue; } // git submodule
+        let digest = if full.is_symlink() {
+            Sha256::digest(std::fs::read_link(&full).ok()?.as_os_str().as_encoded_bytes()).to_vec()
+        } else {
+            match std::fs::File::open(&full) {
+                Ok(mut file) => {
+                    let mut hash = Sha256::new();
+                    std::io::copy(&mut file, &mut hash).ok()?;
+                    hash.finalize().to_vec()
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        };
+        files.insert(path, digest);
+    }
+    Some(files)
+}
+
 fn spawn_stream_collector<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     pipe: Option<R>,
     tag: &'static str,
     log_file: Arc<std::sync::Mutex<Option<std::fs::File>>>,
     store: SqliteStore,
     run_id: String,
-    last_hb_sec: Arc<std::sync::atomic::AtomicU64>,
 ) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
         let Some(reader_src) = pipe else {
             return String::new();
         };
-        let mut reader = BufReader::new(reader_src);
-        let mut line = String::new();
-        let mut acc = String::new();
+        let mut reader = reader_src;
+        let mut chunk = [0u8; 4096];
+        let mut acc = Vec::new();
+        let mut pending = Vec::new();
+        let mut discard_token = false;
         loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
+            match reader.read(&mut chunk).await {
                 Ok(0) => break,
-                Ok(_) => {
-                    let clean = redact_secrets(&line);
+                Ok(n) => {
+                    let start = if discard_token {
+                        match chunk[..n].iter().position(|b| b.is_ascii_whitespace()) {
+                            Some(i) => { discard_token = false; i }
+                            None => { store.touch_run_activity(&run_id); continue; }
+                        }
+                    } else { 0 };
+                    pending.extend_from_slice(&chunk[start..n]);
+                    // Hold an unfinished token until its delimiter/EOF: a read boundary
+                    // must not expose a partial API key before redaction sees the whole key.
+                    let end = pending.iter().rposition(|b| b.is_ascii_whitespace())
+                        .map(|i| i + 1).unwrap_or(0);
+                    let clean = redact_secrets(&String::from_utf8_lossy(&pending[..end]));
+                    pending.drain(..end);
+                    if pending.len() > 256 * 1024 {
+                        pending.clear();
+                        discard_token = true;
+                    }
                     if acc.len() < 256 * 1024 {
-                        acc.push_str(&clean);
+                        acc.extend_from_slice(&chunk[..n.min(256 * 1024 - acc.len())]);
                     }
                     if let Ok(mut guard) = log_file.lock() {
                         if let Some(ref mut f) = *guard {
@@ -2429,20 +2517,21 @@ fn spawn_stream_collector<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                             let _ = write!(f, "[{tag}] {clean}");
                         }
                     }
-                    let sec = now_sec() as u64;
-                    let prev = last_hb_sec.load(Ordering::Relaxed);
-                    if sec >= prev.saturating_add(5)
-                        && last_hb_sec
-                            .compare_exchange(prev, sec, Ordering::Relaxed, Ordering::Relaxed)
-                            .is_ok()
-                    {
-                        store.touch_run_activity(&run_id);
-                    }
+                    store.touch_run_activity(&run_id);
                 }
                 Err(_) => break,
             }
         }
-        acc
+        if !pending.is_empty() {
+            let clean = redact_secrets(&String::from_utf8_lossy(&pending));
+            if let Ok(mut guard) = log_file.lock() {
+                if let Some(f) = guard.as_mut() {
+                    use std::io::Write;
+                    let _ = write!(f, "[{tag}] {clean}");
+                }
+            }
+        }
+        redact_secrets(&String::from_utf8_lossy(&acc))
     })
 }
 
@@ -3715,6 +3804,7 @@ async fn post_run(
                         log_path: None,
                         pgid: None,
                         last_activity_at: Some(Utc::now().to_rfc3339()),
+                        execution_timeout_s: None,
                         worktree_status: None,
                     };
                     let _ = state.store.insert_run(&parent_run);
@@ -3732,6 +3822,7 @@ async fn post_run(
     let run = dispatch_run_async(
         state.clone(),
         DispatchOptions {
+            execution_timeout_s: body.execution_timeout_s,
             prompt: body.prompt,
             caller: body.caller,
             worker_id: body.worker,

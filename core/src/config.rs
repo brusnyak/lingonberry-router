@@ -76,7 +76,7 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub paid_keys_require_approval: bool,
     /// One-shot execution budget, clamped to 5..=3600 seconds at dispatch.
-    /// Total completion deadline adds 30 seconds; watchdog recovery adds 60.
+    /// CLI/MCP/HTTP may override per run; the same bound includes verification.
     #[serde(default = "default_cli_timeout_s")]
     pub cli_timeout_s: u64,
     /// Opt-in Overnight / Idle mode settings (free/local only unless budget > 0 & approved).

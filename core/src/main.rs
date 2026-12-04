@@ -166,6 +166,12 @@ enum Commands {
     },
     /// Dispatch one task through the router
     Run {
+        /// Submit to the configured loopback daemon, print run ID, and return immediately
+        #[arg(long)]
+        submit: bool,
+        /// Hard per-run wall-clock budget in seconds (clamped to 5..=3600)
+        #[arg(long)]
+        execution_timeout_s: Option<u64>,
         prompt: String,
         #[arg(long)]
         worker: Option<String>,
@@ -570,6 +576,8 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
         Commands::Run {
+            submit,
+            execution_timeout_s,
             prompt,
             worker,
             caller,
@@ -587,6 +595,29 @@ async fn main() -> Result<()> {
             profiles,
         } => {
             let cfg = load_config()?;
+            if submit {
+                // The daemon owns the runtime/process. Never spawn locally as a fallback.
+                anyhow::ensure!(reference_files.is_empty(), "--submit does not support --reference-file");
+                let cwd = std::fs::canonicalize(cwd.as_deref().unwrap_or("."))?;
+                let token = std::fs::read_to_string(api_token_path())?;
+                let response = shared_http_client()
+                    .post(format!("http://127.0.0.1:{}/api/run", cfg.port))
+                    .bearer_auth(token.trim())
+                    .timeout(std::time::Duration::from_secs(10))
+                    .json(&serde_json::json!({
+                        "prompt": prompt, "caller": caller, "worker": worker, "model": model,
+                        "worktree": worktree && !read_only, "live_api": live_api, "gate": gate,
+                        "approve": approve, "read_only": read_only, "spec_id": spec,
+                        "sandbox_tier": sandbox, "cwd": cwd, "fnox_profiles": profiles,
+                        "execution_timeout_s": execution_timeout_s, "auto_promote": false,
+                    })).send().await?.error_for_status()?;
+                let result: serde_json::Value = response.json().await?;
+                let run: lingonberry_core::types::Run = serde_json::from_value(result["run"].clone())?;
+                anyhow::ensure!(matches!(run.state, RunState::Running | RunState::Leased),
+                    "submission rejected: {}", run.error.as_deref().unwrap_or(run.state.as_str()));
+                println!("{}", run.id);
+                return Ok(());
+            }
             let store = SqliteStore::open_default()?;
             let cwd_path = cwd.as_deref().map(PathBuf::from);
             let scope = resolve_env_scope(cwd_path.as_deref(), &profiles, None, &[], &cfg, &store);
@@ -595,12 +626,13 @@ async fn main() -> Result<()> {
             } else {
                 scan_discovery()
             };
-            let wait_s = cfg.cli_timeout_s.clamp(5, 3600) + 60;
+            let wait_s = execution_timeout_s.unwrap_or(cfg.cli_timeout_s).clamp(5, 3600) + 5;
             let state = AppState::new(cfg, disc, store);
             let _ = build_router(state.clone());
             let run = dispatch_run_async(
                 state.clone(),
                 DispatchOptions {
+                    execution_timeout_s,
                     prompt,
                     caller,
                     worker_id: worker,

@@ -924,10 +924,15 @@ impl SqliteStore {
     }
 
     pub fn touch_run_activity(&self, id: &str) {
-        if let Some(mut run) = self.get_run(id) {
-            run.last_activity_at = Some(chrono::Utc::now().to_rfc3339());
-            let _ = self.insert_run(&run);
-        }
+        // Stream collectors must not overwrite a concurrent terminal transition
+        // with a stale read/modify/write of the entire Run payload.
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE runs SET last_activity_at = ?1,
+             payload_json = json_set(payload_json, '$.last_activity_at', ?1)
+             WHERE id = ?2 AND state IN ('running', 'leased')",
+            params![chrono::Utc::now().to_rfc3339(), id],
+        );
     }
 
     pub fn set_run_worktree_status(&self, id: &str, status: Option<String>, worktree_path: Option<String>) {
@@ -2283,6 +2288,7 @@ mod tests {
             log_path: None,
             pgid: None,
             last_activity_at: None,
+            execution_timeout_s: None,
             worktree_status: None,
         };
         store.insert_run(&run).unwrap();
