@@ -101,6 +101,7 @@ pub fn probe_sandbox_health() -> SandboxHealth {
 /// and scratch `/tmp`, while denying reads across SSH/cloud/Keychain/token directories.
 pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only: bool) -> String {
     let home_s = home.to_string_lossy().replace('"', "\\\"");
+    let pi_s = crate::discovery::pi_agent_dir(home).to_string_lossy().replace('"', "\\\"");
     let wt_s = worktree_path.to_string_lossy().replace('"', "\\\"");
     let worktree_rule = if worktree_path.is_absolute() && worktree_path.components().count() > 1 {
         format!("  (subpath \"{wt_s}\")")
@@ -113,8 +114,6 @@ pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only
 (deny file-write* (subpath "/"))
 (allow file-write*
 {worktree_rule}
-  (subpath "{home_s}/.pi/agent/sessions")
-  (subpath "{home_s}/.pi/agent")
   (subpath "/private/tmp")
   (subpath "/tmp")
   (subpath "/var/folders")
@@ -129,6 +128,8 @@ pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only
   (literal "{home_s}/.lingonberry/api.token")
   (literal "{home_s}/.lingonberry/secrets.env")
   (subpath "{home_s}/.lingonberry/secrets"))
+(deny file-write* (subpath "{home_s}/.pi/agent") (subpath "{pi_s}"))
+(allow file-write* (subpath "{pi_s}/sessions"))
 "#
     );
     if read_only {
@@ -287,6 +288,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn security_pi_writes_only_router_sessions() {
+        let home = Path::new("/Users/fixture");
+        let pi = crate::discovery::pi_agent_dir(home);
+        let p = build_macos_seatbelt_profile(home, Path::new("/workspace/fixture"), true);
+        assert!(!p.contains("(allow file-write* (subpath \"/Users/fixture/.pi/agent\"))"));
+        assert!(!p.contains(&format!("(allow file-write* (subpath \"{}\"))", pi.display())));
+        assert!(p.contains(&format!("(subpath \"{}\")", pi.join("sessions").display())));
+    }
+
+    #[test]
+    fn security_pi_config_denial_overrides_scratch() {
+        let home = Path::new("/Users/fixture");
+        let pi = crate::discovery::pi_agent_dir(home);
+        let p = build_macos_seatbelt_profile(home, Path::new("/workspace/fixture"), true);
+        // A custom router home can live in /tmp: scratch must not grant config writes.
+        let scratch = p.find("(subpath \"/tmp\")").unwrap();
+        let deny = p.find(&format!("(deny file-write* (subpath \"{}/.pi/agent\") (subpath \"{}\"))", home.display(), pi.display()));
+        assert!(deny.is_some(), "Pi config requires an explicit deny after scratch allowances");
+        let allow = p.rfind(&format!("(allow file-write* (subpath \"{}/sessions\"))", pi.display()));
+        assert!(allow.is_some(), "only sessions may override the Pi config deny");
+        assert!(scratch < deny.unwrap() && deny.unwrap() < allow.unwrap());
+    }
+
+    #[test]
     fn seatbelt_rejects_root_and_root_aliases_before_writing_profile() {
         for path in ["/", "/private/tmp/../..", "/./"] {
             for agent in ["pi", "codex"] {
@@ -317,7 +342,7 @@ mod tests {
     #[test]
     fn seatbelt_lets_pi_write_sessions_but_not_its_config() {
         let p = build_macos_seatbelt_profile(Path::new("/Users/u"), Path::new("/tmp/wt"), false);
-        assert!(p.contains("(subpath \"/Users/u/.pi/agent/sessions\")"));
+        assert!(p.contains(&format!("(subpath \"{}\")", crate::discovery::pi_agent_dir(Path::new("/Users/u")).join("sessions").display())));
         assert!(!p.contains("(subpath \"/Users/u/.pi\")"));
     }
 

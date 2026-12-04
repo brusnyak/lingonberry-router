@@ -844,7 +844,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         opts.phase == "overnight",
         opts.spec_id.is_some(),
         &sandbox_health,
-    );
+    ).and_then(|tier| validate_worker_sandbox(tier, effective_worktree, sandbox_health.docker_available));
     let selected_sandbox_label = match &selected_sandbox_res {
         Ok(t) => Some(t.as_str().to_string()),
         Err(_) => opts.sandbox_tier.clone(),
@@ -1768,10 +1768,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             c.args(&args);
                             c
                         }
-                    } else if selected_sandbox == SandboxTier::Docker
-                        && effective_worktree
-                        && which::which("docker").is_ok()
-                    {
+                    } else if selected_sandbox == SandboxTier::Docker {
                         let mut full_worker_cmd = vec![bin_path.to_string()];
                         full_worker_cmd.extend(args.clone());
                         let d_args = build_docker_sandbox_args(
@@ -1826,36 +1823,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         use std::os::unix::process::CommandExt;
                         cmd.as_std_mut().process_group(0);
                     }
+                    configure_worker_runtime_env(&mut cmd);
                     if use_pi_cli {
                         if let Some(home) = dirs::home_dir() {
                             cmd.env("PI_CODING_AGENT_DIR", crate::discovery::pi_agent_dir(&home));
                         }
-                    }
-                    cmd.env("PATH", sanitize_child_path());
-                    cmd.env("SHELL", "/bin/sh");
-                    for (k, v) in safe_worker_env_limits() {
-                        cmd.env(k, v);
-                    }
-                    // Strip the privileged owner token and provider secrets from child worker processes:
-                    cmd.env_remove("LINGONBERRY_API_TOKEN");
-                    for key in [
-                        "OPENAI_API_KEY",
-                        "ANTHROPIC_API_KEY",
-                        "GEMINI_API_KEY",
-                        "GOOGLE_API_KEY",
-                        "NVIDIA_API_KEY",
-                        "NIM_API_KEY",
-                        "DEEPSEEK_API_KEY",
-                        "GROQ_API_KEY",
-                        "OPENROUTER_API_KEY",
-                        "MISTRAL_API_KEY",
-                        "COHERE_API_KEY",
-                        "GITHUB_TOKEN",
-                        "GH_TOKEN",
-                        "AWS_ACCESS_KEY_ID",
-                        "AWS_SECRET_ACCESS_KEY",
-                    ] {
-                        cmd.env_remove(key);
                     }
                     // Inject strictly scoped worker proxy credentials pointing at Lingonberry's local loopback proxy:
                     cmd.env("LINGONBERRY_PROXY_TOKEN", &state.proxy_token);
@@ -2361,6 +2333,41 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     });
 
     run_clone
+}
+
+// Keep worker runtime setup separate from scoped run/proxy injections.
+fn configure_worker_runtime_env(cmd: &mut TokioCommand) {
+    cmd.env_clear();
+    // Runtime paths, locale and terminal settings only; credentials are scoped per run.
+    for key in [
+        "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
+        "LC_TIME", "LC_NUMERIC", "LC_COLLATE", "LC_MONETARY", "TZ",
+        "TMPDIR", "TMP", "TEMP", "TERM", "COLORTERM", "NO_COLOR",
+        "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR", "CODEX_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("PATH", sanitize_child_path());
+    cmd.env("SHELL", "/bin/sh");
+    for (k, v) in safe_worker_env_limits() {
+        cmd.env(k, v);
+    }
+}
+
+fn validate_worker_sandbox(tier: SandboxTier, worktree: bool, docker: bool) -> Result<SandboxTier, String> {
+    if tier == SandboxTier::Docker && (!worktree || !docker) {
+        return Err("Docker sandbox requires a worktree and an available Docker daemon; nothing was run".into());
+    }
+    Ok(tier)
+}
+
+fn loopback_listen_addr(addr: &str) -> anyhow::Result<std::net::SocketAddr> {
+    let addr: std::net::SocketAddr = addr.parse()?;
+    anyhow::ensure!(addr.ip().is_loopback(), "listener address must be loopback");
+    Ok(addr)
 }
 
 fn sanitize_child_path() -> String {
@@ -6108,6 +6115,7 @@ async fn post_v1_chat_completions(
 }
 
 pub async fn serve(addr: &str) -> anyhow::Result<()> {
+    let addr = loopback_listen_addr(addr)?;
     let cfg = load_config()?;
     let _ = ensure_mini_harness();
     let disc = scan_discovery();
@@ -6252,6 +6260,91 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn security_worker_environment_is_allowlisted() {
+        if std::env::var_os("LB_ENV_FIXTURE").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::tests::security_worker_environment_is_allowlisted"])
+                .env("LB_ENV_FIXTURE", "1")
+                .env("NIM_1", "dummy-nim-fixture")
+                .env("UNRELATED_APP_SECRET", "dummy-unrelated-fixture")
+                .env("LANG", "C").env("TMPDIR", "/tmp")
+                .env("CODEX_HOME", "/tmp/codex-fixture")
+                .status().unwrap();
+            assert!(status.success(), "isolated environment regression failed");
+            return;
+        }
+        for agent in ["pi", "codex"] {
+            let mut cmd = TokioCommand::new("/bin/sh");
+            configure_worker_runtime_env(&mut cmd);
+            cmd.env("OPENAI_API_KEY", "scoped-fixture");
+            if agent == "pi" { cmd.env("PI_CODING_AGENT_DIR", "/tmp/pi-fixture"); }
+            // Return booleans via exit status; never dump the environment.
+            cmd.args(["-c", "test -z \"${NIM_1+x}\" && test -z \"${UNRELATED_APP_SECRET+x}\" && test -n \"$HOME\" && test -n \"$PATH\" && test \"$LANG\" = C && test \"$TMPDIR\" = /tmp && test \"$OPENAI_API_KEY\" = scoped-fixture"]);
+            let status = cmd.as_std_mut().status().unwrap();
+            assert!(status.success(), "worker runtime must exclude parent secrets");
+            if agent == "codex" {
+                let envs: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().collect();
+                assert_eq!(envs.get(std::ffi::OsStr::new("CODEX_HOME")).copied().flatten(), Some(std::ffi::OsStr::new("/tmp/codex-fixture")));
+            }
+        }
+    }
+
+    #[test]
+    fn security_docker_rejects_missing_prerequisites() {
+        assert!(validate_worker_sandbox(SandboxTier::Docker, false, true).is_err());
+        assert!(validate_worker_sandbox(SandboxTier::Docker, true, false).is_err());
+        assert_eq!(validate_worker_sandbox(SandboxTier::Docker, true, true).unwrap(), SandboxTier::Docker);
+        assert!(validate_worker_sandbox(SandboxTier::Seatbelt, false, false).is_ok());
+    }
+
+    #[test]
+    fn security_listener_rejects_non_loopback() {
+        for addr in ["0.0.0.0:8799", "[::]:8799", "192.0.2.1:8799", "[::ffff:192.0.2.1]:8799"] {
+            assert!(loopback_listen_addr(addr).is_err(), "non-loopback must be rejected");
+        }
+        for addr in ["127.0.0.1:8799", "127.0.0.2:0", "[::1]:8799"] {
+            assert!(loopback_listen_addr(addr).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn security_file_tokens_redacted_from_stream_and_log() {
+        if std::env::var_os("LB_TOKEN_FIXTURE").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            for (file, value) in [("api.token", "owner-file-fixture-123456"), ("proxy.token", "px_file_fixture_123456")] {
+                std::fs::write(home.path().join(file), value).unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::tests::security_file_tokens_redacted_from_stream_and_log"])
+                .env("LB_TOKEN_FIXTURE", "1").env("LINGONBERRY_HOME", home.path())
+                .env_remove("LINGONBERRY_API_TOKEN").env_remove("LINGONBERRY_PROXY_TOKEN")
+                .status().unwrap();
+            assert!(status.success(), "isolated token regression failed");
+            return;
+        }
+        let owner = ensure_api_token().unwrap();
+        let proxy = ensure_proxy_token().unwrap();
+        // Reload after rotation; both in-flight and replacement credentials must be hidden.
+        std::fs::write(crate::config::proxy_token_path(), "px_rotated_fixture_123456").unwrap();
+        let rotated = ensure_proxy_token().unwrap();
+        let log = tempfile::tempfile().unwrap();
+        let log_reader = log.try_clone().unwrap();
+        let output = spawn_stream_collector(Some(std::io::Cursor::new(format!("{owner} {proxy} {rotated}\n").into_bytes())), "stdout",
+            Arc::new(Mutex::new(Some(log))), SqliteStore::open_in_memory().unwrap(), "fixture".into()).await.unwrap();
+        use std::io::{Read, Seek};
+        let mut reader = log_reader;
+        reader.rewind().unwrap();
+        let mut logged = String::new();
+        reader.read_to_string(&mut logged).unwrap();
+        for text in [&output, &logged] {
+            for token in [&owner, &proxy, &rotated] {
+                assert!(!text.contains(token), "file-backed token leaked");
+            }
+            assert!(text.contains("[REDACTED:"));
+        }
+    }
 
     fn test_state() -> AppState {
         let store = SqliteStore::open_in_memory().unwrap();

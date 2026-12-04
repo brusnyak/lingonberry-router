@@ -311,8 +311,25 @@ fn redact_env_text(out: &mut String, content: &str) {
     }
 }
 
+// Retain rotated tokens too: in-flight workers can still emit an earlier credential.
+static ROUTER_TOKENS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn register_router_token(token: &str) {
+    if token.is_empty() { return; }
+    let mut tokens = ROUTER_TOKENS.lock().unwrap();
+    if !tokens.iter().any(|known| known == token) {
+        tokens.push(token.to_string());
+    }
+}
+
 pub fn redact_secrets(text: &str) -> String {
     let mut out = text.to_string();
+    // Longest first avoids leaking a suffix when tokens share a prefix.
+    let mut tokens = ROUTER_TOKENS.lock().unwrap().clone();
+    tokens.sort_by_key(|token| std::cmp::Reverse(token.len()));
+    for token in tokens {
+        out = out.replace(&token, "[REDACTED:router_token]");
+    }
     for (k, v) in std::env::vars() {
         if v.len() >= 8 && looks_secret(&k) && out.contains(&v) {
             out = out.replace(&v, &format!("[REDACTED:{k}]"));
@@ -803,7 +820,7 @@ pub fn pi_agent_dir(home: &Path) -> PathBuf {
 /// Configure pi with the loopback proxy token, never raw provider keys.
 pub fn configure_pi_rust(home: &Path, disc: &DiscoveryData) -> Result<(), Box<dyn std::error::Error>> {
     let pi_agent_dir = pi_agent_dir(home);
-    std::fs::create_dir_all(&pi_agent_dir)?;
+    std::fs::create_dir_all(pi_agent_dir.join("sessions"))?;
 
     let cfg = load_config().unwrap_or_default();
     let local_token = ensure_proxy_token()?;

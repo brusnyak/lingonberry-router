@@ -253,6 +253,12 @@ pub fn proxy_token_path() -> PathBuf {
 /// Ensures an owner-only (`0600`) loopback bearer token exists in `~/.lingonberry/api.token`
 /// (or `$LINGONBERRY_API_TOKEN` when overridden in controlled tests).
 pub fn ensure_api_token() -> Result<String> {
+    let token = load_api_token()?;
+    crate::discovery::register_router_token(&token);
+    Ok(token)
+}
+
+fn load_api_token() -> Result<String> {
     if let Ok(env_tok) = std::env::var("LINGONBERRY_API_TOKEN") {
         let t = env_tok.trim();
         if !t.is_empty() {
@@ -286,6 +292,12 @@ pub fn ensure_api_token() -> Result<String> {
 /// Child worker processes (such as Pi or subagents) receive this token rather than the owner's `api.token`.
 /// The server restricts this proxy token strictly to `/v1/*` proxy calls and rejects admin/dispatch endpoints.
 pub fn ensure_proxy_token() -> Result<String> {
+    let token = load_proxy_token()?;
+    crate::discovery::register_router_token(&token);
+    Ok(token)
+}
+
+fn load_proxy_token() -> Result<String> {
     if let Ok(env_tok) = std::env::var("LINGONBERRY_PROXY_TOKEN") {
         let t = env_tok.trim();
         if !t.is_empty() {
