@@ -915,7 +915,7 @@ pub fn route_prompt_with_context_mode(
         false,
         complexity_tier,
     );
-    let mut steering_hints: Vec<String> = prompt_tokens.iter().cloned().collect();
+    let mut steering_hints: Vec<String> = word_tokens(prompt).into_iter().collect();
     steering_hints.push(cooked.task_class.clone());
     let steering_rules = crate::spec_engine::load_matching_steering(
         cwd.unwrap_or_else(|| std::path::Path::new(".")),

@@ -46,7 +46,7 @@ fn build_test_state(mut skill_vault_paths: Vec<String>) -> AppState {
     keys.insert("nim".into(), vec!["NIM_1".into(), "NIM_2".into()]);
 
     let disc = DiscoveryData {
-        agents: vec![],
+        agents: vec![lingonberry_core::types::Agent { id: "pi".into(), path: Some("/usr/bin/true".into()) }],
         keys,
         providers: BTreeMap::new(),
         library_dirs: vec![],
@@ -58,7 +58,7 @@ fn build_test_state(mut skill_vault_paths: Vec<String>) -> AppState {
     };
 
     let store = SqliteStore::open_in_memory().expect("in-memory sqlite");
-    AppState::new(cfg, disc, store)
+    AppState::new(with_stub_proxy(cfg), disc, store)
 }
 
 async fn response_json(resp: axum::response::Response) -> Value {
@@ -608,7 +608,7 @@ async fn mcp_fanout_honors_explicit_worker_model_and_rejects_incompatible_model(
     keys.insert("nim".into(), vec!["NIM_1".into(), "NIM_2".into()]);
     keys.insert("groq".into(), vec!["GROQ_API_KEY".into()]);
     let disc = DiscoveryData {
-        agents: vec![],
+        agents: vec![lingonberry_core::types::Agent { id: "pi".into(), path: Some("/usr/bin/true".into()) }],
         keys,
         providers: BTreeMap::new(),
         library_dirs: vec![],
@@ -618,7 +618,7 @@ async fn mcp_fanout_honors_explicit_worker_model_and_rejects_incompatible_model(
         stores: vec![],
         keychain_slots: vec![],
     };
-    let state = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+    let state = AppState::new(with_stub_proxy(Config::default()), disc, SqliteStore::open_in_memory().unwrap());
 
     // 1. Explicit worker=pi:nim + model + read_only=true is honored across all branches and reports unverified without gate
     let ok_resp = handle_mcp_request(
@@ -840,3 +840,11 @@ async fn http_proxy_unknown_model_and_run_observability_and_doctor_worker_health
 }
 
 
+
+/// Stands in for the local proxy so tests do not depend on a running daemon.
+fn with_stub_proxy(mut cfg: Config) -> Config {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.port = listener.local_addr().unwrap().port();
+    std::mem::forget(listener);
+    cfg
+}
