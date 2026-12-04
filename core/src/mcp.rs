@@ -888,7 +888,7 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert("nim".into(), vec!["NIM_1".into(), "NIM_2".into()]);
         let disc = DiscoveryData {
-            agents: vec![],
+            agents: vec![crate::types::Agent { id: "pi".into(), path: Some("/usr/bin/true".into()) }],
             keys,
             providers: BTreeMap::new(),
             library_dirs: vec![],
@@ -1064,7 +1064,7 @@ mod tests {
         keys.insert("nim".into(), vec!["NIM_1".into()]);
         keys.insert("groq".into(), vec!["GROQ_API_KEY".into()]);
         let disc = DiscoveryData {
-            agents: vec![],
+            agents: vec![crate::types::Agent { id: "pi".into(), path: Some("/usr/bin/true".into()) }],
             keys,
             providers: BTreeMap::new(),
             library_dirs: vec![],

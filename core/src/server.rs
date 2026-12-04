@@ -23,7 +23,7 @@ use crate::cron::{is_os_pid_alive, kill_os_pid};
 use crate::discovery::{
     configure_pi_rust, known_provider, probe_provider_models, provider_models,
     provider_supports_model, recommended_pi_install_cmd, redact_secrets, resolve_key_value,
-    scan_discovery, scan_discovery_with_scope,
+    resolve_key_value_with_scope, scan_discovery, scan_discovery_with_scope,
 };
 use crate::env_scope::{check_workspace_trust, resolve_env_scope, trust_workspace_dir};
 use crate::events::log_event;
@@ -2975,7 +2975,7 @@ async fn get_run_log(
         .as_ref()
         .map(|wt| wt.changed_files())
         .unwrap_or_default();
-    let diff = wt_handle.as_ref().and_then(|wt| wt.diff_patch(32_768));
+    let diff = wt_handle.as_ref().map(|wt| wt.diff_patch(32_768));
     Json(serde_json::json!({
         "ok": true,
         "id": run.id,

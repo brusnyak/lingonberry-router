@@ -262,12 +262,12 @@ mod tests {
 
     #[test]
     fn probes_orchestrator_and_fast_executor_pairs() {
-        let pro = probe_model_capabilities(Some("gemini-2.5-pro"), "google", "pi");
-        assert!(pro.contains(&"orchestrator".to_string()));
-        assert!(pro.contains(&"reasoning".to_string()));
-        assert!(pro.contains(&"vision".to_string()));
+        let neon = probe_model_capabilities(Some("gemini-4-neon"), "google", "pi");
+        assert!(neon.contains(&"orchestrator".to_string()));
+        assert!(neon.contains(&"reasoning".to_string()));
+        assert!(neon.contains(&"vision".to_string()));
 
-        let ds = probe_model_capabilities(Some("deepseek-chat"), "deepseek", "pi");
+        let ds = probe_model_capabilities(Some("deepseek-v4-flash"), "deepseek", "pi");
         assert!(ds.contains(&"fast".to_string()));
         assert!(ds.contains(&"cheap".to_string()));
         assert!(ds.contains(&"coding".to_string()));

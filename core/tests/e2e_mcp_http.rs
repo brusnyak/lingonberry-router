@@ -46,7 +46,7 @@ fn build_test_state(mut skill_vault_paths: Vec<String>) -> AppState {
     keys.insert("nim".into(), vec!["NIM_1".into(), "NIM_2".into()]);
 
     let disc = DiscoveryData {
-        agents: vec![],
+        agents: vec![lingonberry_core::types::Agent { id: "pi".into(), path: Some("/usr/bin/true".into()) }],
         keys,
         providers: BTreeMap::new(),
         library_dirs: vec![],
@@ -608,7 +608,7 @@ async fn mcp_fanout_honors_explicit_worker_model_and_rejects_incompatible_model(
     keys.insert("nim".into(), vec!["NIM_1".into(), "NIM_2".into()]);
     keys.insert("groq".into(), vec!["GROQ_API_KEY".into()]);
     let disc = DiscoveryData {
-        agents: vec![],
+        agents: vec![lingonberry_core::types::Agent { id: "pi".into(), path: Some("/usr/bin/true".into()) }],
         keys,
         providers: BTreeMap::new(),
         library_dirs: vec![],

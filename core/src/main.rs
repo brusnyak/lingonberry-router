@@ -11,12 +11,13 @@ use lingonberry_core::check::{
 };
 use lingonberry_core::chopper::run_chop_eval;
 use lingonberry_core::config::{
-    api_token_path, ensure_api_token, ensure_proxy_token, load_config, redact_secrets, save_config,
+    api_token_path, ensure_api_token, ensure_proxy_token, load_config, save_config,
     validate_config, write_default_config,
 };
 use lingonberry_core::cron::kill_os_pid;
 use lingonberry_core::discovery::{
-    configure_pi_rust, recommended_pi_install_cmd, resolve_key_value_with_scope, scan_discovery,
+    configure_pi_rust, recommended_pi_install_cmd, redact_secrets, resolve_key_value_with_scope,
+    scan_discovery,
     scan_discovery_with_scope,
 };
 use lingonberry_core::env_scope::{check_workspace_trust, resolve_env_scope, trust_workspace_dir};
