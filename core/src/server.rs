@@ -6114,6 +6114,41 @@ async fn post_v1_chat_completions(
         .into_response()
 }
 
+/// Reparented to init and started with the run: the second test guards against a reused pid.
+fn is_orphaned_child(os_pid: u32, run_created_at: &str) -> bool {
+    use sysinfo::{Pid, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(os_pid);
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    let Ok(created) = chrono::DateTime::parse_from_rfc3339(run_created_at) else {
+        return false;
+    };
+    sys.process(pid).is_some_and(|p| {
+        let after = p.start_time() as i64 - created.timestamp();
+        p.parent().is_some_and(|pp| pp.as_u32() == 1) && (-5..=600).contains(&after)
+    })
+}
+
+/// Ends runs left over from a dead core. A worker that outlived it has lost its output pipe
+/// and can never report, so it is terminated; a worker whose parent is still alive is left alone.
+async fn reconcile_orphaned_runs(store: &SqliteStore) {
+    for run in store.list_runs() {
+        if run.state != RunState::Running && run.state != RunState::Leased {
+            continue;
+        }
+        let reason = match run.os_pid.filter(|&p| is_os_pid_alive(p)) {
+            None => "orphaned: previous core exited and no live worker process remains",
+            Some(pid) if is_orphaned_child(pid, &run.created_at) => {
+                kill_process_group_or_pid(run.pgid, Some(pid)).await;
+                "orphaned: previous core exited; its worker could no longer report and was terminated"
+            }
+            Some(_) => continue,
+        };
+        store.finish_run_with_gate(&run.id, RunState::Failed, None, Some(false), Some("not_run"),
+            Some(reason.to_string()), None, None, None);
+    }
+}
+
 pub async fn serve(addr: &str) -> anyhow::Result<()> {
     let addr = loopback_listen_addr(addr)?;
     let cfg = load_config()?;
@@ -6125,28 +6160,7 @@ pub async fn serve(addr: &str) -> anyhow::Result<()> {
     let store = SqliteStore::open_default()?;
     let state = AppState::new(cfg, disc, store);
 
-    // Reconcile orphaned runs ONLY when no recorded child OS PID is still alive.
-    for run in state.store.list_runs() {
-        if run.state == RunState::Running || run.state == RunState::Leased {
-            let alive = run.os_pid.map(is_os_pid_alive).unwrap_or(false);
-            if !alive {
-                state.store.finish_run_with_gate(
-                    &run.id,
-                    RunState::Failed,
-                    None,
-                    Some(false),
-                    Some("not_run"),
-                    Some(
-                        "orphaned: previous core exited and no live worker process remains"
-                            .to_string(),
-                    ),
-                    None,
-                    None,
-                    None,
-                );
-            }
-        }
-    }
+    reconcile_orphaned_runs(&state.store).await;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     *state.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
@@ -6574,6 +6588,37 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "path {path}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_reaps_orphaned_worker_but_leaves_supervised_one() {
+        let st = test_state();
+        // The shell exits at once, so its sleep is reparented to init: an orphan of a dead core.
+        let out = std::process::Command::new("sh")
+            .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"])
+            .output()
+            .unwrap();
+        let orphan: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let mut supervised = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        for (id, pid) in [("orph", orphan), ("kept", supervised.id())] {
+            let run: Run = serde_json::from_value(serde_json::json!({
+                "id": id, "os_pid": pid, "pgid": pid, "worker": "pi:nim", "prompt": "p",
+                "state": "running", "created_at": chrono::Utc::now().to_rfc3339(), "steps": []
+            }))
+            .unwrap();
+            st.store.insert_run(&run).unwrap();
+        }
+        reconcile_orphaned_runs(&st.store).await;
+        let state_of = |id: &str| st.store.get_run(id).unwrap().state;
+        let (orph, kept) = (state_of("orph"), state_of("kept"));
+        let orphan_alive = is_os_pid_alive(orphan);
+        let _ = supervised.kill();
+        let _ = supervised.wait();
+        let _ = kill_os_pid(orphan);
+        assert_eq!(orph, RunState::Failed, "orphan run must reach a terminal state");
+        assert!(!orphan_alive, "orphan worker must be terminated");
+        assert_eq!(kept, RunState::Running, "a run with a live parent is not ours to end");
     }
 
     #[cfg(unix)]
