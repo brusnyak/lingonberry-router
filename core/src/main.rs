@@ -182,6 +182,9 @@ enum Commands {
         /// Enforce read-only / non-mutating intent
         #[arg(long)]
         read_only: bool,
+        /// Attach UTF-8 reference data (repeatable; max 8 files / 64 KiB encoded total). Requires enforced sandbox.
+        #[arg(long = "reference-file", requires = "read_only")]
+        reference_files: Vec<PathBuf>,
         /// Optional approved Kiro Spec ID locking overnight / scoped execution
         #[arg(long)]
         spec: Option<String>,
@@ -502,6 +505,7 @@ async fn main() -> Result<()> {
             gate,
             approve,
             read_only,
+            reference_files,
             spec,
             sandbox,
             model,
@@ -517,6 +521,7 @@ async fn main() -> Result<()> {
             } else {
                 scan_discovery()
             };
+            let wait_s = cfg.cli_timeout_s.clamp(5, 3600) + 60;
             let state = AppState::new(cfg, disc, store);
             let _ = build_router(state.clone());
             let run = dispatch_run_async(
@@ -535,6 +540,7 @@ async fn main() -> Result<()> {
                     allow_paid: approve,
                     gate_cmd: gate,
                     read_only,
+                    reference_files,
                     path_globs: None,
                     sandbox_tier: sandbox,
                     spec_id: spec,
@@ -544,7 +550,7 @@ async fn main() -> Result<()> {
                     ..Default::default()
                 },
             );
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(900);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_s);
             while state
                 .store
                 .get_run(&run.id)
@@ -1118,3 +1124,23 @@ async fn ensure_daemon_running_for_mcp(cfg: &lingonberry_core::config::Config) -
     false
 }
 
+
+#[cfg(test)]
+mod reference_cli_tests {
+    use super::*;
+
+    #[test]
+    fn reference_flag_requires_read_only_and_is_repeatable() {
+        assert!(Cli::try_parse_from(["lb", "run", "summarize", "--reference-file", "ref.txt"]).is_err());
+        let cli = Cli::try_parse_from(["lb", "run", "summarize", "--read-only",
+            "--reference-file", "a.txt", "--reference-file", "b.txt"]).unwrap();
+        match cli.command {
+            Commands::Run { prompt, read_only, reference_files, .. } => {
+                assert_eq!(prompt, "summarize");
+                assert!(read_only);
+                assert_eq!(reference_files, vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]);
+            }
+            _ => panic!("expected run"),
+        }
+    }
+}

@@ -75,7 +75,8 @@ pub struct Config {
     /// Require explicit `--approve` / owner approval before spending metered/paid keys.
     #[serde(default = "default_true")]
     pub paid_keys_require_approval: bool,
-    /// Hard wall-clock timeout for local CLI worker subprocesses.
+    /// One-shot execution budget, clamped to 5..=3600 seconds at dispatch.
+    /// Total completion deadline adds 30 seconds; watchdog recovery adds 60.
     #[serde(default = "default_cli_timeout_s")]
     pub cli_timeout_s: u64,
     /// Opt-in Overnight / Idle mode settings (free/local only unless budget > 0 & approved).
@@ -127,7 +128,7 @@ pub struct Config {
     /// Automatically apply verified low-risk steering patches when enabled.
     #[serde(default)]
     pub hermes_auto_apply_passed: bool,
-    /// Seconds without progress or dead PID before marking a run stalled and pivoting mode.
+    /// Watchdog recovery floor; one-shot runs also receive cli_timeout_s plus completion grace.
     #[serde(default = "default_stall_timeout_s")]
     pub stall_timeout_s: u64,
     /// Auto-promote complex/critical prompts with disjoint targets into multi-branch DAGs.

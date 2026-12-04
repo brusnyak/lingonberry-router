@@ -102,12 +102,17 @@ pub fn probe_sandbox_health() -> SandboxHealth {
 pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only: bool) -> String {
     let home_s = home.to_string_lossy().replace('"', "\\\"");
     let wt_s = worktree_path.to_string_lossy().replace('"', "\\\"");
+    let worktree_rule = if worktree_path.is_absolute() && worktree_path.components().count() > 1 {
+        format!("  (subpath \"{wt_s}\")")
+    } else {
+        String::new()
+    };
     let mut profile = format!(
         r#"(version 1)
 (allow default)
 (deny file-write* (subpath "/"))
 (allow file-write*
-  (subpath "{wt_s}")
+{worktree_rule}
   (subpath "{home_s}/.pi/agent/sessions")
   (subpath "{home_s}/.pi/agent")
   (subpath "/private/tmp")
@@ -144,10 +149,14 @@ fn codex_state_rules(home: &Path) -> String {
 }
 
 pub fn write_seatbelt_profile(agent: &str, run_id: &str, home: &Path, worktree_path: &Path, read_only: bool) -> Option<(PathBuf, String)> {
+    // Fail closed on root (including aliases), missing paths, and non-directories.
+    // A worktree write exception for / would permit writes across the filesystem.
+    let resolved = worktree_path.canonicalize().ok()?;
+    if resolved.parent().is_none() || !resolved.is_dir() {
+        return None;
+    }
     let dir = lingonberry_home().join("sandboxes");
     fs::create_dir_all(&dir).ok()?;
-    // Seatbelt matches resolved paths; /var and /tmp are symlinks on macOS.
-    let resolved = worktree_path.canonicalize().unwrap_or_else(|_| worktree_path.to_path_buf());
     let mut sbpl = build_macos_seatbelt_profile(home, &resolved, read_only);
     if agent == "codex" {
         sbpl.push_str(&codex_state_rules(home));
@@ -276,6 +285,20 @@ pub fn select_sandbox_tier(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seatbelt_rejects_root_and_root_aliases_before_writing_profile() {
+        for path in ["/", "/private/tmp/../..", "/./"] {
+            for agent in ["pi", "codex"] {
+                for read_only in [false, true] {
+                    assert!(write_seatbelt_profile(agent, "root-test", Path::new("/Users/u"), Path::new(path), read_only).is_none());
+                }
+            }
+        }
+        let profile = build_macos_seatbelt_profile(Path::new("/Users/u"), Path::new("/"), false);
+        assert!(!profile.contains("  (subpath \"/\")"));
+        assert!(profile.contains("(deny file-write* (subpath \"/\"))"));
+    }
 
     #[test]
     fn seatbelt_profile_denies_secrets_and_confines_writes() {

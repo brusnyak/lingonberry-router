@@ -158,6 +158,7 @@ pub struct DispatchOptions {
     pub allow_paid: bool,
     pub gate_cmd: Option<String>,
     pub read_only: bool,
+    pub reference_files: Vec<PathBuf>,
     pub path_globs: Option<Vec<String>>,
     pub sandbox_tier: Option<String>,
     pub spec_id: Option<String>,
@@ -897,6 +898,16 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         }
     };
 
+    let reference_data = match crate::agents::reference_data(&opts.reference_files, opts.read_only) {
+        Ok(data) if data.is_empty() || matches!(selected_sandbox, SandboxTier::Seatbelt | SandboxTier::Bubblewrap) => data,
+        result => {
+            let reason = result.err().map(|e| e.to_string()).unwrap_or_else(||
+                "reference files require an enforced Seatbelt or Bubblewrap read-only sandbox".into());
+            return make_rejected_run("reference_guard".into(), None, None, RunState::Blocked,
+                "Reference files rejected".into(), reason);
+        }
+    };
+
     let mut spec_allowed_globs = opts.path_globs.clone().unwrap_or_default();
     if let Some(ref sid) = opts.spec_id {
         match state.store.get_spec(sid) {
@@ -1253,7 +1264,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     state.active_cancels.lock().unwrap().insert(pid, cancel_tx);
 
     let run_clone = run.clone();
-    let cli_timeout_s = cfg.cli_timeout_s.max(5);
+    let cli_timeout_s = cfg.cli_timeout_s.clamp(5, 3600);
     let server_port = cfg.port;
     let simulate_fault = opts.simulate_fault.clone();
     let read_only = opts.read_only;
@@ -1523,8 +1534,9 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         }
                         state.store.clear_run_key(&run_id);
                     }
+                    let worker_prompt = format!("{}{}", cooked.cooked_prompt, reference_data);
                     let args: Vec<String> = match worker.agent.as_str() {
-                        "claude" => vec!["-p".into(), cooked.cooked_prompt.clone()],
+                        "claude" => vec!["-p".into(), worker_prompt.clone()],
                         "codex" => {
                             let mut a = vec![
                                 "exec".into(),
@@ -1538,11 +1550,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                 a.push("--sandbox".into());
                                 a.push("read-only".into());
                             }
-                            a.push(cooked.cooked_prompt.clone());
+                            a.push(worker_prompt.clone());
                             a
                         }
-                        "opencode" => vec!["run".into(), cooked.cooked_prompt.clone()],
-                        "omp" => vec!["-p".into(), cooked.cooked_prompt.clone()],
+                        "opencode" => vec!["run".into(), worker_prompt.clone()],
+                        "omp" => vec!["-p".into(), worker_prompt.clone()],
                         "pi" => {
                             let provider = if worker.provider.is_empty() {
                                 "nim".to_string()
@@ -1560,10 +1572,10 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                 model,
                             ];
                             a.extend(lean_pi_args(&provider, read_only));
-                            a.push(cooked.cooked_prompt.clone());
+                            a.push(worker_prompt.clone());
                             a
                         }
-                        _ => vec![cooked.cooked_prompt.clone()],
+                        _ => vec![worker_prompt.clone()],
                     };
 
                     if use_pi_cli && !read_only {
@@ -1582,9 +1594,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             c.arg("-f").arg(sb_path).arg(bin_path).args(&args);
                             c
                         } else {
-                            let mut c = TokioCommand::new(bin_path);
-                            c.args(&args);
-                            c
+                            state.store.finish_run_with_gate(&run_id, RunState::Blocked,
+                                Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
+                                Some("Seatbelt profile unavailable or unsafe work directory; nothing was run".into()),
+                                None, None, None);
+                            return;
                         }
                     } else if selected_sandbox == SandboxTier::Bubblewrap
                         && which::which("bwrap").is_ok()
@@ -1826,6 +1840,14 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 }
             }
 
+            if !reference_data.is_empty() {
+                state.store.finish_run_with_gate(&run_id, RunState::Blocked,
+                    Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
+                    Some("reference files require a sandboxed local worker; nothing was run".into()),
+                    None, None, None);
+                return;
+            }
+
             // 2. Direct provider-API path (used when live_api is on and pi-rust CLI is absent
             //    or standalone CLI runs without a local proxy server). Never falls back to simulated!
             if live_api {
@@ -2042,6 +2064,15 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             _ = work => {
                 state.active_cancels.lock().unwrap().remove(&pid);
                 state.active_os_pids.lock().unwrap().remove(&pid);
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(cli_timeout_s + 30)) => {
+                if let Some(os_pid) = state.active_os_pids.lock().unwrap().remove(&pid) {
+                    let _ = kill_os_pid(os_pid);
+                }
+                state.active_cancels.lock().unwrap().remove(&pid);
+                state.store.finish_run_with_gate(&run_id, RunState::Failed,
+                    Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
+                    Some(format!("one-shot deadline exceeded {}s", cli_timeout_s + 30)), None, None, None);
             }
             _ = &mut cancel_rx => {
                 if let Some(os_pid) = state.active_os_pids.lock().unwrap().remove(&pid) {
@@ -5414,6 +5445,44 @@ mod tests {
             keychain_slots: vec![],
         };
         AppState::new(Config::default(), disc, store)
+    }
+
+    #[tokio::test]
+    async fn reference_files_fail_closed_for_write_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("data.txt");
+        std::fs::write(&file, "drop table users").unwrap();
+        let run = dispatch_run_async(test_state(), DispatchOptions {
+            prompt: "Summarize attached text".into(),
+            reference_files: vec![file],
+            read_only: false,
+            ..Default::default()
+        });
+        assert_eq!(run.state, RunState::Blocked);
+        assert!(run.error.as_deref().unwrap().contains("require --read-only"));
+    }
+
+    #[tokio::test]
+    async fn reference_data_never_bypasses_destructive_instruction_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("data.txt");
+        std::fs::write(&file, "ordinary reference text").unwrap();
+        let state = test_state();
+        state.discovery.lock().unwrap().agents.push(crate::types::Agent {
+            id: "codex".into(), path: Some("/usr/bin/true".into()),
+        });
+        // Recreate registry from discovery, without executing any worker.
+        let discovery = state.discovery.lock().unwrap().clone();
+        let state = AppState::new(Config::default(), discovery, SqliteStore::open_in_memory().unwrap());
+        let run = dispatch_run_async(state, DispatchOptions {
+            prompt: "delete all files".into(),
+            worker_id: Some("codex".into()),
+            reference_files: vec![file],
+            read_only: true,
+            ..Default::default()
+        });
+        assert_eq!(run.state, RunState::Blocked);
+        assert!(run.error.as_deref().unwrap().contains("destructive prompt requires owner approval"));
     }
 
     #[tokio::test]
