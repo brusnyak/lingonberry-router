@@ -328,3 +328,154 @@ async fn async_submission() {
     assert_eq!(final_run.output.as_deref().unwrap().trim(), "survived client exit");
     assert_eq!(serde_json::to_value(final_run).unwrap()["execution_timeout_s"], 20);
 }
+
+
+// These CLI tests keep environment changes in child processes: no real HOME,
+// provider keys, default port, or global pi configuration is used.
+fn reliability_cli(dir: &Path, router_home: &Path, subcommand: &str, pi: bool) -> Command {
+    let home = dir.join("owner-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(router_home).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert_ne!(port, 8799);
+    let mut cfg = Config::default();
+    cfg.port = port;
+    cfg.cli_timeout_s = 1;
+    cfg.user_asset_roots.clear();
+    cfg.skill_vault_paths.clear();
+    fs::write(router_home.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lingonberry-core"));
+    cmd.env_clear().env("HOME", home).env("LINGONBERRY_HOME", router_home)
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("GIT_CONFIG_NOSYSTEM", "1").current_dir(dir)
+        .args([subcommand, "write result", "--worker", if pi { "pi:nim" } else { "codex" },
+            "--gate", "true"]);
+    if pi { cmd.env("NIM_1", "test-only-not-a-real-key"); }
+    cmd
+}
+
+fn pi_stub(dir: &Path) {
+    let path = dir.join("pi");
+    fs::write(&path, "#!/bin/sh\nprintf 'stub was called\\n' > pi-called\nprintf '<write_file>narrated</write_file>\\n'\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn pi_without_daemon() {
+    for subcommand in ["run", "fanout"] {
+        let dir = tempdir().unwrap();
+        pi_stub(dir.path());
+        let router = dir.path().join("router");
+        let mut cmd = reliability_cli(dir.path(), &router, subcommand, true);
+        // Prevent even the buggy API fallback from contacting a real provider.
+        fs::write(router.join("keychain-slots.json"), serde_json::to_vec(&json!([{
+            "slot":"NIM_1", "provider":"nim", "label":"test", "cost_tier":"free_tier",
+            "rpm_limit":null, "base_url":"http://127.0.0.1:0/v1", "model":null
+        }])).unwrap()).unwrap();
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success(), "{subcommand} silently accepted a tool-free write");
+        let store = SqliteStore::open_path(&router.join("router.db")).unwrap();
+        let runs = store.list_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].state, RunState::Blocked, "{subcommand}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(runs[0].failure_class.as_deref(), Some("proxy_unavailable"));
+        assert!(runs[0].error.as_deref().unwrap().contains("proxy_unavailable"));
+        assert!(!dir.path().join("pi-called").exists());
+    }
+}
+
+#[test]
+fn isolated_home_pi_config() {
+    if std::env::var_os("LB_PI_CONFIG_CHILD").is_some() {
+        let disc = DiscoveryData {
+            agents: vec![], keys: [("nim".into(), vec!["NIM_1".into()])].into(),
+            providers: Default::default(), library_dirs: vec![], ssh_hosts: vec![],
+            git_projects: vec![], browsers: vec![], stores: vec![], keychain_slots: vec![],
+        };
+        lingonberry_core::discovery::configure_pi_rust(Path::new(&std::env::var_os("HOME").unwrap()), &disc).unwrap();
+        return;
+    }
+    let dir = tempdir().unwrap();
+    pi_stub(dir.path());
+    let home = dir.path().join("owner-home");
+    let global = home.join(".pi/agent");
+    fs::create_dir_all(&global).unwrap();
+    for file in ["auth.json", "models.json"] { fs::write(global.join(file), "owner sentinel").unwrap(); }
+    let mut first = None;
+    for name in ["router-one", "router-two"] {
+        let router = dir.path().join(name);
+        let _ = reliability_cli(dir.path(), &router, "run", true);
+        let out = Command::new(std::env::current_exe().unwrap())
+            .env_clear().env("HOME", &home).env("LINGONBERRY_HOME", &router)
+            .env("LB_PI_CONFIG_CHILD", "1").env("PATH", "/usr/bin:/bin")
+            .args(["--exact", "isolated_home_pi_config", "--nocapture"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        for file in ["auth.json", "models.json"] {
+            assert!(fs::read_to_string(global.join(file)).unwrap() == "owner sentinel", "global pi config was rewritten");
+        }
+        let models = fs::read_to_string(router.join("pi/agent/models.json")).unwrap();
+        let cfg: Config = serde_json::from_slice(&fs::read(router.join("config.json")).unwrap()).unwrap();
+        assert!(models.contains(&format!("127.0.0.1:{}/v1", cfg.port)));
+        let token = fs::read_to_string(router.join("proxy.token")).unwrap();
+        assert!(models.contains(token.trim()));
+        let auth = router.join("pi/agent/auth.json");
+        assert_eq!(fs::metadata(&auth).unwrap().permissions().mode() & 0o777, 0o600);
+        if let Some((path, bytes)) = first.take() {
+            assert_eq!(fs::read(path).unwrap(), bytes, "second router changed the first");
+        } else { first = Some((auth.clone(), fs::read(auth).unwrap())); }
+    }
+}
+
+#[test]
+fn apply_never_hangs() {
+    for (subcommand, stage) in [("run", "snapshot"), ("fanout", "snapshot"), ("run", "apply"), ("fanout", "apply"), ("fanout", "cleanup")] {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.name", "Test"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        fs::write(repo.join("result"), "before\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "initial"]);
+        // Hang either the snapshot hook or git apply itself, after the gate passed.
+        let sleeper = if stage == "snapshot" { repo.join(".git/hooks/pre-commit") } else { dir.path().join("git") };
+        let pid_file = dir.path().join("apply-pid");
+        let body = format!("printf '%s' $$ > '{}'\nexec sleep 3\n", pid_file.display());
+        let script = if stage == "snapshot" { format!("#!/bin/sh\n{body}") }
+            else {
+                let predicate = if stage == "apply" { "[ \"$1\" = apply ]" }
+                    else { "[ \"$1\" = worktree ] && [ \"$2\" = remove ]" };
+                format!("#!/bin/sh\nif {predicate}; then\n{body}fi\nexec /usr/bin/git \"$@\"\n")
+            };
+        fs::write(&sleeper, script).unwrap();
+        fs::set_permissions(sleeper, fs::Permissions::from_mode(0o755)).unwrap();
+        stub(dir.path(), "printf 'after\\n' > result\nprintf 'complete\\n'");
+        let router = dir.path().join("router");
+        let start = std::time::Instant::now();
+        let out = reliability_cli(dir.path(), &router, subcommand, false)
+            .args(["--worktree", "--cwd", repo.to_str().unwrap()]).output().unwrap();
+        assert!(!out.status.success(), "{subcommand} accepted hanging apply");
+        assert!(start.elapsed().as_secs_f32() < 2.8, "apply deadline was not enforced");
+        let pid = fs::read_to_string(pid_file).unwrap();
+        assert!(!Command::new("/bin/kill").args(["-0", pid.trim()]).output().unwrap().status.success(),
+            "timed-out Git subprocess was left running");
+        let store = SqliteStore::open_path(&router.join("router.db")).unwrap();
+        let runs = store.list_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].state, RunState::Failed);
+        assert_eq!(runs[0].failure_class.as_deref(), Some("apply_failed"));
+        assert!(runs[0].error.as_deref().unwrap().contains("deadline"));
+        assert!(Path::new(runs[0].worktree_path.as_deref().unwrap()).join("result").exists());
+        assert_eq!(fs::read_to_string(repo.join("result")).unwrap(), if stage == "cleanup" { "after\n" } else { "before\n" });
+        // Force a Rust panic at the apply boundary without a production fault hook.
+        // Instant + Duration::MAX overflows; this must become an error, not escape.
+        let handle = lingonberry_core::harness::WorktreeHandle {
+            repo_root: repo.clone(), worktree_path: runs[0].worktree_path.as_deref().unwrap().into(),
+        };
+        let error = handle.apply_to_base_bounded(std::time::Duration::MAX).unwrap_err();
+        assert!(error.contains("panicked"));
+        assert!(handle.worktree_path.join("result").exists());
+    }
+}

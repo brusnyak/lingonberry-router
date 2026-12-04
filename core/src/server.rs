@@ -1574,6 +1574,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             spec_allowed_globs: &spec_allowed_globs,
             effective_gate: effective_gate.as_deref(),
             run_started,
+            execution_deadline,
             simulate_fault: simulate_fault.as_deref(),
             read_only,
             explicit_worker: explicit_worker_requested,
@@ -1712,7 +1713,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             g.cancel();
                         }
                         state.store.clear_run_key(&run_id);
-                        // Always refresh ~/.pi/agent auth/models before pi CLI execution (including read-only)
+                        // Refresh this router home's pi auth/models before CLI execution (including read-only)
                         // so rotated proxy tokens never trigger 401 missing bearer token.
                         if let Some(home) = dirs::home_dir() {
                             let d = state.discovery.lock().unwrap().clone();
@@ -1824,6 +1825,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     {
                         use std::os::unix::process::CommandExt;
                         cmd.as_std_mut().process_group(0);
+                    }
+                    if use_pi_cli {
+                        if let Some(home) = dirs::home_dir() {
+                            cmd.env("PI_CODING_AGENT_DIR", crate::discovery::pi_agent_dir(&home));
+                        }
                     }
                     cmd.env("PATH", sanitize_child_path());
                     cmd.env("SHELL", "/bin/sh");
@@ -2058,6 +2064,17 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 }
             }
 
+            // The direct API path has no tools. Never narrate a pi write as execution.
+            if worker.agent == "pi" && !read_only {
+                if let Some(g) = guard.take() { g.cancel(); }
+                state.store.set_run_failure_class(&run_id, Some("proxy_unavailable".into()));
+                state.store.finish_run_with_gate(&run_id, RunState::Blocked,
+                    Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
+                    Some(format!("proxy_unavailable: pi write tasks require the pi CLI and authenticated loopback proxy on port {server_port}; start lingonberry-core serve; nothing was run")),
+                    None, None, None);
+                return;
+            }
+
             if !reference_data.is_empty() {
                 state.store.set_run_failure_class(&run_id, Some("sandbox_denied".into()));
                 state.store.finish_run_with_gate(&run_id, RunState::Blocked,
@@ -2067,8 +2084,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 return;
             }
 
-            // 2. Direct provider-API path (used when live_api is on and pi-rust CLI is absent
-            //    or standalone CLI runs without a local proxy server). Never falls back to simulated!
+            // 2. Direct provider-API path for read-only pi requests. No tools are available.
             if live_api {
                 if let (Some(base_url), Some(slot), Some(model)) = (
                     worker.base_url.as_deref(),
@@ -2649,6 +2665,7 @@ struct FinalizeGateCtx<'a> {
     spec_allowed_globs: &'a [String],
     effective_gate: Option<&'a str>,
     run_started: std::time::Instant,
+    execution_deadline: tokio::time::Instant,
     simulate_fault: Option<&'a str>,
     read_only: bool,
     explicit_worker: bool,
@@ -2813,7 +2830,16 @@ async fn finalize_run_with_gate(
     // apply_to_base preserves the isolated worktree on every error.
     if final_state == RunState::Done {
         if let Some(wt) = ctx.worktree_handle {
-            match wt.apply_to_base() {
+            let wt = WorktreeHandle {
+                repo_root: wt.repo_root.clone(), worktree_path: wt.worktree_path.clone(),
+            };
+            // Finish apply before the enclosing execution deadline can publish a failure.
+            let remaining = ctx.execution_deadline.saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(std::time::Duration::from_millis(250));
+            let budget = std::time::Duration::from_secs(ctx.cfg.cli_timeout_s.clamp(1, 30)).min(remaining);
+            let applied = tokio::task::spawn_blocking(move || wt.apply_to_base_bounded(budget))
+                .await.unwrap_or_else(|e| Err(format!("apply task panicked: {e}")));
+            match applied {
                 Ok(()) => {
                     ctx.state.store.set_run_worktree_status(
                         ctx.run_id, Some("applied".into()), Some(String::new()),

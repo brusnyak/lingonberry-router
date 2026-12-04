@@ -728,6 +728,7 @@ async fn main() -> Result<()> {
             } else {
                 scan_discovery()
             };
+            let wait_s = cfg.cli_timeout_s.clamp(5, 3600) + 5;
             let state = AppState::new(cfg, disc, store);
             let (_group, dispatched) = dispatch_fanout_batch(
                 state.clone(),
@@ -748,7 +749,8 @@ async fn main() -> Result<()> {
                 },
             );
             let ids: Vec<String> = dispatched.into_iter().map(|r| r.id).collect();
-            while ids.iter().any(|id| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_s);
+            while std::time::Instant::now() < deadline && ids.iter().any(|id| {
                 state
                     .store
                     .get_run(id)
@@ -756,6 +758,16 @@ async fn main() -> Result<()> {
                     .unwrap_or(false)
             }) {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            for id in &ids {
+                if let Some(run) = state.store.get_run(id).filter(|r| matches!(r.state, RunState::Running | RunState::Leased)) {
+                    if let Some(tx) = run.pid.and_then(|pid| state.active_cancels.lock().unwrap().remove(&pid)) {
+                        let _ = tx.send(());
+                    }
+                    state.store.set_run_failure_class(id, Some("fanout_wait_timeout".into()));
+                    state.store.finish_run_with_gate(id, RunState::Failed, None, Some(false), Some("not_run"),
+                        Some("fanout wait deadline exceeded; worktree preserved for review".into()), None, None, None);
+                }
             }
             let final_runs: Vec<_> = ids.iter().filter_map(|id| state.store.get_run(id)).collect();
             println!("{}", serde_json::to_string_pretty(&final_runs)?);

@@ -790,12 +790,19 @@ pub fn provider_supports_model(provider: &str, model: &str, discovery: &Discover
     }
 }
 
-/// Configures `pi-rust` safely: instead of writing raw provider API keys into `~/.pi/agent/auth.json`
-/// and `models.json`, points `pi-rust` at Lingonberry's authenticated local loopback proxy
-/// (`http://127.0.0.1:{port}/v1`) using the ephemeral `0600` local bearer token, and keeps
-/// provider IDs consistent (`nim`, `groq`, `google`, `openrouter`, etc.).
+/// Custom router homes own their pi config; the default home keeps pi's usual location.
+pub fn pi_agent_dir(home: &Path) -> PathBuf {
+    let router_home = crate::config::lingonberry_home();
+    if router_home == home.join(".lingonberry") {
+        home.join(".pi/agent")
+    } else {
+        router_home.join("pi/agent")
+    }
+}
+
+/// Configure pi with the loopback proxy token, never raw provider keys.
 pub fn configure_pi_rust(home: &Path, disc: &DiscoveryData) -> Result<(), Box<dyn std::error::Error>> {
-    let pi_agent_dir = home.join(".pi").join("agent");
+    let pi_agent_dir = pi_agent_dir(home);
     std::fs::create_dir_all(&pi_agent_dir)?;
 
     let cfg = load_config().unwrap_or_default();
