@@ -56,6 +56,82 @@ fn push_list_items(raw: &str, out: &mut Vec<String>) {
     }
 }
 
+struct BlockScalarState {
+    is_folded: bool,
+    key_indent: usize,
+    content_indent: Option<usize>,
+    lines: Vec<String>,
+}
+
+fn parse_block_scalar_header(rhs: &str) -> Option<bool> {
+    let trimmed = rhs.trim();
+    let first = trimmed.chars().next()?;
+    if first != '>' && first != '|' {
+        return None;
+    }
+    let is_folded = first == '>';
+    let rest = &trimmed[first.len_utf8()..];
+    let (spec, tail) = match rest.find(|c: char| c.is_whitespace()) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_start()),
+        None => (rest, ""),
+    };
+    let mut chomp_count = 0usize;
+    for ch in spec.chars() {
+        if matches!(ch, '+' | '-') {
+            chomp_count += 1;
+            if chomp_count > 1 {
+                return None;
+            }
+        } else if !ch.is_ascii_digit() {
+            return None;
+        }
+    }
+    if !tail.is_empty() && !tail.starts_with('#') {
+        return None;
+    }
+    Some(is_folded)
+}
+
+fn finalize_block_scalar(lines: Vec<String>, is_folded: bool) -> Option<String> {
+    let mut start = 0usize;
+    while start < lines.len() && lines[start].trim().is_empty() {
+        start += 1;
+    }
+    let mut end = lines.len();
+    while end > start && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let slice = &lines[start..end];
+    if slice.is_empty() {
+        return None;
+    }
+    let joined = if is_folded {
+        let mut paragraphs: Vec<String> = Vec::new();
+        let mut current: Vec<String> = Vec::new();
+        for line in slice {
+            if line.trim().is_empty() {
+                if !current.is_empty() {
+                    paragraphs.push(current.join(" "));
+                    current.clear();
+                }
+            } else {
+                current.push(line.trim().to_string());
+            }
+        }
+        if !current.is_empty() {
+            paragraphs.push(current.join(" "));
+        }
+        paragraphs.join("\n")
+    } else {
+        slice.join("\n").trim().to_string()
+    };
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
 fn parse_frontmatter(raw: &str) -> ParsedAssetMeta {
     let mut meta = ParsedAssetMeta::default();
     let mut body = raw;
@@ -65,9 +141,30 @@ fn parse_frontmatter(raw: &str) -> ParsedAssetMeta {
             let header = &after[..end];
             body = after[end + 4..].trim_start();
             let mut active_list: Option<&'static str> = None;
+            let mut active_block: Option<BlockScalarState> = None;
 
             for line in header.lines() {
+                let indent = line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
                 let trimmed = line.trim();
+
+                if let Some(block) = active_block.as_mut() {
+                    if trimmed.is_empty() {
+                        block.lines.push(String::new());
+                        continue;
+                    }
+                    if indent > block.key_indent {
+                        let content_indent = *block.content_indent.get_or_insert(indent);
+                        let strip_n = indent.min(content_indent);
+                        block.lines.push(line[strip_n..].to_string());
+                        continue;
+                    }
+                    if let Some(finished) = active_block.take() {
+                        if let Some(desc) = finalize_block_scalar(finished.lines, finished.is_folded) {
+                            meta.description = Some(desc);
+                        }
+                    }
+                }
+
                 if let Some(item) = trimmed.strip_prefix("- ") {
                     let clean = item.trim().trim_matches('"').trim_matches('\'');
                     if !clean.is_empty() {
@@ -89,6 +186,10 @@ fn parse_frontmatter(raw: &str) -> ParsedAssetMeta {
                 }
 
                 active_list = None;
+                if indent != 0 {
+                    continue;
+                }
+
                 if let Some(v) = trimmed.strip_prefix("name:") {
                     let val = v.trim().trim_matches('"').trim_matches('\'');
                     if !val.is_empty() {
@@ -100,9 +201,18 @@ fn parse_frontmatter(raw: &str) -> ParsedAssetMeta {
                         meta.kind = Some(val);
                     }
                 } else if let Some(v) = trimmed.strip_prefix("description:") {
-                    let val = v.trim().trim_matches('"').trim_matches('\'');
-                    if !val.is_empty() {
-                        meta.description = Some(val.to_string());
+                    if let Some(is_folded) = parse_block_scalar_header(v) {
+                        active_block = Some(BlockScalarState {
+                            is_folded,
+                            key_indent: indent,
+                            content_indent: None,
+                            lines: Vec::new(),
+                        });
+                    } else {
+                        let val = v.trim().trim_matches('"').trim_matches('\'');
+                        if !val.is_empty() {
+                            meta.description = Some(val.to_string());
+                        }
                     }
                 } else if let Some(v) = trimmed.strip_prefix("invocation:") {
                     let val = v.trim().trim_matches('"').trim_matches('\'');
@@ -126,6 +236,12 @@ fn parse_frontmatter(raw: &str) -> ParsedAssetMeta {
                     } else {
                         push_list_items(v, &mut meta.aliases);
                     }
+                }
+            }
+
+            if let Some(finished) = active_block.take() {
+                if let Some(desc) = finalize_block_scalar(finished.lines, finished.is_folded) {
+                    meta.description = Some(desc);
                 }
             }
         }
@@ -807,5 +923,115 @@ mod tests {
 
         let missing = render_prompt_template("parallel-fanout-audit", &BTreeMap::new(), &cfg, None).unwrap();
         assert_eq!(missing.missing_variables, vec!["target".to_string()]);
+    }
+
+    #[test]
+    fn parses_multiline_folded_and_literal_block_scalar_descriptions() {
+        let folded = parse_frontmatter(
+            "---\nname: swiftui-menubar\ndescription: >\n  Build native macOS menu bar apps\n  with MenuBarExtra and NSPopover.\n\n  Also handle codesigning.\ntags: [swiftui, macos]\n---\nBody line\n",
+        );
+        assert_eq!(
+            folded.description.as_deref(),
+            Some("Build native macOS menu bar apps with MenuBarExtra and NSPopover.\nAlso handle codesigning.")
+        );
+        assert_eq!(folded.tags, vec!["swiftui", "macos"]);
+
+        let literal = parse_frontmatter(
+            "---\nname: pg-tuning\ndescription: |-\n  Run EXPLAIN ANALYZE.\n  Check sequential scans.\naliases:\n  - slow query\n---\nBody\n",
+        );
+        assert_eq!(
+            literal.description.as_deref(),
+            Some("Run EXPLAIN ANALYZE.\nCheck sequential scans.")
+        );
+        assert_eq!(literal.aliases, vec!["slow query"]);
+
+        let trailing = parse_frontmatter(
+            "---\nname: tail-desc\ndescription: >-\n  Last key before closing fence.\n---\nBody\n",
+        );
+        assert_eq!(
+            trailing.description.as_deref(),
+            Some("Last key before closing fence.")
+        );
+
+        let empty_block = parse_frontmatter(
+            "---\nname: empty-block\ndescription: >\ntags: [one]\n---\nFirst body fallback line.\n",
+        );
+        assert_eq!(
+            empty_block.description.as_deref(),
+            Some("First body fallback line.")
+        );
+
+        let nested = parse_frontmatter(
+            "---\nname: top-skill\ndescription: Top description\nmetadata:\n  name: inner\n  description: Inner description\n---\nBody\n",
+        );
+        assert_eq!(nested.name.as_deref(), Some("top-skill"));
+        assert_eq!(nested.description.as_deref(), Some("Top description"));
+    }
+
+    #[test]
+    fn collect_skill_files_finds_nested_commands_and_hooks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        let cmd_root = vault.join("commands");
+        let cmd_nested = cmd_root.join("git");
+        let hook_root = vault.join("hooks");
+        let hook_nested = hook_root.join("security");
+        fs::create_dir_all(&cmd_nested).unwrap();
+        fs::create_dir_all(&hook_nested).unwrap();
+
+        let cmd_top = cmd_root.join("deploy.md");
+        let cmd_sub = cmd_nested.join("ship-pr.md");
+        let hook_top = hook_root.join("lint.json");
+        let hook_sub = hook_nested.join("secret-guard.json");
+
+        fs::write(
+            &cmd_top,
+            "---\nname: deploy-release\ndescription: Deploy release artifacts safely\n---\nBody\n",
+        )
+        .unwrap();
+        fs::write(
+            &cmd_sub,
+            "---\nname: ship-pr\ndescription: Stage commit and push pull request\n---\nBody\n",
+        )
+        .unwrap();
+        fs::write(
+            &hook_top,
+            r#"{"name":"post-edit-lint","description":"Run incremental lint after edits"}"#,
+        )
+        .unwrap();
+        fs::write(
+            &hook_sub,
+            r#"{"name":"secret-guard","description":"Block leaked keys before commit"}"#,
+        )
+        .unwrap();
+
+        let mut files = Vec::new();
+        collect_skill_files(&vault, 0, &mut files);
+        files.sort();
+        let mut expected = vec![cmd_top, cmd_sub, hook_top, hook_sub];
+        expected.sort();
+        assert_eq!(files, expected);
+
+        let mut cfg = Config::default();
+        cfg.skill_vault_paths = vec![vault.to_string_lossy().into_owned()];
+        cfg.user_asset_roots = Vec::new();
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        let store = SqliteStore::open_in_memory().unwrap();
+        let indexed = index_skill_catalog_with_archive(&cfg, &disc, None, &store, &tmp.path().join("no-archive"));
+        assert_eq!(indexed.len(), 4);
+        assert!(indexed.iter().any(|e| e.name == "deploy-release" && e.kind == "command"));
+        assert!(indexed.iter().any(|e| e.name == "ship-pr" && e.kind == "command"));
+        assert!(indexed.iter().any(|e| e.name == "post-edit-lint" && e.kind == "hook"));
+        assert!(indexed.iter().any(|e| e.name == "secret-guard" && e.kind == "hook"));
     }
 }

@@ -65,9 +65,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: cargo build --locked --manifest-path core/Cargo.toml
       - run: python3 evals/fts_eval.py
 
   web:
