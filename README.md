@@ -155,6 +155,24 @@ State lives in `~/.lingonberry` (override via `$LINGONBERRY_HOME`). Both `lingon
 
 ---
 
+Attach reference text separately from the instruction for read-only local workers:
+
+```bash
+lingonberry-core run "Summarize the attached reference" --worker codex --read-only \
+  --reference-file ./notes.txt
+```
+
+`--reference-file` is repeatable (8 files, 64 KiB encoded total). It requires
+`--read-only` and enforced Seatbelt or Bubblewrap isolation; unsupported workers
+and sandbox failures block execution. References are delimited untrusted JSON data;
+the destructive-instruction guard remains unchanged. Write runs reject attachments.
+Seatbelt work directories resolving to `/` are rejected.
+
+One-shot execution uses `cli_timeout_s` in `config.json` (default 300 seconds,
+clamped to 5–3600). A total deadline adds 30 seconds for completion; the watchdog
+waits at least `cli_timeout_s` plus 60 seconds before recovering a silent run.
+No streaming output is required to remain active during that budget.
+
 ## Evals
 
 Verify asset-selection precision, false-positive abstention, and `< 1.5 KB` payload budgets locally or via `promptfoo`:

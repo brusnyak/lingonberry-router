@@ -157,6 +157,12 @@ pub fn record_run_learning(store: &SqliteStore, cfg: &Config, run: &Run) -> Vec<
     created_proposals
 }
 
+fn one_shot_watchdog_timeout(cfg: &Config) -> u64 {
+    cfg.stall_timeout_s
+        .clamp(30, 3600)
+        .max(cfg.cli_timeout_s.clamp(5, 3600) + 60)
+}
+
 /// Checks active runs for elapsed stalls (> `stall_timeout_s`), dead OS PIDs, or repeated identical failure loops.
 /// Marks stalled runs as failed with `stall_count += 1`, updates priors/FTS5, and releases stale leases.
 pub fn detect_stalls_and_loops(
@@ -169,7 +175,9 @@ pub fn detect_stalls_and_loops(
         return 0;
     }
     let now = Utc::now();
-    let timeout_s = cfg.stall_timeout_s.max(30) as i64;
+    // Workers return their output in one shot. Silence is not a stalled stream.
+    // Allow the bounded execution deadline and completion grace before watchdog recovery.
+    let timeout_s = one_shot_watchdog_timeout(cfg) as i64;
     let mut stalled_count = 0usize;
 
     // Detect repeated error loops on identical target prompts in recent history.
@@ -347,6 +355,82 @@ pub fn build_hermes_summary(store: &SqliteStore, cfg: &Config) -> HermesLearning
 mod tests {
     use super::*;
     use crate::types::RunState;
+
+    #[test]
+    fn one_shot_deadline_survives_silence_and_is_configurable_bounded() {
+        let mut cfg = Config::default();
+        assert_eq!(one_shot_watchdog_timeout(&cfg), 360);
+        cfg.cli_timeout_s = 600;
+        assert_eq!(one_shot_watchdog_timeout(&cfg), 660);
+        cfg.cli_timeout_s = u64::MAX;
+        cfg.stall_timeout_s = u64::MAX;
+        assert_eq!(one_shot_watchdog_timeout(&cfg), 3660);
+        cfg.cli_timeout_s = 0;
+        cfg.stall_timeout_s = 0;
+        assert_eq!(one_shot_watchdog_timeout(&cfg), 65);
+    }
+
+    #[test]
+    fn watchdog_does_not_fail_silent_one_shot_at_120_seconds() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.hermes_auto_propose = false;
+        let discovery = crate::types::DiscoveryData {
+            agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(),
+            library_dirs: vec![], ssh_hosts: vec![], git_projects: vec![], browsers: vec![],
+            stores: vec![], keychain_slots: vec![],
+        };
+        let registry = Registry::new(&discovery, &cfg);
+        let mut r = Run {
+            id: "silent-run".into(),
+            created_at: (Utc::now() - chrono::Duration::seconds(121)).to_rfc3339(),
+            worker: "pi:nim".into(),
+            caller: Some("claude".into()),
+            key_name: None,
+            model: Some("nemotron".into()),
+            provider: Some("nim".into()),
+            prompt: "Run cargo test in storage".into(),
+            gate: Some("test".into()),
+            state: RunState::Running,
+            pid: Some(1),
+            os_pid: Some(std::process::id()),
+            elapsed_ms: None,
+            gate_passed: None,
+            gate_status: Some("not_run".into()),
+            worktree_path: None,
+            cost_tier: Some("free_tier".into()),
+            budget_approved: Some(false),
+            error: None,
+            output: None,
+            task_class: Some("debug_fix".into()),
+            receipt_id: None,
+            parent_run_id: None,
+            cooked: None,
+            steps: vec![],
+            fanout_group: None,
+            failover_from: None,
+            escalation_from: None,
+            sandbox_tier: None,
+            host: None,
+            target: None,
+            artifact_files: vec![],
+            complexity_tier: Some("moderate".into()),
+            spec_id: None,
+            tokens_in: None,
+            tokens_out: None,
+            cognitive_mode: Some(CognitiveMode::Execute),
+            recall_hits: vec![],
+            patch_proposal_ids: vec![],
+            stall_count: 0,
+        };
+        store.insert_run(&r).unwrap();
+        assert_eq!(detect_stalls_and_loops(&store, &registry, &cfg), 0);
+        assert_eq!(store.get_run(&r.id).unwrap().state, RunState::Running);
+        r.created_at = (Utc::now() - chrono::Duration::seconds(361)).to_rfc3339();
+        store.insert_run(&r).unwrap();
+        assert_eq!(detect_stalls_and_loops(&store, &registry, &cfg), 1);
+        assert_eq!(store.get_run(&r.id).unwrap().state, RunState::Failed);
+    }
 
     #[test]
     fn repeated_failures_generate_and_safely_apply_steering_patch() {
