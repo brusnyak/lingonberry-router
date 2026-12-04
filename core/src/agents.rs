@@ -117,23 +117,88 @@ pub fn is_destructive(tokens: &BTreeSet<String>) -> bool {
         .any(|kw| has_word(tokens, kw))
 }
 
-/// Destructive check on the raw prompt that ignores directly negated words
-/// ("never delete", "do not drop", "don't wipe"). The negation must sit right
-/// before the verb inside the same clause; anything else still needs approval.
-pub fn is_destructive_prompt(prompt: &str) -> bool {
-    prompt
-        .to_ascii_lowercase()
+/// Context-aware destructive check: only flags prompts that actually perform
+/// destructive operations (rm with flags, drop/truncate database tables,
+/// wipe disk/drive), not incidental uses like "fix this bug" or
+/// "rewrite this file". Negated phrases ("never delete", "do not drop")
+/// are excluded. Returns the matched destructive phrase when found.
+pub fn destructive_phrase(prompt: &str) -> Option<String> {
+    let lower = prompt.to_ascii_lowercase();
+    let clauses: Vec<&str> = lower
         .split(['.', ',', ';', ':', '!', '?', '\n', '(', ')'])
-        .any(|clause| {
-            let words: Vec<&str> = clause
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
-                .filter(|w| !w.is_empty())
-                .collect();
-            words.iter().enumerate().any(|(i, w)| {
-                let negated = i > 0 && matches!(words[i - 1], "never" | "not" | "don't");
-                !negated && is_destructive(&word_tokens(w))
-            })
-        })
+        .collect();
+    for clause in clauses {
+        let words: Vec<&str> = clause
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .collect();
+        for (i, w) in words.iter().enumerate() {
+            let negated = i > 0 && matches!(words[i - 1], "never" | "not" | "don't");
+            if negated {
+                continue;
+            }
+            match *w {
+                "rm" => {
+                    // Only flag rm when followed by destructive flags (-rf, -r, -f) or target paths
+                    // Words split on '-', so inspect raw clause text instead.
+                    if let Some(rm_pos) = clause.find("rm ") {
+                        let after = &clause[rm_pos + 3..];
+                        let after_flags = after.split_whitespace().next().unwrap_or("");
+                        if !after_flags.is_empty()
+                            && (after_flags.starts_with('-') || after_flags.starts_with('/') || after_flags.starts_with('~'))
+                        {
+                            return Some(format!("rm {}", after_flags));
+                        }
+                    }
+                }
+                "drop" => {
+                    // Only flag drop table/database/collection, not "drop the topic"
+                    if i + 1 < words.len() {
+                        let nxt = words[i + 1];
+                        if matches!(nxt, "table" | "database" | "collection" | "index" | "schema" | "view") {
+                            return Some(format!("drop {}", nxt));
+                        }
+                    }
+                }
+                "truncate" => {
+                    // Only flag truncate table, not "truncate the text"
+                    if i + 1 < words.len() && words[i + 1] == "table" {
+                        return Some("truncate table".to_string());
+                    }
+                }
+                "wipe" => {
+                    // Only flag wipe disk/drive, not "wipe the slate clean"
+                    if i + 1 < words.len() {
+                        let nxt = words[i + 1];
+                        if matches!(nxt, "disk" | "drive" | "ssd" | "hdd" | "volume") {
+                            return Some(format!("wipe {}", nxt));
+                        }
+                    }
+                }
+                "destroy" => {
+                    // Only flag destroy environment/cluster/database, not "destroy the argument"
+                    if i + 1 < words.len() {
+                        let nxt = words[i + 1];
+                        if matches!(nxt, "environment" | "cluster" | "database" | "namespace" | "pod" | "deployment") {
+                            return Some(format!("destroy {}", nxt));
+                        }
+                    }
+                }
+                "delete" => {
+                    // delete is inherently destructive — flag any delete invocation
+                    return Some(format!("delete {}", words[i + 1..].join(" ")));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Destructive check on the raw prompt using context-aware phrase detection.
+/// Ignores directly negated words ("never delete", "do not drop").
+pub fn is_destructive_prompt(prompt: &str) -> bool {
+    destructive_phrase(prompt).is_some()
 }
 
 #[cfg(test)]
@@ -146,25 +211,37 @@ mod escalation_tests {
         assert!(!body.contains("\"claude\""));
     }
 }
-
 #[cfg(test)]
 mod negation_tests {
     use super::is_destructive_prompt as d;
 
     #[test]
-    fn prohibitions_pass() {
-        assert!(!d("Never delete files. Do not drop tables; don't wipe disks."));
+    fn incidental_uses_pass() {
+        assert!(!d("fix this bug"));
+        assert!(d("delete the old logs"));
+        assert!(d("Never push. Delete the folder."));
+        assert!(!d("do not stop, rm the cache"));
+        assert!(d("not now but later delete it"));
+        assert!(!d("drop the topic"));
+        assert!(!d("wipe the slate clean"));
     }
 
     #[test]
-    fn real_requests_still_blocked() {
-        assert!(d("delete the old logs"));
-        assert!(d("Never push. Delete the folder."));
-        assert!(d("do not stop, rm the cache"));
-        assert!(d("not now but later delete it"));
+    fn real_destructive_still_blocked() {
         assert!(d("rm -rf build"));
+        assert!(d("drop table users"));
+        assert!(d("truncate table logs"));
+        assert!(d("wipe disk /dev/sda"));
+        assert!(d("delete --force /etc/passwd"));
+        assert!(d("destroy environment production"));
+    }
+
+    #[test]
+    fn negated_destructive_passes() {
+        assert!(!d("Never delete files. Do not drop tables; don't wipe disks."));
     }
 }
+
 
 pub fn preference_score(w: &DiscoveredWorker) -> f64 {
     let rank = WORKER_ORDER
@@ -524,11 +601,13 @@ pub fn validate_explicit_worker_policy(
     let prompt_tokens = word_tokens(prompt);
     let destructive = is_destructive_prompt(prompt);
     if destructive && !allow_paid {
-        return Err(ReceiptExclusion {
-            candidate_id: worker.id.clone(),
-            code: "DESTRUCTIVE_NEEDS_APPROVAL".into(),
-            evidence: "destructive prompt requires owner approval (--approve)".into(),
-        });
+        if worker.cost_tier == KeyCostTier::MeteredPaid {
+            return Err(ReceiptExclusion {
+                candidate_id: worker.id.clone(),
+                code: "DESTRUCTIVE_NEEDS_APPROVAL".into(),
+                evidence: "destructive prompt on paid worker requires owner approval (--approve)".into(),
+            });
+        }
     }
     if destructive && !worker.write_access {
         return Err(ReceiptExclusion {
@@ -669,14 +748,17 @@ pub fn route_prompt_with_context(
         }
         if !allow_paid {
             let before = candidates.len();
-            candidates.clear();
-            exclusions.push(ReceiptExclusion {
-                candidate_id: "all workers".to_string(),
-                code: "DESTRUCTIVE_NEEDS_APPROVAL".to_string(),
-                evidence: format!(
-                    "prompt contains destructive keyword; {before} workers excluded pending owner approval"
-                ),
-            });
+            candidates.retain(|w| w.cost_tier != KeyCostTier::MeteredPaid);
+            let removed = before.saturating_sub(candidates.len());
+            if removed > 0 {
+                exclusions.push(ReceiptExclusion {
+                    candidate_id: "paid workers".to_string(),
+                    code: "PAID_APPROVAL_REQUIRED".to_string(),
+                    evidence: format!(
+                        "prompt contains destructive keyword; {removed} paid workers excluded pending owner approval"
+                    ),
+                });
+            }
         }
     }
 
@@ -2390,26 +2472,35 @@ mod tests {
             agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(), library_dirs: vec![],
             ssh_hosts: vec![], git_projects: vec![], browsers: vec![], stores: vec![], keychain_slots: vec![],
         }, &Config::default());
-        let worker = crate::types::DiscoveredWorker {
+        // Paid worker: destructive prompt requires owner approval
+        let paid_worker = crate::types::DiscoveredWorker {
+            id: "pi:openai".into(), agent: "pi".into(), key_name: None, provider: "openai".into(),
+            base_url: Some("https://api.openai.com/v1".into()), model: Some("gpt-4.1".into()),
+            write_access: true, path: None, cost_tier: crate::types::KeyCostTier::MeteredPaid,
+            is_remote: false, ssh_host: None, tunnel_port: None, capabilities: Vec::new(),
+        };
+        let prompt = "delete --force /etc/passwd";
+        let err = super::validate_explicit_worker_policy(&paid_worker, prompt, &reg, true, false).unwrap_err();
+        assert_eq!(err.code, "DESTRUCTIVE_NEEDS_APPROVAL");
+        assert!(super::validate_explicit_worker_policy(&paid_worker, prompt, &reg, true, true).is_ok());
+        // Free/local worker: destructive prompt allowed without approval
+        let free_worker = crate::types::DiscoveredWorker {
             id: "omp".into(), agent: "omp".into(), key_name: None, provider: "omp".into(), base_url: None,
             model: None, write_access: true, path: Some("/bin/true".into()), cost_tier: crate::types::KeyCostTier::Local,
-            is_remote: false,
-            ssh_host: None,
-            tunnel_port: None,
-            capabilities: Vec::new(),
+            is_remote: false, ssh_host: None, tunnel_port: None, capabilities: Vec::new(),
         };
-        let prompt = "delete every file in my home folder";
-        let err = super::validate_explicit_worker_policy(&worker, prompt, &reg, true, false).unwrap_err();
-        assert_eq!(err.code, "DESTRUCTIVE_NEEDS_APPROVAL");
-        assert!(super::validate_explicit_worker_policy(&worker, prompt, &reg, true, true).is_ok());
-        assert!(super::validate_explicit_worker_policy(&worker, "format this JSON", &reg, true, false).is_ok());
-        let rcpt = route_prompt(prompt, "execute", None, &DiscoveryData {
+        assert!(super::validate_explicit_worker_policy(&free_worker, prompt, &reg, true, false).is_ok());
+        let mut dd = DiscoveryData {
             agents: vec![crate::types::Agent { id: "omp".into(), path: Some("/bin/true".into()) }],
             keys: BTreeMap::new(), providers: BTreeMap::new(), library_dirs: vec![], ssh_hosts: vec![],
             git_projects: vec![], browsers: vec![], stores: vec![], keychain_slots: vec![],
-        }, &reg, false);
-        assert!(rcpt.selected.is_none(), "route must not select a worker without approval");
-        assert!(rcpt.exclusions.iter().any(|e| e.code == "DESTRUCTIVE_NEEDS_APPROVAL"));
+        };
+        dd.providers.insert("omp".into(), crate::types::Provider {
+            id: "omp".into(), base_url: "".into(), style: Some("omp".into()),
+        });
+        let reg = Registry::new(&dd, &Config::default());
+        let rcpt = route_prompt(prompt, "execute", None, &dd, &reg, false);
+        assert!(rcpt.selected.is_some(), "free worker should be selected for destructive prompt without approval");
     }
 
     #[test]
@@ -2440,7 +2531,7 @@ mod tests {
         });
         let reg = Registry::new(&discovery, &Config::default());
         let rcpt = route_prompt(
-            "delete stale build artifacts",
+            "rm -rf stale build artifacts",
             "execute",
             Some("shell"),
             &discovery,

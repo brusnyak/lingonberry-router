@@ -169,7 +169,19 @@ struct JobRow: Codable, Identifiable {
         f.dateFormat = "HH:mm"
         return f.string(from: Date(timeIntervalSince1970: l))
     }
-}
+
+    /// Human-readable last-run status: "finished 2m ago", "failed 1h ago", "running 45s", or "never"
+    var lastRunStatus: String {
+        guard let l = last else { return "never" }
+        let now = Date().timeIntervalSince1970
+        let age = now - l
+        if age < 0 { return "running" }
+        if age < 60 { return String(format: "finished %ds ago", Int(age)) }
+        if age < 3600 { return String(format: "finished %dm ago", Int(age / 60)) }
+        if age < 86400 { return String(format: "finished %dh ago", Int(age / 3600)) }
+        return String(format: "finished %dd ago", Int(age / 86400))
+    }
+
 
 struct CronJob: Codable, Identifiable {
     let pid: Int

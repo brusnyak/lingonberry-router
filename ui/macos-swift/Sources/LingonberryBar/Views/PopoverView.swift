@@ -966,16 +966,10 @@ struct JobRowView: View {
                 Circle()
                     .fill(job.isReadOnly ? theme.textDim : (job.paused == true ? theme.textDim : (job.health == "healthy" ? theme.ok : theme.warn)))
                     .frame(width: 5, height: 5)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(job.name)
-                        .font(mono(10.5, .medium))
-                        .foregroundStyle(theme.text)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
                     HStack(spacing: 6) {
-                        Text(job.isReadOnly ? "\(job.source ?? "host") · read-only" : job.nextRun)
+                        Text(job.isReadOnly ? "\(job.source ?? "host") · read-only" : job.lastRunStatus)
                             .font(mono(9.5))
-                            .foregroundStyle(theme.textDim)
+                            .foregroundStyle(job.isReadOnly ? theme.textDim : (job.paused == true ? theme.warn : (job.health == "healthy" ? theme.ok : theme.warn)))
                         if let rc = job.rc, rc != 0 {
                             Text("rc \(rc)")
                                 .font(mono(9.5))
@@ -999,10 +993,6 @@ struct JobRowView: View {
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .focusable(false)
-    }
-}
 
 // MARK: - Job detail
 
@@ -1573,6 +1563,18 @@ struct CompactPopoverBody: View {
                 ForEach(Array(store.managedJobs.prefix(5))) { job in
                     let isPaused = job.paused == true || job.health == "paused"
                     let isRunning = job.running_pid != nil || job.health == "running"
+                    let statusText: String = {
+                        if isRunning { return "running" }
+                        if isPaused { return "paused" }
+                        return job.lastRunStatus
+                    }()
+                    let statusColor: Color = {
+                        if isRunning { return theme.ok }
+                        if isPaused { return theme.warn }
+                        if job.lastRunStatus.hasPrefix("finished") { return theme.ok }
+                        if job.lastRunStatus.hasPrefix("failed") || job.lastRunStatus.hasPrefix("error") { return theme.err }
+                        return theme.textMuted
+                    }()
                     HStack(spacing: 8) {
                         Image(systemName: isPaused ? "pause.circle" : "clock")
                             .font(.system(size: 11))
@@ -1585,9 +1587,9 @@ struct CompactPopoverBody: View {
                         Circle()
                             .fill(isRunning ? theme.ok : (isPaused ? theme.warn : theme.textDim))
                             .frame(width: 6, height: 6)
-                        Text(isRunning ? "Active" : (isPaused ? "Paused" : "Ready"))
+                        Text(statusText)
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(isRunning ? theme.ok : (isPaused ? theme.warn : theme.textMuted))
+                            .foregroundStyle(statusColor)
                         Button(action: { Task { await store.runCronNow(job.name) } }) {
                             Image(systemName: "play.fill")
                                 .font(.system(size: 9))

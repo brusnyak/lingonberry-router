@@ -70,7 +70,7 @@ pub fn ensure_mini_harness() -> bool {
 pub fn infer_cost_tier(provider: &str, _slot: Option<&str>) -> KeyCostTier {
     match provider.trim().to_ascii_lowercase().as_str() {
         "ollama" | "llamacpp" | "llama_cpp" | "local" | "mlx" => KeyCostTier::Local,
-        "nim" | "groq" | "google" | "cerebras" | "kilo" | "opencode" => KeyCostTier::FreeTier,
+        "nim" | "groq" | "google" | "cerebras" | "kilo" | "opencode" | "openrouter" => KeyCostTier::FreeTier,
         _ => KeyCostTier::MeteredPaid,
     }
 }
@@ -478,6 +478,7 @@ mod tests {
         assert_eq!(infer_cost_tier("google", None), KeyCostTier::FreeTier);
         assert_eq!(infer_cost_tier("openai", None), KeyCostTier::MeteredPaid);
         assert_eq!(infer_cost_tier("anthropic", None), KeyCostTier::MeteredPaid);
+        assert_eq!(infer_cost_tier("openrouter", None), KeyCostTier::FreeTier);
         assert_eq!(infer_cost_tier("ollama", None), KeyCostTier::Local);
     }
 }
