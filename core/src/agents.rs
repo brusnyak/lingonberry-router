@@ -459,17 +459,20 @@ pub fn cook_prompt_with_catalog(
 
     let (task_class, default_skill_str, selected_command, selected_hook, gate_policy, workflow_loop) =
         best_arch;
-    let default_skill = default_skill_str.to_string();
+    let skill_confidence_floor = 0.9;
+    let (_, skill_terms) = crate::storage::shape_query_terms(raw_prompt);
+    let skill_tokens: BTreeSet<String> = skill_terms.into_iter().collect();
 
     let fts_matches = store
-        .map(|s| s.search_skills_fts(raw_prompt, 3))
+        .map(|s| s.search_skills_brief(raw_prompt, 3).into_iter()
+            .map(|(entry, _)| entry).filter(|entry| entry.kind == "skill").collect::<Vec<_>>())
         .unwrap_or_default();
 
     let local_skills = scan_local_skills(&discovery.library_dirs);
     let mut scored_skills: Vec<(f64, DiscoveredSkill)> = Vec::new();
     for sk in local_skills {
-        let score = semantic_bm25_score(&tokens, &format!("{} {} {}", sk.name, sk.description, sk.body));
-        if score >= 0.45 {
+        let score = semantic_bm25_score(&skill_tokens, &format!("{} {}", sk.name, sk.description));
+        if score >= skill_confidence_floor {
             scored_skills.push((score, sk));
         }
     }
@@ -489,10 +492,14 @@ pub fn cook_prompt_with_catalog(
             selected_skills.push(s.name.clone());
         }
     }
-    if selected_skills.is_empty() {
-        selected_skills.push(default_skill.clone());
+    let fallback_score = archetypes.iter()
+        .find(|(cls, ..)| *cls == task_class)
+        .map(|(_, _, lexicon, ..)| semantic_bm25_score(&skill_tokens, lexicon))
+        .unwrap_or(0.0);
+    if selected_skills.is_empty() && store.is_none() && fallback_score >= skill_confidence_floor {
+        selected_skills.push(default_skill_str.to_string());
     }
-    let selected_skill = selected_skills[0].clone();
+    let selected_skill = selected_skills.first().cloned().unwrap_or_default();
 
     let builtin_fallback = MINI_HARNESS_SKILLS
         .iter()
@@ -2495,6 +2502,43 @@ pub async fn call_chunked_with_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_skill_selection_requires_confidence() {
+        let disc = DiscoveryData {
+            agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(),
+            library_dirs: vec![], ssh_hosts: vec![], git_projects: vec![],
+            browsers: vec![], stores: vec![], keychain_slots: vec![],
+        };
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.replace_skills_catalog(&[SkillIndexEntry {
+            id: "garden-design".into(), kind: "skill".into(), name: "garden-design".into(),
+            aliases: vec![], description: "Create planting plans for gardens".into(),
+            tags: vec![], vault_path: "garden".into(), skill_path: "garden/SKILL.md".into(),
+            est_tokens: 16, sha256: "test".into(), source_kind: "global".into(),
+            invocation: None, gate: None, score: 0.0,
+        }]).unwrap();
+        for catalog in [None, Some(&store)] {
+            let cooked = cook_prompt_with_catalog("Create greeting.txt containing a greeting", &disc, "execute", false, catalog);
+            assert!(cooked.skills.is_empty(), "{:?}", cooked.skills);
+            assert!(cooked.selected_skill.is_empty());
+            assert!(!cooked.cooked_prompt.contains("[Skill Guide:"));
+            assert!(!cooked.retrieval_sources.iter().any(|p| p.contains("garden")));
+        }
+        let cooked = cook_prompt_with_catalog("Use garden-design for planting plans", &disc, "execute", false, Some(&store));
+        assert_eq!(cooked.skills, vec!["garden-design"]);
+        assert_eq!(cooked.selected_skill, "garden-design");
+        assert!(cooked.retrieval_sources.contains(&"garden/SKILL.md".to_string()));
+        let local = tempfile::tempdir().unwrap();
+        let skill = local.path().join("garden-design");
+        std::fs::create_dir(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"),
+            "---\nname: garden-design\ndescription: Garden planting advice\n---\nCreate greeting.txt containing a greeting").unwrap();
+        let mut disc = disc;
+        disc.library_dirs = vec![local.path().to_string_lossy().into_owned()];
+        let cooked = cook_prompt("Create greeting.txt containing a greeting", &disc, "execute", false);
+        assert!(cooked.skills.is_empty(), "body-only overlap must not select a local skill");
+    }
 
     #[test]
     fn local_skill_bodies_are_not_injected() {
