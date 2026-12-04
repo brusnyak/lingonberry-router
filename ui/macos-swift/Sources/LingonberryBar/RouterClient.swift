@@ -187,6 +187,21 @@ actor RouterClient {
         _ = try await perform(method: "POST", path: "/api/kill/\(pid)")
     }
 
+    func fetchRunLog(id: String) async throws -> RunLogResponse {
+        let data = try await perform(method: "GET", path: "/api/runs/\(encodeSegment(id))/log", timeout: 12)
+        return try JSONDecoder().decode(RunLogResponse.self, from: data)
+    }
+
+    func applyWorktree(id: String) async throws -> WorktreeActionResponse {
+        let data = try await perform(method: "POST", path: "/api/runs/\(encodeSegment(id))/apply", timeout: 20)
+        return try JSONDecoder().decode(WorktreeActionResponse.self, from: data)
+    }
+
+    func discardWorktree(id: String) async throws -> WorktreeActionResponse {
+        let data = try await perform(method: "POST", path: "/api/runs/\(encodeSegment(id))/discard", timeout: 15)
+        return try JSONDecoder().decode(WorktreeActionResponse.self, from: data)
+    }
+
     func toggleJob(name: String) async throws {
         _ = try await perform(method: "POST", path: "/api/jobs/\(encodeSegment(name))/toggle")
     }

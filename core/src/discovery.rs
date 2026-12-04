@@ -731,17 +731,16 @@ pub fn provider_models(provider: &str, default_model: &str) -> Vec<String> {
         "google" => &[
             "gemini-2.5-flash",
             "gemini-2.5-pro",
-            "gemini-4-neon",
         ],
         "deepseek" => &[
             "deepseek-chat",
-            "deepseek-v4-flash",
             "deepseek-reasoner",
         ],
         "groq" => &[
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
             "openai/gpt-oss-120b",
             "openai/gpt-oss-20b",
-            "qwen/qwen3.8-27b",
         ],
         _ => &[],
     };
@@ -751,6 +750,44 @@ pub fn provider_models(provider: &str, default_model: &str) -> Vec<String> {
         }
     }
     models
+}
+
+/// Checks whether a requested model id is compatible with a given provider.
+pub fn provider_supports_model(provider: &str, model: &str, discovery: &DiscoveryData) -> bool {
+    let prov = provider.trim();
+    let m = model.trim();
+    if m.is_empty() {
+        return true;
+    }
+    if prov == "openrouter" {
+        return true;
+    }
+    if let Some((_, _, def_m)) = known_provider(prov) {
+        if def_m.is_some_and(|dm| provider_models(prov, dm).iter().any(|id| id == m)) {
+            return true;
+        }
+    }
+    if discovery
+        .keychain_slots
+        .iter()
+        .any(|s| s.provider == prov && s.model.as_deref() == Some(m))
+    {
+        return true;
+    }
+    match prov {
+        "google" => m.starts_with("gemini-"),
+        "deepseek" => m.starts_with("deepseek-"),
+        "nim" => m.starts_with("nvidia/") || m.starts_with("meta/") || m.starts_with("mistralai/"),
+        "groq" => {
+            m.starts_with("llama-")
+                || m.starts_with("openai/gpt-oss-")
+                || m.starts_with("mixtral-")
+                || m.starts_with("gemma2-")
+        }
+        "openai" => m.starts_with("gpt-") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4"),
+        "anthropic" => m.starts_with("claude-"),
+        _ => true,
+    }
 }
 
 /// Configures `pi-rust` safely: instead of writing raw provider API keys into `~/.pi/agent/auth.json`

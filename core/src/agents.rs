@@ -117,14 +117,66 @@ pub fn is_destructive(tokens: &BTreeSet<String>) -> bool {
         .any(|kw| has_word(tokens, kw))
 }
 
+fn is_read_only_analysis_clause(clause: &str) -> bool {
+    let trimmed = clause.trim_start();
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let first = tokens[0].as_str();
+    let verb = if matches!(first, "please" | "can" | "could" | "help") && tokens.len() > 1 {
+        if tokens[1] == "you" && tokens.len() > 2 {
+            tokens[2].as_str()
+        } else {
+            tokens[1].as_str()
+        }
+    } else {
+        first
+    };
+    let analytical = matches!(
+        verb,
+        "explain"
+            | "summarize"
+            | "describe"
+            | "analyze"
+            | "analyse"
+            | "audit"
+            | "review"
+            | "inspect"
+            | "find"
+            | "search"
+            | "grep"
+            | "list"
+            | "count"
+            | "why"
+            | "what"
+            | "how"
+            | "does"
+            | "show"
+            | "check"
+    );
+    if !analytical {
+        return false;
+    }
+    // Never waive explicit shell destructive chains like `rm -rf` even in a question.
+    !(trimmed.contains("rm -rf") || trimmed.contains("rm -fr"))
+}
+
 /// Destructive check on the raw prompt that ignores directly negated words
-/// ("never delete", "do not drop", "don't wipe"). The negation must sit right
-/// before the verb inside the same clause; anything else still needs approval.
+/// ("never delete", "do not drop", "don't wipe") and read-only analytical clauses
+/// ("summarize why tests failed on drop table", "find all rm calls in scripts/").
 pub fn is_destructive_prompt(prompt: &str) -> bool {
     prompt
         .to_ascii_lowercase()
         .split(['.', ',', ';', ':', '!', '?', '\n', '(', ')'])
         .any(|clause| {
+            if is_read_only_analysis_clause(clause) {
+                return false;
+            }
             let words: Vec<&str> = clause
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
                 .filter(|w| !w.is_empty())
@@ -189,6 +241,14 @@ mod negation_tests {
         assert!(d("do not stop, rm the cache"));
         assert!(d("not now but later delete it"));
         assert!(d("rm -rf build"));
+    }
+
+    #[test]
+    fn analytical_mentions_of_destructive_words_pass() {
+        assert!(!d("summarize why tests failed on drop table in migration.sql"));
+        assert!(!d("find all rm calls in scripts/"));
+        assert!(!d("explain what truncate_chars does in storage.rs"));
+        assert!(!d("audit delete endpoint authentication guards"));
     }
 }
 
@@ -540,6 +600,17 @@ pub fn validate_explicit_worker_policy(
     allow_keys: bool,
     allow_paid: bool,
 ) -> Result<(), ReceiptExclusion> {
+    validate_explicit_worker_policy_with_mode(worker, prompt, registry, allow_keys, allow_paid, false)
+}
+
+pub fn validate_explicit_worker_policy_with_mode(
+    worker: &DiscoveredWorker,
+    prompt: &str,
+    registry: &Registry,
+    allow_keys: bool,
+    allow_paid: bool,
+    read_only: bool,
+) -> Result<(), ReceiptExclusion> {
     if registry.is_worker_down(&worker.id) {
         return Err(ReceiptExclusion {
             candidate_id: worker.id.clone(),
@@ -547,8 +618,7 @@ pub fn validate_explicit_worker_policy(
             evidence: "explicit worker is marked unhealthy".into(),
         });
     }
-    let prompt_tokens = word_tokens(prompt);
-    let destructive = is_destructive_prompt(prompt);
+    let destructive = !read_only && is_destructive_prompt(prompt);
     if destructive && !allow_paid {
         return Err(ReceiptExclusion {
             candidate_id: worker.id.clone(),
@@ -660,6 +730,26 @@ pub fn route_prompt_with_context(
     store: Option<&crate::storage::SqliteStore>,
     cwd: Option<&std::path::Path>,
 ) -> Receipt {
+    route_prompt_with_context_mode(
+        prompt, phase, caller, discovery, registry, use_worktree, allow_keys, allow_paid, store,
+        cwd, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn route_prompt_with_context_mode(
+    prompt: &str,
+    phase: &str,
+    caller: Option<&str>,
+    discovery: &DiscoveryData,
+    registry: &Registry,
+    use_worktree: bool,
+    allow_keys: bool,
+    allow_paid: bool,
+    store: Option<&crate::storage::SqliteStore>,
+    cwd: Option<&std::path::Path>,
+    read_only: bool,
+) -> Receipt {
     let workers = registry.list_workers();
     let mut exclusions = Vec::new();
     let mut candidates: Vec<DiscoveredWorker> = workers.clone();
@@ -678,8 +768,7 @@ pub fn route_prompt_with_context(
         candidates.retain(|w| !registry.is_worker_down(&w.id));
     }
 
-    let prompt_tokens = word_tokens(prompt);
-    let destructive = is_destructive_prompt(prompt);
+    let destructive = !read_only && is_destructive_prompt(prompt);
     if destructive {
         let before = candidates.len();
         candidates.retain(|w| w.write_access);
@@ -2011,6 +2100,24 @@ pub fn shared_http_client() -> &'static reqwest::Client {
     })
 }
 
+pub fn interpret_chat_completion_body(
+    body: &serde_json::Value,
+    max_tokens: u64,
+) -> std::result::Result<(String, Option<String>), &'static str> {
+    let content = body["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let finish_reason = body["choices"][0]["finish_reason"]
+        .as_str()
+        .map(str::to_string);
+    if content.trim().is_empty() && finish_reason.as_deref() == Some("length") {
+        let _ = max_tokens;
+        return Err("empty_reasoning_exhaustion");
+    }
+    Ok((redact_secrets(&content), finish_reason))
+}
+
 pub async fn call_provider_api_with_scope(
     base_url: &str,
     key_name: &str,
@@ -2025,49 +2132,54 @@ pub async fn call_provider_api_with_scope(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(240);
-    let max_tokens: u64 = std::env::var("LINGONBERRY_MAX_TOKENS")
+    let base_max_tokens: u64 = std::env::var("LINGONBERRY_MAX_TOKENS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8192);
     let client = shared_http_client();
-    let resp = client
-        .post(&endpoint)
-        .timeout(std::time::Duration::from_secs(timeout_s))
-        .bearer_auth(api_key)
-        .json(&serde_json::json!({
-            "model": model,
-            "messages": [{"role": "user", "content": cooked_prompt}],
-            "max_tokens": max_tokens
-        }))
-        .send()
-        .await?;
 
-    let status = resp.status();
-    if status.as_u16() == 429 || status.is_server_error() {
-        anyhow::bail!("HTTP {}", status.as_u16());
+    let mut budgets = vec![base_max_tokens];
+    if base_max_tokens < 16_384 {
+        budgets.push(16_384);
     }
-    if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        anyhow::bail!(
-            "HTTP {}: {}",
-            status.as_u16(),
-            redact_secrets(&text.chars().take(300).collect::<String>())
-        );
+
+    for (attempt, max_tokens) in budgets.iter().enumerate() {
+        let resp = client
+            .post(&endpoint)
+            .timeout(std::time::Duration::from_secs(timeout_s))
+            .bearer_auth(&api_key)
+            .json(&serde_json::json!({
+                "model": model,
+                "messages": [{"role": "user", "content": cooked_prompt}],
+                "max_tokens": max_tokens
+            }))
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if status.as_u16() == 429 || status.is_server_error() {
+            anyhow::bail!("HTTP {}", status.as_u16());
+        }
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "HTTP {}: {}",
+                status.as_u16(),
+                redact_secrets(&text.chars().take(300).collect::<String>())
+            );
+        }
+        let body: serde_json::Value = resp.json().await?;
+        match interpret_chat_completion_body(&body, *max_tokens) {
+            Ok(pair) => return Ok(pair),
+            Err("empty_reasoning_exhaustion") if attempt + 1 < budgets.len() => continue,
+            Err(_) => {
+                anyhow::bail!(
+                    "empty_reasoning_exhaustion: empty content at max_tokens={max_tokens} (raise LINGONBERRY_MAX_TOKENS)"
+                );
+            }
+        }
     }
-    let body: serde_json::Value = resp.json().await?;
-    let content = body["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let finish_reason = body["choices"][0]["finish_reason"]
-        .as_str()
-        .map(str::to_string);
-    if content.trim().is_empty() && finish_reason.as_deref() == Some("length") {
-        anyhow::bail!(
-            "truncated: empty content at max_tokens={max_tokens} (raise LINGONBERRY_MAX_TOKENS)"
-        );
-    }
-    Ok((redact_secrets(&content), finish_reason))
+    anyhow::bail!("empty_reasoning_exhaustion: exhausted token budgets")
 }
 
 /// Forwards an OpenAI-compatible chat-completions JSON payload from `pi-rust` through an owner
@@ -2582,6 +2694,52 @@ mod tests {
         assert!(is_output_truncated("ok", Some("length")));
         assert!(is_output_truncated("```rust\nfn main() {", None));
         assert!(!is_output_truncated("```rust\nfn main() {}\n```", Some("stop")));
+    }
+
+    #[test]
+    fn empty_content_at_length_classifies_reasoning_exhaustion() {
+        let exhausted = serde_json::json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": { "role": "assistant", "content": "", "reasoning_content": "thinking..." }
+            }]
+        });
+        assert_eq!(
+            interpret_chat_completion_body(&exhausted, 8192).unwrap_err(),
+            "empty_reasoning_exhaustion"
+        );
+        let ok = serde_json::json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "verified output" }
+            }]
+        });
+        assert_eq!(
+            interpret_chat_completion_body(&ok, 16384).unwrap().0,
+            "verified output"
+        );
+    }
+
+    #[test]
+    fn read_only_mode_bypasses_destructive_guard() {
+        let reg = Registry::new(&DiscoveryData {
+            agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(), library_dirs: vec![],
+            ssh_hosts: vec![], git_projects: vec![], browsers: vec![], stores: vec![], keychain_slots: vec![],
+        }, &Config::default());
+        let worker = crate::types::DiscoveredWorker {
+            id: "codex".into(), agent: "codex".into(), key_name: None, provider: "codex".into(), base_url: None,
+            model: None, write_access: true, path: Some("/bin/true".into()), cost_tier: crate::types::KeyCostTier::Local,
+            is_remote: false, ssh_host: None, tunnel_port: None, capabilities: Vec::new(),
+        };
+        assert!(validate_explicit_worker_policy_with_mode(
+            &worker,
+            "delete every temporary artifact?",
+            &reg,
+            true,
+            false,
+            true
+        )
+        .is_ok());
     }
 
     #[test]

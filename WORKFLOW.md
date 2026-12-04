@@ -57,7 +57,7 @@ Output: a JSON routing receipt with selected worker, model, exclusions, alternat
     "Review this PR for performance" \
     "Review this PR for correctness" \
     --worker pi:deepseek \
-    --model deepseek-v4-flash \
+    --model deepseek-chat \
     --gate test
 ```
 
@@ -69,22 +69,22 @@ For parallel fanout / DAG branches with disjoint `path_globs` + gate checks.
 
 | Executor | Model | Best for |
 |----------|-------|----------|
-| `pi:deepseek` | `deepseek-v4-flash` | Coding, fast turns |
-| `pi:nim` | `nemotron-3.5-bolt-e4b` | Coding, low latency |
-| `pi:nim` | `nemotron-3.5-super-vl-120b-a12b` | Vision + reasoning |
+| `pi:deepseek` | `deepseek-chat` | Coding, fast turns |
+| `pi:nim` | `nvidia/nemotron-3.5-bolt-e4b` | Coding, low latency |
+| `pi:nim` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Vision + reasoning |
 | `pi:groq` | `llama-3.3-70b-versatile` | General, cheap |
 
 ```bash
 # Single task to a specific worker
 ./target/release/lingonberry-core run "Fix the timeout bug" \
     --worker pi:deepseek \
-    --model deepseek-v4-flash \
+    --model deepseek-chat \
     --gate test
 
 # Same prompt to N workers in parallel (NIM pool rotates keys)
 ./target/release/lingonberry-core fanout "Summarize this doc" "Summarize this doc" \
-    --model pi:nim \
-    --model nemotron-3.5-bolt-e4b
+    --worker pi:nim \
+    --model nvidia/nemotron-3.5-bolt-e4b
 ```
 
 ---

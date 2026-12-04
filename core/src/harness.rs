@@ -291,6 +291,217 @@ impl WorktreeHandle {
         }
     }
 
+    fn base_head_rev(&self) -> Option<String> {
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&self.repo_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn changed_files(&self) -> Vec<String> {
+        let mut files: Vec<String> = self
+            .diff_summary()
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.get(3..).unwrap_or(line).trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+            .collect();
+        if let Some(base_rev) = self.base_head_rev() {
+            if let Ok(out) = Command::new("git")
+                .args(["diff", "--name-only", &base_rev])
+                .current_dir(&self.worktree_path)
+                .output()
+            {
+                if out.status.success() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let f = line.trim();
+                        if !f.is_empty() && !files.iter().any(|existing| existing == f) {
+                            files.push(f.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        files
+    }
+
+    pub fn diff_patch(&self, max_bytes: usize) -> String {
+        let _ = Command::new("git")
+            .args(["add", "-N", "."])
+            .current_dir(&self.worktree_path)
+            .output();
+        let target_rev = self.base_head_rev().unwrap_or_else(|| "HEAD".to_string());
+        let Ok(out) = Command::new("git")
+            .args(["diff", &target_rev])
+            .current_dir(&self.worktree_path)
+            .output()
+        else {
+            return String::new();
+        };
+        let full = String::from_utf8_lossy(&out.stdout).to_string();
+        if full.len() <= max_bytes {
+            full
+        } else {
+            let cut: String = full.chars().take(max_bytes.min(full.len())).collect();
+            format!("{cut}\n... [truncated]")
+        }
+    }
+
+    /// Commits pending changes inside the detached worktree into a temporary commit so
+    /// `git merge-tree --write-tree` and `apply_to_base` can operate without touching base branches.
+    fn snapshot_worktree_commit(&self) -> Result<Option<String>, String> {
+        let add = Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&self.worktree_path)
+            .output()
+            .map_err(|e| format!("git add failed: {e}"))?;
+        if !add.status.success() {
+            return Err(String::from_utf8_lossy(&add.stderr).trim().to_string());
+        }
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&self.worktree_path)
+            .output()
+            .map_err(|e| format!("git status failed: {e}"))?;
+        let base_head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&self.repo_root)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        let wt_head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&self.worktree_path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+
+        let has_uncommitted = !String::from_utf8_lossy(&status.stdout).trim().is_empty();
+        if has_uncommitted {
+            let commit = Command::new("git")
+                .args([
+                    "-c", "user.name=Lingonberry Router",
+                    "-c", "user.email=lingonberry@local",
+                    "commit", "--no-gpg-sign", "-q", "-m", "lingonberry-worktree-snapshot",
+                ])
+                .current_dir(&self.worktree_path)
+                .output()
+                .map_err(|e| format!("git commit snapshot failed: {e}"))?;
+            if !commit.status.success() {
+                return Err(String::from_utf8_lossy(&commit.stderr).trim().to_string());
+            }
+            let rev = Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&self.worktree_path)
+                .output()
+                .map_err(|e| format!("git rev-parse failed: {e}"))?;
+            return Ok(Some(String::from_utf8_lossy(&rev.stdout).trim().to_string()));
+        }
+        if wt_head.is_some() && wt_head != base_head {
+            return Ok(wt_head);
+        }
+        Ok(None)
+    }
+
+    /// Previews whether this worktree contains changes and merges cleanly against current base `HEAD`
+    /// using `git merge-tree --write-tree`. Returns `"clean_noop"`, `"ready_to_apply"`, or `Err("conflict: ...")`.
+    pub fn preview_merge(&self) -> Result<&'static str, String> {
+        let Some(wt_rev) = self.snapshot_worktree_commit()? else {
+            return Ok("clean_noop");
+        };
+        let mt = Command::new("git")
+            .args(["merge-tree", "--write-tree", "HEAD", &wt_rev])
+            .current_dir(&self.repo_root)
+            .output()
+            .map_err(|e| format!("git merge-tree failed: {e}"))?;
+        if mt.status.success() {
+            Ok("ready_to_apply")
+        } else {
+            let detail = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&mt.stdout),
+                String::from_utf8_lossy(&mt.stderr)
+            );
+            Err(format!("conflict: {}", detail.trim().chars().take(300).collect::<String>()))
+        }
+    }
+
+    pub fn apply_to_base(&self) -> Result<(), String> {
+        match self.preview_merge()? {
+            "clean_noop" => {
+                self.cleanup();
+                return Ok(());
+            }
+            _ => {}
+        }
+        let base_dirty = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&self.repo_root)
+            .output()
+            .map_err(|e| format!("git status failed: {e}"))?;
+        if !String::from_utf8_lossy(&base_dirty.stdout).trim().is_empty() {
+            return Err("base repository has uncommitted changes; commit or stash before applying worktree".into());
+        }
+        let wt_rev = self
+            .snapshot_worktree_commit()?
+            .ok_or_else(|| "no worktree commit found to apply".to_string())?;
+        let base_head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&self.repo_root)
+            .output()
+            .map_err(|e| format!("git rev-parse failed: {e}"))?;
+        let base_rev = String::from_utf8_lossy(&base_head.stdout).trim().to_string();
+        let diff = Command::new("git")
+            .args(["diff", "--binary", &base_rev, &wt_rev])
+            .current_dir(&self.repo_root)
+            .output()
+            .map_err(|e| format!("git diff failed: {e}"))?;
+        if !diff.status.success() {
+            return Err(String::from_utf8_lossy(&diff.stderr).trim().to_string());
+        }
+        use std::io::Write;
+        let mut apply_cmd = Command::new("git")
+            .args(["apply", "--3way", "--index"])
+            .current_dir(&self.repo_root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("git apply spawn failed: {e}"))?;
+        if let Some(mut stdin) = apply_cmd.stdin.take() {
+            stdin
+                .write_all(&diff.stdout)
+                .map_err(|e| format!("git apply stdin failed: {e}"))?;
+        }
+        let apply_out = apply_cmd
+            .wait_with_output()
+            .map_err(|e| format!("git apply wait failed: {e}"))?;
+        if !apply_out.status.success() {
+            return Err(format!(
+                "apply conflict: {}",
+                String::from_utf8_lossy(&apply_out.stderr).trim()
+            ));
+        }
+        let _ = Command::new("git")
+            .args(["reset", "-q", "HEAD"])
+            .current_dir(&self.repo_root)
+            .output();
+        self.cleanup();
+        Ok(())
+    }
+
     pub fn cleanup(&self) {
         let _ = Command::new("git")
             .args([
@@ -479,5 +690,36 @@ mod tests {
         assert_eq!(infer_cost_tier("openai", None), KeyCostTier::MeteredPaid);
         assert_eq!(infer_cost_tier("anthropic", None), KeyCostTier::MeteredPaid);
         assert_eq!(infer_cost_tier("ollama", None), KeyCostTier::Local);
+    }
+
+    #[test]
+    fn worktree_preview_merge_and_apply_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str], dir: &Path| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git run");
+            assert!(st.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&st.stderr));
+        };
+        git(&["init", "-q"], &repo);
+        git(&["config", "user.name", "Test"], &repo);
+        git(&["config", "user.email", "test@local"], &repo);
+        std::fs::write(repo.join("notes.txt"), "base line\n").unwrap();
+        git(&["add", "notes.txt"], &repo);
+        git(&["commit", "-q", "-m", "init"], &repo);
+
+        std::env::set_var("LINGONBERRY_HOME", tmp.path().join("lb_home"));
+        let wt = WorktreeHandle::create("wt-test-1", &repo).unwrap();
+        assert_eq!(wt.preview_merge().unwrap(), "clean_noop");
+
+        std::fs::write(wt.worktree_path.join("notes.txt"), "base line\nadded by worker\n").unwrap();
+        assert_eq!(wt.preview_merge().unwrap(), "ready_to_apply");
+        wt.apply_to_base().unwrap();
+        let merged = std::fs::read_to_string(repo.join("notes.txt")).unwrap();
+        assert!(merged.contains("added by worker"));
     }
 }

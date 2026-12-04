@@ -1,6 +1,8 @@
 # Lingonberry Router — Ideal-State Architecture & Engineering Review
 
-**Status:** Proposed architecture, not an implementation claim  
+> **Superseded (2026-12-04):** See [`docs/STUDIO-HANDOFF.md`](./STUDIO-HANDOFF.md) (reliability acceptance criteria & owner goals) and [`docs/ORCHESTRATION-AND-REUSE.md`](./ORCHESTRATION-AND-REUSE.md) (current self-critique, reuse architecture, full user journey, and all utilizations).
+
+**Status:** Historical architecture baseline (superseded)  
 **Reviewed:** 2026-11-26  
 **Baseline:** `main` at review time  
 **Purpose:** Define the product boundary, identify verified gaps, and sequence the work needed for reliable long-prompt, multi-topic orchestration on both frontier and small models.

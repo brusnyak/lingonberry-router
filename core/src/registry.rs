@@ -654,6 +654,10 @@ impl Registry {
                     last_used_at: Some(k.last_used_at),
                     observed_rpm_limit: k.observed_rpm_limit,
                     observed_rpm_remaining: k.observed_rpm_remaining,
+                    success_rate_24h: None,
+                    top_error_24h: None,
+                    configured_model: None,
+                    healthy: None,
                 }
             })
             .collect()

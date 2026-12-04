@@ -111,6 +111,22 @@ What `lingonberry check` does in milliseconds:
    ```
 4. **Compact `< 1.5 KB` Brief**: Embeds up to 3 ranked skills/commands/hooks/loops for the requested task (or abstains cleanly).
 
+### Unbloat `CLAUDE.md` & Clean Install on macOS
+
+To minimize initial session context before testing locally on your Mac:
+
+1. Trim global `~/.claude/CLAUDE.md` and project `CLAUDE.md` to `< 1 KB` of non-discoverable rules, moving project workflows into cold skills/docs indexed by Lingonberry.
+2. Pull the clean branch on macOS and install/upgrade from source in one step:
+   ```sh
+   ./scripts/install_mac.sh
+   ```
+3. Audit always-loaded prompt bloat and archive stale skills into Lingonberry's cold vault:
+   ```sh
+   lingonberry check .
+   lingonberry check --apply --all-stale
+   lingonberry doctor
+   ```
+
 ---
 
 ## Lean Context & Reliable Selection
@@ -124,14 +140,14 @@ What `lingonberry check` does in milliseconds:
 
 ## Workers & Reranker
 
-| Worker | Backend | Default / Notable Models |
+| Worker | Backend | Default / Supported Models |
 |---|---|---|
-| `pi:nim` | NVIDIA NIM pool | `nvidia/nemotron-3-ultra-550b-a55b`, `nvidia/nemotron-3.5-super-vl-120b-a12b`, `nvidia/nemotron-3.5-bolt-e4b`, `nvidia/nemotron-3.5-rerank-1b` |
-| `pi:google` | Google AI Studio | `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-4-neon` |
-| `pi:deepseek` | DeepSeek | `deepseek-chat`, `deepseek-v4-flash`, `deepseek-reasoner` |
+| `pi:nim` | NVIDIA NIM pool | `nvidia/nemotron-3.5-super-vl-120b-a12b`, `nvidia/nemotron-3-ultra-550b-a55b`, `nvidia/nemotron-3.5-bolt-e4b`, `nvidia/nemotron-3.5-rerank-1b` |
+| `pi:google` | Google AI Studio | `gemini-2.5-flash`, `gemini-2.5-pro` |
+| `pi:deepseek` | DeepSeek | `deepseek-chat`, `deepseek-reasoner` |
 | `pi:groq` | Groq | `llama-3.3-70b-versatile`, `llama-3.1-8b-instant` |
 | `pi:openrouter` | OpenRouter | `openrouter/auto` (`metered_paid`, requires `--approve`) |
-| `claude`, `codex`, `opencode`, `kilo`, `omp` | Local CLI agents | Own auth; can use Lingonberry cleanly via `lingonberry check .` or MCP `lb_*` tools |
+| `claude`, `codex`, `opencode`, `kilo`, `omp` | Local CLI agents | Own auth; use Lingonberry via `lingonberry check .` or MCP `lb_*` tools |
 
 ---
 
@@ -144,34 +160,31 @@ State lives in `~/.lingonberry` (override via `$LINGONBERRY_HOME`). Both `lingon
 | `check [path] [task] [--apply --archive ...] [--restore <name>] [--json]` | Audit prompt bloat & unused skills, apply cold-vault archival on approval, or embed `< 1.5 KB` brief |
 | `init [--force] [--yes]` | Initialize `~/.lingonberry`, starter harness, `api.token`, and proxy setup |
 | `brief "<task>" [--hook] [--rerank]` | Top-3 ranked assets + failure hints capped under `1500` bytes |
-| `doctor` | Readiness & health JSON report (`exit 1` on critical issues) |
+| `doctor [--strict] [--cwd <path>]` | Readiness, 24h per-worker success rate, and worker reachability check (`exit 1` when configured workers cannot answer) |
 | `discover` | List detected agents, redacted key slots, providers, and workers |
-| `route "<prompt>" [--worktree] [--approve]` | Dry-run routing decision with receipt |
-| `run "<prompt>" [--worker <id>] [--gate <cmd>] [--worktree] [--read-only] [--approve]` | Execute one verified run |
-| `fanout "<p1>" "<p2>" [--approve]` | Parallel worker dispatch |
-| `serve [127.0.0.1:8799]` | Authenticated loopback HTTP daemon |
+| `route "<prompt>" [--worktree] [--read-only] [--approve]` | Dry-run routing decision with receipt |
+| `run "<prompt>" [--worker <id>] [--model <id>] [--gate <cmd>] [--worktree] [--read-only] [--approve]` | Execute one run (`done` requires passing gate; ungated completion records `unverified`) |
+| `fanout "<p1>" "<p2>" [--worker <id>] [--model <id>] [--gate <cmd>] [--worktree] [--read-only] [--approve]` | Parallel worker dispatch (honors explicit `--worker`/`--model` or rejects mismatch) |
+| `inspect <run-id>` | Print full session trace, streamed log tail, and worktree diff/changed files |
+| `kill <run-id \| pid>` | Terminate an active run and its child process group (`state = killed`) |
+| `serve [127.0.0.1:8799]` | Authenticated loopback HTTP daemon (`/api/runs/:id/log`, `/apply`, `/discard`, `/api/kill/:pid`, `/api/doctor`, `/api/check`) |
 | `self-config [--apply \| --remove]` | Inspect, apply, or reverse MCP + `UserPromptSubmit` hook wiring |
-| `mcp` | Lean 5-tool JSON-RPC 2.0 stdio MCP server |
+| `mcp` | Lean 5-tool JSON-RPC 2.0 stdio MCP server (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_status`) |
 
 ---
 
-Attach reference text separately from the instruction for read-only local workers:
+### Execution Guarantees, Sandboxing & Timeouts
 
-```bash
-lingonberry-core run "Summarize the attached reference" --worker codex --read-only \
-  --reference-file ./notes.txt
-```
-
-`--reference-file` is repeatable (8 files, 64 KiB encoded total). It requires
-`--read-only` and enforced Seatbelt or Bubblewrap isolation; unsupported workers
-and sandbox failures block execution. References are delimited untrusted JSON data;
-the destructive-instruction guard remains unchanged. Write runs reject attachments.
-Seatbelt work directories resolving to `/` are rejected.
-
-One-shot execution uses `cli_timeout_s` in `config.json` (default 300 seconds,
-clamped to 5–3600). A total deadline adds 30 seconds for completion; the watchdog
-waits at least `cli_timeout_s` plus 60 seconds before recovering a silent run.
-No streaming output is required to remain active during that budget.
+- **Verified vs. Unverified**: A run is marked `done` **only** when a verification gate runs and passes (`--gate test|build|gitleaks|<cmd>`). Runs completing without a gate are recorded as `unverified`. User-terminated runs record `killed`.
+- **Strict Explicit Routing**: Passing `--worker` or `--model` (CLI `run`/`fanout`, MCP `lb_run`/`lb_fanout`, or `/v1/chat/completions`) pins the target strictly and returns an explicit error instead of silently falling back to another provider.
+- **Destructive-Word Guard**: AST/context-aware destructive detection catches real dangerous operations while allowing read-only prompts (`--read-only` or inspection queries) that merely mention such terms.
+- **Reference Attachments**: Attach untrusted read-only reference files cleanly on local workers:
+  ```bash
+  lingonberry-core run "Summarize the attached reference" --worker codex --read-only \
+    --reference-file ./notes.txt
+  ```
+  `--reference-file` is repeatable (8 files, 64 KiB encoded total), requires `--read-only` and Seatbelt/Bubblewrap isolation, and is rejected on write runs or `/` working directories.
+- **Timeouts & Streaming Heartbeat**: One-shot CLI execution uses `cli_timeout_s` in `config.json` (default `300s`, clamped `5–3600`) plus a `30s` total completion budget. Streamed stdout/stderr chunks update the run's live log and `last_activity_ts` heartbeat so the anti-stall watchdog (`stall_timeout_s`, default `120s`, clamped `30–3600`) only recovers genuinely silent or dead processes.
 
 ## Evals
 

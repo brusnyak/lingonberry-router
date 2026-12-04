@@ -48,6 +48,8 @@ pub enum RunState {
     Leased,
     Running,
     Done,
+    Unverified,
+    Killed,
     Failed,
     Blocked,
     Escalated,
@@ -60,6 +62,8 @@ impl RunState {
             RunState::Leased => "leased",
             RunState::Running => "running",
             RunState::Done => "done",
+            RunState::Unverified => "unverified",
+            RunState::Killed => "killed",
             RunState::Failed => "failed",
             RunState::Blocked => "blocked",
             RunState::Escalated => "escalated",
@@ -72,6 +76,8 @@ impl RunState {
             "leased" => RunState::Leased,
             "running" => RunState::Running,
             "done" => RunState::Done,
+            "unverified" => RunState::Unverified,
+            "killed" => RunState::Killed,
             "blocked" => RunState::Blocked,
             "escalated" => RunState::Escalated,
             _ => RunState::Failed,
@@ -165,6 +171,16 @@ pub struct Run {
     pub patch_proposal_ids: Vec<String>,
     #[serde(default)]
     pub stall_count: u32,
+    #[serde(default)]
+    pub failure_class: Option<String>,
+    #[serde(default)]
+    pub log_path: Option<String>,
+    #[serde(default)]
+    pub pgid: Option<u32>,
+    #[serde(default)]
+    pub last_activity_at: Option<String>,
+    #[serde(default)]
+    pub worktree_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +218,14 @@ pub struct WorkerStatus {
     pub observed_rpm_limit: Option<usize>,
     #[serde(default)]
     pub observed_rpm_remaining: Option<usize>,
+    #[serde(default)]
+    pub success_rate_24h: Option<f64>,
+    #[serde(default)]
+    pub top_error_24h: Option<String>,
+    #[serde(default)]
+    pub configured_model: Option<String>,
+    #[serde(default)]
+    pub healthy: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,6 +284,14 @@ pub struct SessionRow {
     pub recall_hits: Vec<String>,
     #[serde(default)]
     pub stall_count: u32,
+    #[serde(default)]
+    pub failure_class: Option<String>,
+    #[serde(default)]
+    pub log_path: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub worktree_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

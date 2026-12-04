@@ -832,9 +832,11 @@ struct ProvidersCard: View {
                                     .foregroundStyle(theme.textDim)
                                     .padding(.top, 2)
                                 ForEach(group.keys) { key in
+                                    let isHealthy = key.healthy ?? !key.isCooling
+                                    let dotColor = key.isCooling ? theme.warn : (isHealthy ? theme.ok : theme.err)
                                     HStack(spacing: 6) {
                                         Circle()
-                                            .fill(key.isCooling ? theme.warn : theme.ok)
+                                            .fill(dotColor)
                                             .frame(width: 5, height: 5)
                                         Text(key.name)
                                             .font(mono(10))
@@ -847,9 +849,16 @@ struct ProvidersCard: View {
                                                 .foregroundStyle(theme.warn)
                                         }
                                         Spacer(minLength: 4)
-                                        Text(key.isCooling ? "\(key.cooling_remaining_s)s" : (key.inflight > 0 ? "\(key.inflight) live" : key.status))
+                                        if let rate = key.success_rate_24h, key.calls_24h > 0 {
+                                            let pct = Int((rate * 100.0).rounded())
+                                            Text("\(pct)%")
+                                                .font(mono(9, .medium))
+                                                .monospacedDigit()
+                                                .foregroundStyle(pct >= 80 ? theme.ok : (pct >= 50 ? theme.warn : theme.err))
+                                        }
+                                        Text(key.isCooling ? "\(key.cooling_remaining_s)s" : (key.inflight > 0 ? "\(key.inflight) live" : (key.healthy == false ? "down" : key.status)))
                                             .font(mono(9.5))
-                                            .foregroundStyle(key.isCooling ? theme.warn : theme.textDim)
+                                            .foregroundStyle(key.isCooling ? theme.warn : (key.healthy == false ? theme.err : theme.textDim))
                                     }
                                 }
                             }
@@ -1151,8 +1160,8 @@ struct SessionsView: View {
         let all = store.sessions
         switch filter {
         case "running": return all.filter { $0.state == "running" || $0.state == "leased" }
-        case "blocked": return all.filter { $0.state == "blocked" || $0.state == "failed" || $0.state == "escalated" }
-        case "done": return all.filter { $0.state == "done" }
+        case "blocked": return all.filter { $0.state == "blocked" || $0.state == "failed" || $0.state == "escalated" || $0.state == "killed" }
+        case "done": return all.filter { $0.state == "done" || $0.state == "unverified" }
         default: return all
         }
     }
@@ -1166,17 +1175,24 @@ struct SessionsView: View {
                 Spacer()
                 tab("all", store.sessions.count)
                 tab("running", store.sessions.filter { $0.state == "running" || $0.state == "leased" }.count)
-                tab("blocked", store.sessions.filter { $0.state == "blocked" || $0.state == "failed" || $0.state == "escalated" }.count)
-                tab("done", store.sessions.filter { $0.state == "done" }.count)
+                tab("blocked", store.sessions.filter { $0.state == "blocked" || $0.state == "failed" || $0.state == "escalated" || $0.state == "killed" }.count)
+                tab("done", store.sessions.filter { $0.state == "done" || $0.state == "unverified" }.count)
             }
 
             VStack(spacing: 6) {
                 ForEach(Array(visible.prefix(expanded == nil ? 8 : 20))) { session in
+                    let livePid = store.liveWorkers.first(where: { $0.run_id == session.id })?.pid
                     SessionRowView(
                         session: session,
+                        store: store,
+                        livePid: livePid,
                         expanded: store.expandedSession == session.id,
                         onToggle: {
-                            store.expandedSession = (store.expandedSession == session.id) ? nil : session.id
+                            let willExpand = (store.expandedSession != session.id)
+                            store.expandedSession = willExpand ? session.id : nil
+                            if willExpand {
+                                Task { await store.loadRunLog(id: session.id) }
+                            }
                         }
                     )
                 }
@@ -1213,6 +1229,8 @@ struct SessionsView: View {
 
 struct SessionRowView: View {
     let session: SessionRow
+    @ObservedObject var store: RouterStore
+    let livePid: Int?
     let expanded: Bool
     var onToggle: () -> Void
 
@@ -1229,7 +1247,8 @@ struct SessionRowView: View {
     private var stateColor: Color {
         switch session.state {
         case "done": return theme.ok
-        case "running", "leased": return theme.warn
+        case "unverified", "running", "leased": return theme.warn
+        case "killed": return theme.textMuted
         default: return theme.err
         }
     }
@@ -1303,6 +1322,21 @@ struct SessionRowView: View {
                         .font(mono(9.5))
                         .foregroundStyle(stateColor)
 
+                    if isActive, let pid = livePid, pid > 0 {
+                        Button("Kill") {
+                            Task { await store.killWorker(pid: pid) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(mono(9, .semibold))
+                        .foregroundStyle(theme.err)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.err.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .focusable(false)
+                        .help("Kill live worker and process group")
+                    }
+
                     if isActive {
                         TimelineView(.periodic(from: .now, by: 1)) { ctx in
                             let liveS = max(session.duration_s, max(0, ctx.date.timeIntervalSince1970 - session.ts))
@@ -1329,7 +1363,7 @@ struct SessionRowView: View {
 
             Text(summaryLine)
                 .font(mono(10.5))
-                .foregroundStyle(session.state == "done" ? theme.text.opacity(0.88) : stateColor.opacity(0.92))
+                .foregroundStyle((session.state == "done" || session.state == "unverified") ? theme.text.opacity(0.88) : stateColor.opacity(0.92))
                 .lineLimit(expanded ? 4 : 1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1380,7 +1414,73 @@ struct SessionRowView: View {
                 if let rid = session.receipt_id {
                     keyValue("receipt", String(rid.prefix(8)))
                 }
+                if let fc = session.failure_class, !fc.isEmpty {
+                    tag("class", fc)
+                }
+                if let wts = (store.runLogsById[session.id]?.worktree_status ?? session.worktree_status), !wts.isEmpty {
+                    tag("worktree", wts)
+                }
                 Spacer()
+            }
+
+            let logResp = store.runLogsById[session.id]
+            let wtStatus = logResp?.worktree_status ?? session.worktree_status
+            let wtPath = logResp?.worktree_path ?? session.worktree_path
+            let canReviewWorktree = (wtPath != nil && !(wtPath?.isEmpty ?? true))
+                && wtStatus != "applied"
+                && wtStatus != "discarded"
+
+            if canReviewWorktree || (isActive && livePid != nil) {
+                HStack(spacing: 8) {
+                    if isActive, let pid = livePid, pid > 0 {
+                        Button("Kill Run") {
+                            Task { await store.killWorker(pid: pid) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(mono(9.5, .semibold))
+                        .foregroundStyle(theme.card)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(theme.err)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                    if canReviewWorktree {
+                        Button("Apply Worktree") {
+                            Task { await store.applyWorktree(id: session.id) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(mono(9.5, .semibold))
+                        .foregroundStyle(theme.card)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(theme.ok)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                        .disabled(store.isBusyAction)
+
+                        Button("Discard Worktree") {
+                            Task { await store.discardWorktree(id: session.id) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(mono(9.5, .medium))
+                        .foregroundStyle(theme.err)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(theme.err.opacity(0.12))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                        .disabled(store.isBusyAction)
+                    }
+                    Button("Refresh Log") {
+                        Task { await store.loadRunLog(id: session.id) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .medium))
+                    .foregroundStyle(theme.textMuted)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(theme.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                    Spacer()
+                }
             }
 
             if let output = session.output, !output.isEmpty {
@@ -1422,6 +1522,67 @@ struct SessionRowView: View {
                 Text("No worker output recorded")
                     .font(mono(9.5))
                     .foregroundStyle(theme.textDim)
+            }
+
+            if let logResp = logResp {
+                if !logResp.changed_files.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Changed files (\(logResp.changed_files.count))")
+                            .font(mono(9.5))
+                            .foregroundStyle(theme.textDim)
+                        Text(logResp.changed_files.prefix(10).joined(separator: "\n"))
+                            .font(mono(9.5))
+                            .foregroundStyle(theme.textMuted)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                            .background(theme.card)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                }
+                if !logResp.log.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text("Session log tail")
+                                .font(mono(9.5))
+                                .foregroundStyle(theme.textDim)
+                            Spacer()
+                            Button("Reload") {
+                                Task { await store.loadRunLog(id: session.id) }
+                            }
+                            .buttonStyle(.plain)
+                            .font(mono(9, .medium))
+                            .foregroundStyle(theme.accent)
+                        }
+                        Text(String(logResp.log.suffix(2400)))
+                            .font(mono(9.5))
+                            .foregroundStyle(theme.textMuted)
+                            .lineLimit(12)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                            .background(theme.card)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                }
+                if let diff = logResp.diff, !diff.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Worktree diff")
+                            .font(mono(9.5))
+                            .foregroundStyle(theme.textDim)
+                        Text(String(diff.prefix(2400)))
+                            .font(mono(9))
+                            .foregroundStyle(theme.textMuted)
+                            .lineLimit(12)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                            .background(theme.card)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                }
             }
 
             if !session.steps.isEmpty {
@@ -1539,10 +1700,16 @@ struct CompactPopoverBody: View {
 
     private var compactIdleView: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 8) {
                 Text("Router Status")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.text)
+                if store.completedCount + store.failedCount > 0 {
+                    Text("\(store.completedCount) ok · \(store.failedCount) fail (\(store.successPct))")
+                        .font(mono(9.5))
+                        .foregroundStyle(theme.textDim)
+                        .monospacedDigit()
+                }
                 Spacer()
                 if let skills = store.snapshot?.indexed_skills_count {
                     Text("\(skills) indexed · Idle")
@@ -1658,23 +1825,46 @@ struct CompactPopoverBody: View {
             Divider().background(theme.borderSoft)
 
             VStack(alignment: .leading, spacing: 5) {
-                Text("Recent Sessions")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.text)
+                HStack {
+                    Text("Recent Sessions")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(theme.text)
+                    Spacer()
+                    Button("Dashboard") {
+                        store.menuBarLayout = .classic
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .medium))
+                    .foregroundStyle(theme.accent)
+                    .focusable(false)
+                }
                 ForEach(Array(store.sessions.prefix(5))) { sess in
                     let timeStr = Date(timeIntervalSince1970: sess.ts).formatted(.dateTime.hour().minute().second())
                     let badge = sess.state == "done" ? "[OK]" : "[\(sess.state.uppercased())]"
-                    HStack(spacing: 6) {
-                        Text("\(timeStr) -> \(String(format: "%.1fs", sess.duration_s)) \(badge)")
-                            .font(mono(10))
-                            .foregroundStyle(sess.state == "done" ? theme.textMuted : theme.warn)
-                            .monospacedDigit()
-                        Spacer()
-                        Text(sess.worker)
-                            .font(mono(9.5))
-                            .foregroundStyle(theme.textDim)
-                            .lineLimit(1)
+                    let rowColor: Color = sess.state == "done" ? theme.ok : ((sess.state == "unverified" || sess.state == "running" || sess.state == "leased") ? theme.warn : (sess.state == "killed" ? theme.textDim : theme.err))
+                    Button(action: {
+                        store.expandedSession = sess.id
+                        store.menuBarLayout = .classic
+                        Task { await store.loadRunLog(id: sess.id) }
+                    }) {
+                        HStack(spacing: 6) {
+                            Text("\(timeStr) -> \(String(format: "%.1fs", sess.duration_s)) \(badge)")
+                                .font(mono(10))
+                                .foregroundStyle(rowColor)
+                                .monospacedDigit()
+                            Spacer()
+                            Text(sess.worker)
+                                .font(mono(9.5))
+                                .foregroundStyle(theme.textDim)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8.5))
+                                .foregroundStyle(theme.textDim)
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .focusable(false)
                 }
             }
         }
@@ -1812,6 +2002,17 @@ struct CompactPopoverBody: View {
             }
 
             HStack(spacing: 8) {
+                Button("Dashboard") {
+                    store.menuBarLayout = .classic
+                }
+                .buttonStyle(.plain)
+                .font(mono(10, .medium))
+                .foregroundStyle(theme.accent)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(theme.accentWash)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
                 Button("Setup") {
                     store.setupTab = .selfConfig
                     store.showSetup = true
@@ -1844,16 +2045,30 @@ struct CompactPopoverBody: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(theme.text)
                 ForEach(Array(store.sessions.prefix(4))) { sess in
-                    HStack(spacing: 8) {
-                        Text(sess.prompt)
-                            .font(mono(10))
-                            .foregroundStyle(theme.text)
-                            .lineLimit(1)
-                        Spacer()
-                        Text(sess.gate_status == "passed" ? "Verified" : sess.state.capitalized)
-                            .font(mono(9.5, .semibold))
-                            .foregroundStyle(sess.gate_status == "passed" || sess.state == "done" ? theme.ok : theme.warn)
+                    let statusLabel = sess.state == "done" ? "Verified" : sess.state.capitalized
+                    let statusColor: Color = sess.state == "done" ? theme.ok : ((sess.state == "unverified" || sess.state == "running" || sess.state == "leased") ? theme.warn : (sess.state == "killed" ? theme.textMuted : theme.err))
+                    Button(action: {
+                        store.expandedSession = sess.id
+                        store.menuBarLayout = .classic
+                        Task { await store.loadRunLog(id: sess.id) }
+                    }) {
+                        HStack(spacing: 8) {
+                            Text(sess.prompt)
+                                .font(mono(10))
+                                .foregroundStyle(theme.text)
+                                .lineLimit(1)
+                            Spacer()
+                            Text(statusLabel)
+                                .font(mono(9.5, .semibold))
+                                .foregroundStyle(statusColor)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8.5))
+                                .foregroundStyle(theme.textDim)
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .focusable(false)
                 }
             }
         }

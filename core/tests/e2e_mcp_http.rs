@@ -602,3 +602,241 @@ async fn http_check_and_mcp_check_audit_enforces_auth_and_scans_bloat() {
     assert!(mcp_json["summary"]["active_skills_count"].as_u64().unwrap() >= 1);
 }
 
+#[tokio::test]
+async fn mcp_fanout_honors_explicit_worker_model_and_rejects_incompatible_model() {
+    let mut keys = BTreeMap::new();
+    keys.insert("nim".into(), vec!["NIM_1".into(), "NIM_2".into()]);
+    keys.insert("groq".into(), vec!["GROQ_API_KEY".into()]);
+    let disc = DiscoveryData {
+        agents: vec![],
+        keys,
+        providers: BTreeMap::new(),
+        library_dirs: vec![],
+        ssh_hosts: vec![],
+        git_projects: vec![],
+        browsers: vec![],
+        stores: vec![],
+        keychain_slots: vec![],
+    };
+    let state = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+
+    // 1. Explicit worker=pi:nim + model + read_only=true is honored across all branches and reports unverified without gate
+    let ok_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "lb_fanout",
+                "arguments": {
+                    "prompts": ["inspect auth module", "inspect db module"],
+                    "worker": "pi:nim",
+                    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                    "read_only": true,
+                    "wait_ms": 3000
+                }
+            }
+        }),
+        &state,
+    )
+    .await;
+    let ok_json: Value =
+        serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ok_json["ok"], true);
+    let runs = ok_json["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    for r in runs {
+        assert_eq!(r["worker"], "pi:nim");
+        assert_eq!(r["model"], "nvidia/nemotron-3-ultra-550b-a55b");
+        assert_eq!(r["state"], "unverified");
+    }
+
+    // 2. Incompatible explicit worker + model is rejected loudly (ok=false, failure_class=model_unsupported)
+    let bad_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 32,
+            "method": "tools/call",
+            "params": {
+                "name": "lb_fanout",
+                "arguments": {
+                    "prompts": ["check groq"],
+                    "worker": "pi:groq",
+                    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                    "wait_ms": 3000
+                }
+            }
+        }),
+        &state,
+    )
+    .await;
+    let bad_json: Value =
+        serde_json::from_str(bad_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(bad_json["ok"], false);
+    assert_eq!(bad_json["failed_count"], 1);
+    assert_eq!(bad_json["runs"][0]["state"], "failed");
+    assert_eq!(bad_json["runs"][0]["failure_class"], "model_unsupported");
+}
+
+#[tokio::test]
+async fn http_proxy_unknown_model_and_run_observability_and_doctor_worker_health() {
+    let mut keys = BTreeMap::new();
+    keys.insert("google".into(), vec!["UNSET_E2E_GOOGLE_KEY_XYZ".into()]);
+    let disc = DiscoveryData {
+        agents: vec![],
+        keys,
+        providers: BTreeMap::new(),
+        library_dirs: vec![],
+        ssh_hosts: vec![],
+        git_projects: vec![],
+        browsers: vec![],
+        stores: vec![],
+        keychain_slots: vec![],
+    };
+    let state = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+    let auth = format!("Bearer {}", state.api_token);
+    let proxy_auth = format!("Bearer {}", state.proxy_token);
+    let app = build_router(state.clone());
+
+    // Proxy rejects unmapped/unknown models with 400 instead of silently routing to nim
+    let proxy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("authorization", &proxy_auth)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"model":"nonexistent/foo","messages":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxy_resp.status(), StatusCode::BAD_REQUEST);
+
+    // /api/runs/:id/log returns 404 for unknown run
+    let missing_log = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/runs/does-not-exist/log")
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_log.status(), StatusCode::NOT_FOUND);
+
+    // Insert a recorded run and verify /api/runs/:id/log, /apply (auth+400), /discard (auth+200)
+    let seed_run: lingonberry_core::types::Run = serde_json::from_value(json!({
+        "id": "e2e-obs-1",
+        "worker": "pi:google",
+        "prompt": "check auth",
+        "state": "unverified",
+        "failure_class": "ungated",
+        "output": "audit complete",
+        "created_at": chrono::Utc::now().to_rfc3339(),
+        "steps": []
+    }))
+    .unwrap();
+    state.store.insert_run(&seed_run).unwrap();
+
+    let log_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/runs/e2e-obs-1/log")
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(log_resp.status(), StatusCode::OK);
+    let log_json = response_json(log_resp).await;
+    assert_eq!(log_json["ok"], true);
+    assert_eq!(log_json["state"], "unverified");
+    assert_eq!(log_json["failure_class"], "ungated");
+    assert_eq!(log_json["log"], "audit complete");
+
+    let unauth_apply = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/runs/e2e-obs-1/apply")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_apply.status(), StatusCode::UNAUTHORIZED);
+
+    let missing_wt_apply = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/runs/e2e-obs-1/apply")
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_wt_apply.status(), StatusCode::BAD_REQUEST);
+
+    let unauth_discard = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/runs/e2e-obs-1/discard")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_discard.status(), StatusCode::UNAUTHORIZED);
+
+    let discard_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/runs/e2e-obs-1/discard")
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(discard_resp.status(), StatusCode::OK);
+    let discard_json = response_json(discard_resp).await;
+    assert_eq!(discard_json["worktree_status"], "discarded");
+
+    // /api/doctor includes 24h worker_health and reports ok=false when configured worker cannot answer
+    let doc_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/doctor")
+                .header("authorization", &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(doc_resp.status(), StatusCode::OK);
+    let doc_json = response_json(doc_resp).await;
+    assert_eq!(doc_json["ok"], false);
+    assert_eq!(doc_json["all_workers_can_answer"], false);
+    let wh = doc_json["worker_health"].as_array().unwrap();
+    assert_eq!(wh.len(), 1);
+    assert_eq!(wh[0]["can_answer"], false);
+    assert_eq!(wh[0]["total_24h"], 1);
+    assert_eq!(wh[0]["ok_24h"], 1);
+    assert_eq!(wh[0]["success_rate_24h"], 1.0);
+}
+
+

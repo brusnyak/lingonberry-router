@@ -131,8 +131,8 @@ pub struct Config {
     /// Watchdog recovery floor; one-shot runs also receive cli_timeout_s plus completion grace.
     #[serde(default = "default_stall_timeout_s")]
     pub stall_timeout_s: u64,
-    /// Auto-promote complex/critical prompts with disjoint targets into multi-branch DAGs.
-    #[serde(default = "default_true")]
+    /// Auto-promote complex/critical prompts with disjoint targets into multi-branch DAGs (opt-in).
+    #[serde(default)]
     pub auto_promote_dag: bool,
     /// Harness-neutral asset directories (skills, commands, hooks, loops, agents) scanned for unified FTS5 lookup.
     #[serde(default = "default_user_asset_roots")]
@@ -213,7 +213,7 @@ impl Default for Config {
             hermes_auto_propose: true,
             hermes_auto_apply_passed: false,
             stall_timeout_s: default_stall_timeout_s(),
-            auto_promote_dag: true,
+            auto_promote_dag: false,
             user_asset_roots: default_user_asset_roots(),
             skill_aliases: BTreeMap::new(),
             rerank_enabled: true,

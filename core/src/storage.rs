@@ -193,6 +193,11 @@ impl SqliteStore {
                 artifact_files TEXT,
                 tokens_in INTEGER,
                 tokens_out INTEGER,
+                failure_class TEXT,
+                log_path TEXT,
+                pgid INTEGER,
+                last_activity_at TEXT,
+                worktree_status TEXT,
                 payload_json TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS receipts (
@@ -350,6 +355,7 @@ impl SqliteStore {
             "artifact_files", "tokens_in", "tokens_out", "cost_tier", "worktree_path",
             "sandbox_tier", "complexity_tier", "budget_approved", "failover_from",
             "escalation_from", "spec_id", "fanout_group",
+            "failure_class", "log_path", "pgid", "last_activity_at", "worktree_status",
         ];
         for col in new_columns {
             let has = conn
@@ -358,7 +364,7 @@ impl SqliteStore {
             if !has {
                 let col_def = match *col {
                     "os_pid" | "gate_status" | "parent_run_id" | "host" | "target" | "artifact_files" => "TEXT",
-                    "tokens_in" | "tokens_out" | "budget_approved" => "INTEGER",
+                    "tokens_in" | "tokens_out" | "budget_approved" | "pgid" => "INTEGER",
                     _ => "TEXT",
                 };
                 // Another process may add the column between the check and this statement.
@@ -420,10 +426,11 @@ impl SqliteStore {
                 error, output, task_class, receipt_id, parent_run_id, host, target,
                 cost_tier, worktree_path, sandbox_tier, complexity_tier, budget_approved,
                 failover_from, escalation_from, spec_id, fanout_group, artifact_files,
-                tokens_in, tokens_out, payload_json
+                tokens_in, tokens_out, failure_class, log_path, pgid, last_activity_at,
+                worktree_status, payload_json
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-                ?31, ?32, ?33, ?34, ?35)",
+                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)",
             params![
                 run.id,
                 run.created_at,
@@ -459,6 +466,11 @@ impl SqliteStore {
                 serde_json::to_string(&run.artifact_files).ok(),
                 run.tokens_in.map(|v| v as i64),
                 run.tokens_out.map(|v| v as i64),
+                run.failure_class,
+                run.log_path,
+                run.pgid.map(i64::from),
+                run.last_activity_at,
+                run.worktree_status,
                 json
             ],
         )?;
@@ -884,6 +896,134 @@ impl SqliteStore {
             }
             let _ = self.insert_run(&run);
         }
+    }
+
+    pub fn set_run_runtime_meta(
+        &self,
+        id: &str,
+        log_path: Option<String>,
+        pgid: Option<u32>,
+        os_pid: Option<u32>,
+        worktree_path: Option<String>,
+    ) {
+        if let Some(mut run) = self.get_run(id) {
+            if log_path.is_some() {
+                run.log_path = log_path;
+            }
+            if pgid.is_some() {
+                run.pgid = pgid;
+            }
+            if os_pid.is_some() {
+                run.os_pid = os_pid;
+            }
+            if worktree_path.is_some() {
+                run.worktree_path = worktree_path;
+            }
+            let _ = self.insert_run(&run);
+        }
+    }
+
+    pub fn touch_run_activity(&self, id: &str) {
+        if let Some(mut run) = self.get_run(id) {
+            run.last_activity_at = Some(chrono::Utc::now().to_rfc3339());
+            let _ = self.insert_run(&run);
+        }
+    }
+
+    pub fn set_run_worktree_status(&self, id: &str, status: Option<String>, worktree_path: Option<String>) {
+        if let Some(mut run) = self.get_run(id) {
+            run.worktree_status = status;
+            if let Some(p) = worktree_path {
+                run.worktree_path = if p.is_empty() { None } else { Some(p) };
+            }
+            let _ = self.insert_run(&run);
+        }
+    }
+
+    pub fn set_run_failure_class(&self, id: &str, failure_class: Option<String>) {
+        if let Some(mut run) = self.get_run(id) {
+            run.failure_class = failure_class;
+            let _ = self.insert_run(&run);
+        }
+    }
+
+    /// Aggregates last 24h runs per worker:
+    /// map<worker_id, (total, succeeded, failed, success_rate, top_error)>
+    pub fn worker_24h_stats(&self) -> BTreeMap<String, (usize, usize, usize, f64, Option<String>)> {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT worker, state, failure_class, error, created_at FROM runs WHERE created_at >= ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return BTreeMap::new(),
+        };
+        let rows = match stmt.query_map(params![cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(_) => return BTreeMap::new(),
+        };
+
+        #[derive(Default)]
+        struct Acc {
+            total: usize,
+            ok: usize,
+            fail: usize,
+            errors: BTreeMap<String, usize>,
+        }
+        let mut by_worker: BTreeMap<String, Acc> = BTreeMap::new();
+        for (worker, state, failure_class, error, _) in rows.flatten() {
+            if matches!(state.as_str(), "running" | "leased" | "queued") {
+                continue;
+            }
+            let acc = by_worker.entry(worker).or_default();
+            acc.total += 1;
+            if matches!(state.as_str(), "done" | "unverified") {
+                acc.ok += 1;
+            } else {
+                acc.fail += 1;
+                let err_label = failure_class
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        error.map(|e| {
+                            e.lines()
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(80)
+                                .collect::<String>()
+                        })
+                    })
+                    .unwrap_or(state);
+                if !err_label.trim().is_empty() {
+                    *acc.errors.entry(err_label).or_insert(0) += 1;
+                }
+            }
+        }
+
+        by_worker
+            .into_iter()
+            .map(|(w, acc)| {
+                let rate = if acc.total == 0 {
+                    1.0
+                } else {
+                    (acc.ok as f64) / (acc.total as f64)
+                };
+                let top_err = acc
+                    .errors
+                    .into_iter()
+                    .max_by_key(|(_, c)| *c)
+                    .map(|(msg, _)| msg);
+                (w, (acc.total, acc.ok, acc.fail, (rate * 1000.0).round() / 1000.0, top_err))
+            })
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2139,6 +2279,11 @@ mod tests {
             host: None,
             parent_run_id: None,
             target: None,
+            failure_class: None,
+            log_path: None,
+            pgid: None,
+            last_activity_at: None,
+            worktree_status: None,
         };
         store.insert_run(&run).unwrap();
         store.append_step(

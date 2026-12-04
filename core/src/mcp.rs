@@ -1,6 +1,6 @@
 use crate::agents::{
     apply_self_config_targets, build_brief_response, build_self_config_plan,
-    remove_self_config_targets, route_prompt_with_context, shared_http_client,
+    remove_self_config_targets, route_prompt_with_context_mode, shared_http_client,
 };
 use crate::check::{archive_skills_to_cold_vault, restore_archived_skill, run_check_audit};
 use crate::chopper::{chop_prompt_structurally, run_chop_eval};
@@ -88,10 +88,12 @@ pub fn mcp_tools_catalog() -> Value {
                     "properties": {
                         "prompts": { "type": "array", "items": { "type": "string" } },
                         "prompt": { "type": "string" },
+                        "worker": { "type": "string" },
                         "model": { "type": "string" },
                         "caller": { "type": "string" },
                         "gate": { "type": "string" },
                         "worktree": { "type": "boolean", "default": false },
+                        "read_only": { "type": "boolean", "default": false },
                         "approve": { "type": "boolean", "default": false },
                         "live_api": { "type": "boolean" },
                         "cwd": { "type": "string" },
@@ -410,6 +412,7 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                 let phase = args["phase"].as_str().unwrap_or("plan");
                 let caller = args["caller"].as_str();
                 let worktree = args["worktree"].as_bool().unwrap_or(false);
+                let read_only = args["read_only"].as_bool().unwrap_or(false);
                 let allow_paid =
                     args["approve"].as_bool().unwrap_or(false) || !cfg.paid_keys_require_approval;
                 let cwd_path = args["cwd"].as_str().map(PathBuf::from);
@@ -428,17 +431,18 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                     state.discovery.lock().unwrap().clone()
                 };
                 let reg = Registry::new(&disc, &cfg);
-                let receipt = route_prompt_with_context(
+                let receipt = route_prompt_with_context_mode(
                     prompt,
                     phase,
                     caller,
                     &disc,
                     &reg,
-                    worktree,
+                    worktree && !read_only,
                     true,
                     allow_paid,
                     Some(&state.store),
                     cwd_path.as_deref(),
+                    read_only,
                 );
                 let _ = state.store.insert_receipt(&receipt);
                 return serde_json::to_value(receipt).unwrap_or_default();
@@ -486,7 +490,13 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                 .into_iter()
                 .next()
                 .unwrap_or(run);
-            json!({ "ok": true, "run": final_run })
+            let ok = matches!(final_run.state, RunState::Done | RunState::Unverified);
+            json!({
+                "ok": ok,
+                "error": if ok { Value::Null } else { json!(final_run.error.clone().unwrap_or_else(|| format!("run finished in state {}", final_run.state.as_str()))) },
+                "failure_class": final_run.failure_class,
+                "run": final_run,
+            })
         }
         "lb_fanout" => {
             if let Some(dag_action) = args["action"].as_str() {
@@ -613,11 +623,17 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
             if prompts.is_empty() {
                 return json!({ "ok": false, "error": "prompts array or prompt string required" });
             }
+            let worker = args["worker"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let model = args["model"]
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let read_only = args["read_only"].as_bool().unwrap_or(false);
             let (group, initial_runs) = dispatch_fanout_batch(
                 state.clone(),
                 FanoutRequest {
@@ -626,11 +642,13 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                         .as_str()
                         .map(str::to_string)
                         .or_else(|| Some(crate::server::derive_caller_from_parent())),
+                    worker,
                     model,
                     gate: args["gate"].as_str().map(str::to_string),
                     worktree: args["worktree"].as_bool().unwrap_or(false),
                     allow_keys: true,
                     allow_paid: args["approve"].as_bool().unwrap_or(false),
+                    read_only,
                     live_api: args["live_api"].as_bool(),
                     parent_run_id: None,
                     cwd: args["cwd"].as_str().map(str::to_string),
@@ -640,7 +658,17 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
             let wait_ms = args["wait_ms"].as_u64().unwrap_or(15_000);
             let ids: Vec<String> = initial_runs.iter().map(|r| r.id.clone()).collect();
             let runs = wait_for_runs(state, &ids, wait_ms).await;
-            json!({ "ok": true, "fanout_group": group, "runs": runs })
+            let failed_count = runs
+                .iter()
+                .filter(|r| matches!(r.state, RunState::Failed | RunState::Blocked | RunState::Escalated | RunState::Killed))
+                .count();
+            let ok = !runs.is_empty() && failed_count == 0;
+            json!({
+                "ok": ok,
+                "failed_count": failed_count,
+                "fanout_group": group,
+                "runs": runs,
+            })
         }
         "lb_status" => {
             let action = args["action"].as_str().unwrap_or("snapshot");
@@ -1027,5 +1055,80 @@ mod tests {
         let hermes_payload: Value =
             serde_json::from_str(hermes_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(hermes_payload["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_fanout_and_run_honor_explicit_worker_and_model_or_reject() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut keys = BTreeMap::new();
+        keys.insert("nim".into(), vec!["NIM_1".into()]);
+        keys.insert("groq".into(), vec!["GROQ_API_KEY".into()]);
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys,
+            providers: BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        let st = AppState::new(Config::default(), disc, store);
+
+        // Explicit worker + model in lb_fanout is honored on all branches:
+        let ok_resp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "lb_fanout",
+                    "arguments": {
+                        "prompts": ["audit alpha", "audit beta"],
+                        "worker": "pi:nim",
+                        "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                        "read_only": true,
+                        "live_api": false,
+                        "wait_ms": 2000
+                    }
+                }
+            }),
+            &st,
+        )
+        .await;
+        let ok_payload: Value =
+            serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ok_payload["ok"], true);
+        let runs = ok_payload["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|r| r["worker"] == "pi:nim"));
+        assert!(runs.iter().all(|r| r["model"] == "nvidia/nemotron-3-ultra-550b-a55b"));
+        // Without a gate command, finished runs report "unverified", never falsely "done":
+        assert!(runs.iter().all(|r| r["state"] == "unverified"));
+
+        // Incompatible explicit worker + model in lb_fanout is rejected with ok=false:
+        let bad_resp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "lb_fanout",
+                    "arguments": {
+                        "prompts": ["audit"],
+                        "worker": "pi:groq",
+                        "model": "nvidia/nemotron-3-ultra-550b-a55b",
+                        "wait_ms": 500
+                    }
+                }
+            }),
+            &st,
+        )
+        .await;
+        let bad_payload: Value =
+            serde_json::from_str(bad_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bad_payload["ok"], false);
+        assert_eq!(bad_payload["failed_count"], 1);
     }
 }

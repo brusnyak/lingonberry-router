@@ -2,8 +2,9 @@ use crate::agents::{
     apply_self_config_targets, build_brief_response, build_self_config_plan,
     call_chunked_with_scope, call_provider_api_with_scope, classify_complexity,
     cook_prompt_with_catalog, is_output_truncated, proxy_provider_chat_with_headers,
-    remove_self_config_targets, route_prompt_with_context, select_escalation_candidate,
-    serialize_brief_under_limit, validate_explicit_worker_policy, ProxyTraceHeaders,
+    remove_self_config_targets, route_prompt_with_context, route_prompt_with_context_mode,
+    select_escalation_candidate, serialize_brief_under_limit, validate_explicit_worker_policy_with_mode,
+    ProxyTraceHeaders,
 };
 use crate::capabilities::capability_matrix_payload;
 use crate::channels::{
@@ -21,8 +22,8 @@ use crate::config::{
 use crate::cron::{is_os_pid_alive, kill_os_pid};
 use crate::discovery::{
     configure_pi_rust, known_provider, probe_provider_models, provider_models,
-    recommended_pi_install_cmd, redact_secrets, resolve_key_value, scan_discovery,
-    scan_discovery_with_scope,
+    provider_supports_model, recommended_pi_install_cmd, redact_secrets, resolve_key_value,
+    scan_discovery, scan_discovery_with_scope,
 };
 use crate::env_scope::{check_workspace_trust, resolve_env_scope, trust_workspace_dir};
 use crate::events::log_event;
@@ -73,6 +74,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use sysinfo::{Disks, System};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::oneshot;
@@ -292,13 +294,17 @@ impl AppState {
             .iter()
             .filter(|r| r.state == RunState::Running || r.state == RunState::Leased)
             .count();
-        let completed_24h = runs.iter().filter(|r| r.state == RunState::Done).count();
+        let completed_24h = runs
+            .iter()
+            .filter(|r| matches!(r.state, RunState::Done | RunState::Unverified))
+            .count();
         let failed_24h = runs
             .iter()
             .filter(|r| {
-                r.state == RunState::Failed
-                    || r.state == RunState::Escalated
-                    || r.state == RunState::Blocked
+                matches!(
+                    r.state,
+                    RunState::Failed | RunState::Escalated | RunState::Blocked | RunState::Killed
+                )
             })
             .count();
         let waiting_checkpoints = self
@@ -334,7 +340,30 @@ impl AppState {
     pub fn build_snapshot(&self) -> Snapshot {
         let now = now_sec();
         let runs = self.store.list_runs_summary(200);
-        let workers = self.registry.key_status();
+        let mut workers = self.registry.key_status();
+        let stats_24h = self.store.worker_24h_stats();
+        let discovered_workers = self.registry.list_workers();
+        for w in &mut workers {
+            let prov_worker_id = w.provider.as_deref().map(|p| format!("pi:{p}"));
+            let stat = stats_24h
+                .get(&w.name)
+                .or_else(|| prov_worker_id.as_deref().and_then(|id| stats_24h.get(id)))
+                .or_else(|| w.provider.as_deref().and_then(|p| stats_24h.get(p)));
+            if let Some((_, _, _, rate, top_err)) = stat {
+                w.success_rate_24h = Some(*rate);
+                w.top_error_24h = top_err.clone();
+            }
+            w.configured_model = prov_worker_id
+                .as_deref()
+                .and_then(|id| discovered_workers.iter().find(|dw| dw.id == id))
+                .and_then(|dw| dw.model.clone())
+                .or_else(|| {
+                    w.provider
+                        .as_deref()
+                        .and_then(|p| known_provider(p).and_then(|(_, _, m)| m.map(str::to_string)))
+                });
+            w.healthy = Some(w.cooling_remaining_s == 0);
+        }
         let sys = collect_system_info();
         let (jobs, cron_live) = self.store.list_jobs_with_live();
         let disc = self.discovery.lock().unwrap().clone();
@@ -373,13 +402,17 @@ impl AppState {
             })
             .collect();
 
-        let completed_24h = runs.iter().filter(|r| r.state == RunState::Done).count();
+        let completed_24h = runs
+            .iter()
+            .filter(|r| matches!(r.state, RunState::Done | RunState::Unverified))
+            .count();
         let failed_24h = runs
             .iter()
             .filter(|r| {
-                r.state == RunState::Failed
-                    || r.state == RunState::Escalated
-                    || r.state == RunState::Blocked
+                matches!(
+                    r.state,
+                    RunState::Failed | RunState::Escalated | RunState::Blocked | RunState::Killed
+                )
             })
             .count();
         let finished: Vec<f64> = runs
@@ -441,6 +474,10 @@ impl AppState {
                     cognitive_mode: r.cognitive_mode,
                     recall_hits: r.recall_hits,
                     stall_count: r.stall_count,
+                    failure_class: r.failure_class,
+                    log_path: r.log_path,
+                    worktree_path: r.worktree_path,
+                    worktree_status: r.worktree_status,
                 }
             })
             .collect();
@@ -631,10 +668,12 @@ pub struct FanoutBody {
     pub prompts: Option<Vec<String>>,
     pub prompt: Option<String>,
     pub caller: Option<String>,
+    pub worker: Option<String>,
     pub model: Option<String>,
     pub gate: Option<String>,
     pub worktree: Option<bool>,
     pub approve: Option<bool>,
+    pub read_only: Option<bool>,
     pub live_api: Option<bool>,
     pub parent_run_id: Option<String>,
     pub cwd: Option<String>,
@@ -738,7 +777,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     } else {
         state.discovery.lock().unwrap().clone()
     };
-    let mut receipt = route_prompt_with_context(
+    let mut receipt = route_prompt_with_context_mode(
         &opts.prompt,
         &opts.phase,
         opts.caller.as_deref(),
@@ -749,6 +788,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         paid_allowed,
         Some(&state.store),
         cwd_path.as_deref(),
+        opts.read_only,
     );
     // Enrich receipt with dispatch-time traceability: where (host, target), dependencies
     // (parent_run_id, fanout_group), and who (pid placeholder filled below).
@@ -808,11 +848,30 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         Err(_) => opts.sandbox_tier.clone(),
     };
 
+    let requested_model = opts
+        .model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("ROUTER_MODEL")
+                .ok()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+        });
+    let explicit_worker_requested = opts
+        .worker_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
     let now = now_sec();
     let make_rejected_run = |worker_name: String,
                              provider: Option<String>,
                              cost_tier: Option<String>,
                              run_state: RunState,
+                             failure_class: Option<String>,
                              title: String,
                              detail: String|
      -> Run {
@@ -822,7 +881,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             worker: worker_name,
             caller: opts.caller.clone(),
             key_name: None,
-            model: None,
+            model: requested_model.clone(),
             provider,
             prompt: opts.prompt.clone(),
             gate: effective_gate.clone(),
@@ -868,9 +927,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             spec_id: opts.spec_id.clone(),
             parent_run_id: opts.parent_run_id.clone(),
             host: crate::agents::hostname(),
-            target: std::env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(|s| s.to_string())),
+            target: opts.cwd.clone().or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|p| p.to_str().map(|s| s.to_string()))
+            }),
             artifact_files: Vec::new(),
             tokens_in: None,
             tokens_out: None,
@@ -878,6 +939,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             recall_hits: recall_hits.clone(),
             patch_proposal_ids: Vec::new(),
             stall_count: 0,
+            failure_class,
+            log_path: None,
+            pgid: None,
+            last_activity_at: None,
+            worktree_status: None,
         };
         let _ = state.store.insert_run(&failed);
         record_run_learning(&state.store, &cfg, &failed);
@@ -892,6 +958,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 None,
                 None,
                 RunState::Blocked,
+                Some("sandbox_unavailable".into()),
                 "Sandbox isolation unavailable".into(),
                 reason,
             );
@@ -904,7 +971,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             let reason = result.err().map(|e| e.to_string()).unwrap_or_else(||
                 "reference files require an enforced Seatbelt or Bubblewrap read-only sandbox".into());
             return make_rejected_run("reference_guard".into(), None, None, RunState::Blocked,
-                "Reference files rejected".into(), reason);
+                Some("reference_rejected".into()), "Reference files rejected".into(), reason);
         }
     };
 
@@ -918,6 +985,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         None,
                         None,
                         RunState::Blocked,
+                        Some("spec_signature_invalid".into()),
                         "Kiro Spec signature invalid".into(),
                         err_msg,
                     );
@@ -932,6 +1000,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     None,
                     None,
                     RunState::Blocked,
+                    Some("spec_not_found".into()),
                     "Kiro Spec not found".into(),
                     format!("No Kiro Spec with id '{sid}' exists"),
                 );
@@ -947,6 +1016,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 None,
                 None,
                 RunState::Blocked,
+                Some("watchdog_paused".into()),
                 "Watchdog paused dispatch".into(),
                 paused_reason,
             );
@@ -957,12 +1027,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     let chosen = match opts.worker_id.as_deref() {
         Some(id) => match state.registry.find_worker(id) {
             Some(w) => {
-                if let Err(excl) = validate_explicit_worker_policy(
+                if let Err(excl) = validate_explicit_worker_policy_with_mode(
                     &w,
                     &opts.prompt,
                     &state.registry,
                     opts.allow_keys,
                     paid_allowed,
+                    opts.read_only,
                 ) {
                     let st = if excl.code == "DOCTOR_DOWN" {
                         RunState::Failed
@@ -974,9 +1045,26 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         Some(w.provider.clone()),
                         Some(w.cost_tier.as_str().to_string()),
                         st,
+                        Some(excl.code.to_ascii_lowercase()),
                         format!("Policy blocked ({})", excl.code),
                         excl.evidence,
                     );
+                }
+                if let Some(ref m) = requested_model {
+                    if w.agent == "pi" && !provider_supports_model(&w.provider, m, &discovery) {
+                        return make_rejected_run(
+                            w.id.clone(),
+                            Some(w.provider.clone()),
+                            Some(w.cost_tier.as_str().to_string()),
+                            RunState::Failed,
+                            Some("model_unsupported".into()),
+                            "Requested model incompatible with explicit worker".into(),
+                            format!(
+                                "Worker '{}' (provider '{}') does not support requested model '{m}'",
+                                w.id, w.provider
+                            ),
+                        );
+                    }
                 }
                 Some(w)
             }
@@ -986,20 +1074,48 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     None,
                     None,
                     RunState::Failed,
+                    Some("worker_not_found".into()),
                     "Worker lookup failed".into(),
                     format!("No worker with id '{id}' in registry"),
                 );
             }
         },
-        None => receipt
-            .selected
-            .as_ref()
-            .and_then(|s| state.registry.find_worker(&s.worker))
-            .or_else(|| {
-                state
+        None => {
+            if let Some(ref m) = requested_model {
+                let compatible = state
                     .registry
-                    .select_best_worker_excluding_tier(None, paid_allowed)
-            }),
+                    .list_workers()
+                    .into_iter()
+                    .find(|w| {
+                        (paid_allowed || w.cost_tier != KeyCostTier::MeteredPaid)
+                            && !state.registry.is_worker_down(&w.id)
+                            && provider_supports_model(&w.provider, m, &discovery)
+                    });
+                if compatible.is_some() {
+                    compatible
+                } else {
+                    return make_rejected_run(
+                        "model_router".into(),
+                        None,
+                        None,
+                        RunState::Failed,
+                        Some("model_unsupported".into()),
+                        "No configured worker supports requested model".into(),
+                        format!("No eligible worker/provider supports model '{m}'"),
+                    );
+                }
+            } else {
+                receipt
+                    .selected
+                    .as_ref()
+                    .and_then(|s| state.registry.find_worker(&s.worker))
+                    .or_else(|| {
+                        state
+                            .registry
+                            .select_best_worker_excluding_tier(None, paid_allowed)
+                    })
+            }
+        }
     };
 
     let steps = vec![
@@ -1038,28 +1154,15 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             None,
             None,
             RunState::Blocked,
+            Some("routing_abstained".into()),
             "Routing abstained".into(),
             reason,
         );
     };
 
-    // `run --model` / `fanout --model` pins the model for key-backed pi workers
-    // without racing on process-wide environment variables.
-    if worker.agent == "pi" {
-        let override_model = opts
-            .model_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                std::env::var("ROUTER_MODEL")
-                    .ok()
-                    .filter(|m| !m.trim().is_empty())
-            });
-        if let Some(m) = override_model {
-            worker.model = Some(m);
-        }
+    // Honor explicit `--model` across both keyed API workers (`pi`) and CLI workers (`codex`/`claude`/`opencode`).
+    if let Some(ref m) = requested_model {
+        worker.model = Some(m.clone());
     }
 
     if !paid_allowed && worker.cost_tier == KeyCostTier::MeteredPaid {
@@ -1068,6 +1171,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             Some(worker.provider.clone()),
             Some(worker.cost_tier.as_str().to_string()),
             RunState::Blocked,
+            Some("paid_approval_required".into()),
             "Paid key approval required".into(),
             "metered/paid key blocked until --approve or owner budget approval".into(),
         );
@@ -1080,6 +1184,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             Some(worker.provider.clone()),
             Some(worker.cost_tier.as_str().to_string()),
             RunState::Blocked,
+            Some("load_throttled".into()),
             "Load throttled".into(),
             format!(
                 "Worker {} paused: CPU/RAM high; use `pi` workers or wait for recovery",
@@ -1117,20 +1222,28 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         {
             Ok(g) => guard = Some(g),
             Err(e) => {
+                // Explicit worker never silently fails over to a different provider.
                 let original = worker.id.clone();
-                let alt = state
-                    .registry
-                    .select_best_worker_excluding_tier(Some(&worker.id), paid_allowed);
-                let switched = alt.and_then(|alt| {
-                    state
+                let switched = if explicit_worker_requested {
+                    None
+                } else {
+                    let alt = state
                         .registry
-                        .lease_guard(alt.key_name.as_deref(), Some(&alt.provider))
-                        .ok()
-                        .map(|g| (alt, g))
-                });
+                        .select_best_worker_excluding_tier(Some(&worker.id), paid_allowed);
+                    alt.and_then(|alt| {
+                        state
+                            .registry
+                            .lease_guard(alt.key_name.as_deref(), Some(&alt.provider))
+                            .ok()
+                            .map(|g| (alt, g))
+                    })
+                };
                 if let Some((alt, g)) = switched {
                     failover_from = Some(original);
                     worker = alt;
+                    if let Some(ref m) = requested_model {
+                        worker.model = Some(m.clone());
+                    }
                     guard = Some(g);
                 } else {
                     return make_rejected_run(
@@ -1138,6 +1251,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         Some(worker.provider.clone()),
                         Some(worker.cost_tier.as_str().to_string()),
                         RunState::Blocked,
+                        Some("key_pool_exhausted".into()),
                         "Key pool exhausted".into(),
                         e.to_string(),
                     );
@@ -1207,9 +1321,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         receipt_id: Some(receipt.receipt_id.clone()),
         parent_run_id: opts.parent_run_id.clone(),
         host: crate::agents::hostname(),
-        target: std::env::current_dir()
-            .ok()
-            .and_then(|p| p.to_str().map(|s| s.to_string())),
+        target: opts.cwd.clone().or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|p| p.to_str().map(|s| s.to_string()))
+        }),
         cooked: Some(cooked.clone()),
         steps: full_steps,
         fanout_group: opts.fanout_group.clone(),
@@ -1225,6 +1341,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         recall_hits: recall_hits.clone(),
         patch_proposal_ids: Vec::new(),
         stall_count: 0,
+        failure_class: None,
+        log_path: None,
+        pgid: None,
+        last_activity_at: Some(Utc::now().to_rfc3339()),
+        worktree_status: None,
     };
     let _ = state.store.insert_run(&run);
     if let Some(ref slot_name) = run.key_name {
@@ -1438,6 +1559,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             run_started,
             simulate_fault: simulate_fault.as_deref(),
             read_only,
+            explicit_worker: explicit_worker_requested,
             worker: &worker,
             paid_allowed,
             live_api,
@@ -1445,6 +1567,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             scope_for_task: &scope_for_task,
             session_key: &session_key,
         };
+
+        let log_file_path = crate::config::lingonberry_home()
+            .join("logs")
+            .join(format!("run-{run_id}.log"));
+        let active_pgid = Arc::new(std::sync::Mutex::new(None::<u32>));
 
         let work = async {
             let fault = simulate_fault.as_deref().unwrap_or("none");
@@ -1461,6 +1588,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 if let Some(fallback) = state
                     .registry
                     .find_fallback_worker(&exclude, Some(&worker.provider))
+                    .filter(|fb| !explicit_worker_requested || fb.provider == worker.provider)
                 {
                     if let Ok(fb_guard) = state
                         .registry
@@ -1485,7 +1613,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             fallback.id.clone(),
                             Some(fb_key.clone()),
                             Some(fallback.provider.clone()),
-                            fallback.model.clone(),
+                            worker.model.clone().or_else(|| fallback.model.clone()),
                             failed_slot.clone(),
                         );
                         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
@@ -1501,6 +1629,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     }
                 }
                 let elapsed_ms = run_started.elapsed().as_millis() as u64;
+                state.store.set_run_failure_class(&run_id, Some(fault.to_string()));
                 state.store.finish_run_with_gate(
                     &run_id,
                     RunState::Escalated,
@@ -1533,60 +1662,27 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             g.cancel();
                         }
                         state.store.clear_run_key(&run_id);
-                    }
-                    let worker_prompt = format!("{}{}", cooked.cooked_prompt, reference_data);
-                    let args: Vec<String> = match worker.agent.as_str() {
-                        "claude" => vec!["-p".into(), worker_prompt.clone()],
-                        "codex" => {
-                            let mut a = vec![
-                                "exec".into(),
-                                "-C".into(),
-                                work_dir.to_string_lossy().into_owned(),
-                            ];
-                            if git_repo_root(&work_dir).is_none() {
-                                a.push("--skip-git-repo-check".into());
-                            }
-                            if read_only {
-                                a.push("--sandbox".into());
-                                a.push("read-only".into());
-                            }
-                            a.push(worker_prompt.clone());
-                            a
-                        }
-                        "opencode" => vec!["run".into(), worker_prompt.clone()],
-                        "omp" => vec!["-p".into(), worker_prompt.clone()],
-                        "pi" => {
-                            let provider = if worker.provider.is_empty() {
-                                "nim".to_string()
-                            } else {
-                                worker.provider.clone()
-                            };
-                            let model = worker.model.clone().unwrap_or_else(|| {
-                                "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string()
-                            });
-                            let mut a: Vec<String> = vec![
-                                "-p".into(),
-                                "--provider".into(),
-                                crate::discovery::pi_provider_name(&provider).to_string(),
-                                "--model".into(),
-                                model,
-                            ];
-                            a.extend(lean_pi_args(&provider, read_only));
-                            a.push(worker_prompt.clone());
-                            a
-                        }
-                        _ => vec![worker_prompt.clone()],
-                    };
-
-                    if use_pi_cli && !read_only {
-                        // Ensure ~/.pi/agent proxy config stays fresh with current token/port.
+                        // Always refresh ~/.pi/agent auth/models before pi CLI execution (including read-only)
+                        // so rotated proxy tokens never trigger 401 missing bearer token.
                         if let Some(home) = dirs::home_dir() {
                             let d = state.discovery.lock().unwrap().clone();
                             let _ = configure_pi_rust(&home, &d);
                         }
                     }
+                    let worker_prompt = format!("{}{}", cooked.cooked_prompt, reference_data);
+                    let args = build_worker_cli_args(
+                        &worker.agent,
+                        &worker.provider,
+                        worker.model.as_deref(),
+                        &work_dir,
+                        read_only,
+                        &worker_prompt,
+                    );
 
-                    let mut cmd = if selected_sandbox == SandboxTier::Seatbelt {
+                    // `codex` runs its own Seatbelt inside macOS; wrapping it in `/usr/bin/sandbox-exec`
+                    // fails with `sandbox_apply: Operation not permitted`. Let codex enforce `--sandbox` natively.
+                    let use_seatbelt_wrapper = selected_sandbox == SandboxTier::Seatbelt && worker.agent != "codex";
+                    let mut cmd = if use_seatbelt_wrapper {
                         if let Some((sb_path, _)) = dirs::home_dir()
                             .and_then(|h| write_seatbelt_profile(&worker.agent, &run_id, &h, &work_dir, read_only))
                         {
@@ -1594,6 +1690,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             c.arg("-f").arg(sb_path).arg(bin_path).args(&args);
                             c
                         } else {
+                            state.store.set_run_failure_class(&run_id, Some("sandbox_denied".into()));
                             state.store.finish_run_with_gate(&run_id, RunState::Blocked,
                                 Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
                                 Some("Seatbelt profile unavailable or unsafe work directory; nothing was run".into()),
@@ -1641,16 +1738,20 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         c.args(&args);
                         c
                     };
-                    // Fail closed: only verified sandbox runners can enforce read-only.
-                    let prog_name = cmd.as_std().get_program().to_string_lossy();
+                    // Fail closed: only verified sandbox runners (or codex native `--sandbox read-only`) can enforce read-only.
+                    let prog_name = cmd.as_std().get_program().to_string_lossy().into_owned();
+                    let codex_native_read_only = worker.agent == "codex"
+                        && args.windows(2).any(|w| w[0] == "--sandbox" && w[1] == "read-only");
                     if read_only
                         && prog_name != "/usr/bin/sandbox-exec"
                         && prog_name != "bwrap"
                         && prog_name != "docker"
+                        && !codex_native_read_only
                     {
                         if let Some(g) = guard.take() {
                             g.cancel();
                         }
+                        state.store.set_run_failure_class(&run_id, Some("sandbox_denied".into()));
                         state.store.finish_run_with_gate(
                             &run_id,
                             RunState::Blocked,
@@ -1669,6 +1770,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
                         .kill_on_drop(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt;
+                        cmd.as_std_mut().process_group(0);
+                    }
+                    cmd.env("PATH", sanitize_child_path());
+                    cmd.env("SHELL", "/bin/sh");
                     for (k, v) in safe_worker_env_limits() {
                         cmd.env(k, v);
                     }
@@ -1709,28 +1817,93 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         cmd.env("LINGONBERRY_NODE_ID", nid);
                     }
 
+                    if let Some(log_dir) = log_file_path.parent() {
+                        let _ = std::fs::create_dir_all(log_dir);
+                    }
+                    let shared_log_file = Arc::new(std::sync::Mutex::new(
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(&log_file_path)
+                            .ok(),
+                    ));
+
                     match cmd.spawn() {
-                        Ok(child) => {
+                        Ok(mut child) => {
                             let child_os_pid = child.id();
                             if let Some(os_pid) = child_os_pid {
                                 state.active_os_pids.lock().unwrap().insert(pid, os_pid);
-                                state.store.update_run_os_pid(&run_id, Some(os_pid), None);
+                                *active_pgid.lock().unwrap() = Some(os_pid);
+                                state.store.set_run_runtime_meta(
+                                    &run_id,
+                                    Some(log_file_path.to_string_lossy().into_owned()),
+                                    Some(os_pid),
+                                    Some(os_pid),
+                                    None,
+                                );
+                            } else {
+                                state.store.set_run_runtime_meta(
+                                    &run_id,
+                                    Some(log_file_path.to_string_lossy().into_owned()),
+                                    None,
+                                    None,
+                                    None,
+                                );
                             }
+
+                            let stdout_pipe = child.stdout.take();
+                            let stderr_pipe = child.stderr.take();
+                            let last_hb_sec = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+                            let out_reader = spawn_stream_collector(
+                                stdout_pipe,
+                                "stdout",
+                                Arc::clone(&shared_log_file),
+                                state.store.clone(),
+                                run_id.clone(),
+                                Arc::clone(&last_hb_sec),
+                            );
+                            let err_reader = spawn_stream_collector(
+                                stderr_pipe,
+                                "stderr",
+                                Arc::clone(&shared_log_file),
+                                state.store.clone(),
+                                run_id.clone(),
+                                Arc::clone(&last_hb_sec),
+                            );
 
                             let wait_res = tokio::time::timeout(
                                 std::time::Duration::from_secs(cli_timeout_s),
-                                child.wait_with_output(),
+                                child.wait(),
                             )
                             .await;
                             state.active_os_pids.lock().unwrap().remove(&pid);
 
+                            let stdout_text = match tokio::time::timeout(
+                                std::time::Duration::from_millis(400),
+                                out_reader,
+                            )
+                            .await
+                            {
+                                Ok(Ok(s)) => s,
+                                _ => String::new(),
+                            };
+                            let stderr_text = match tokio::time::timeout(
+                                std::time::Duration::from_millis(400),
+                                err_reader,
+                            )
+                            .await
+                            {
+                                Ok(Ok(s)) => s,
+                                _ => String::new(),
+                            };
+
                             match wait_res {
-                                Ok(Ok(o)) if o.status.success() => {
+                                Ok(Ok(status)) if status.success() => {
                                     if let Some(g) = guard.take() {
                                         g.complete(true, None);
                                     }
-                                    let stdout_text =
-                                        redact_secrets(&String::from_utf8_lossy(&o.stdout));
                                     let chars_in = cooked.cooked_prompt.chars().count() as u64;
                                     let chars_out = stdout_text.chars().count() as u64;
                                     finalize_run_with_gate(
@@ -1742,20 +1915,28 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                     .await;
                                     return;
                                 }
-                                Ok(Ok(o)) => {
+                                Ok(Ok(status)) => {
                                     if let Some(g) = guard.take() {
                                         g.complete(false, None);
                                     }
                                     let elapsed_ms = run_started.elapsed().as_millis() as u64;
-                                    let stderr_text =
-                                        redact_secrets(&String::from_utf8_lossy(&o.stderr));
-                                    let stdout_tail =
-                                        redact_secrets(&String::from_utf8_lossy(&o.stdout));
                                     let snippet: String = if !stderr_text.trim().is_empty() {
                                         stderr_text.trim().chars().take(2000).collect()
                                     } else {
-                                        stdout_tail.trim().chars().take(2000).collect()
+                                        stdout_text.trim().chars().take(2000).collect()
                                     };
+                                    let fc = classify_cli_failure(
+                                        &worker.agent,
+                                        status.code(),
+                                        &stderr_text,
+                                        &stdout_text,
+                                    );
+                                    let partial_out = if !stdout_text.trim().is_empty() {
+                                        Some(stdout_text)
+                                    } else {
+                                        None
+                                    };
+                                    state.store.set_run_failure_class(&run_id, Some(fc));
                                     state.store.finish_run_with_gate(
                                         &run_id,
                                         RunState::Failed,
@@ -1765,10 +1946,10 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                         Some(format!(
                                             "{} exited {:?}: {}",
                                             worker.agent,
-                                            o.status.code(),
+                                            status.code(),
                                             snippet
                                         )),
-                                        None,
+                                        partial_out,
                                         None,
                                         None,
                                     );
@@ -1779,6 +1960,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                         g.complete(false, None);
                                     }
                                     let elapsed_ms = run_started.elapsed().as_millis() as u64;
+                                    state.store.set_run_failure_class(&run_id, Some("cli_wait_error".into()));
                                     state.store.finish_run_with_gate(
                                         &run_id,
                                         RunState::Failed,
@@ -1793,13 +1975,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                     return;
                                 }
                                 Err(_) => {
-                                    if let Some(os_pid) = child_os_pid {
-                                        let _ = kill_os_pid(os_pid);
-                                    }
+                                    kill_process_group_or_pid(child_os_pid, child_os_pid).await;
                                     if let Some(g) = guard.take() {
                                         g.complete(false, None);
                                     }
                                     let elapsed_ms = run_started.elapsed().as_millis() as u64;
+                                    let partial = read_log_tail(&log_file_path, 8192);
+                                    state.store.set_run_failure_class(&run_id, Some("stall_timeout".into()));
                                     state.store.finish_run_with_gate(
                                         &run_id,
                                         RunState::Failed,
@@ -1810,7 +1992,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                             "{} timed out after {}s",
                                             worker.agent, cli_timeout_s
                                         )),
-                                        None,
+                                        partial,
                                         None,
                                         None,
                                     );
@@ -1823,6 +2005,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                 g.complete(false, None);
                             }
                             let elapsed_ms = run_started.elapsed().as_millis() as u64;
+                            state.store.set_run_failure_class(&run_id, Some("spawn_failed".into()));
                             state.store.finish_run_with_gate(
                                 &run_id,
                                 RunState::Failed,
@@ -1841,6 +2024,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             }
 
             if !reference_data.is_empty() {
+                state.store.set_run_failure_class(&run_id, Some("sandbox_denied".into()));
                 state.store.finish_run_with_gate(&run_id, RunState::Blocked,
                     Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
                     Some("reference files require a sandboxed local worker; nothing was run".into()),
@@ -1895,6 +2079,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                 Err(e) => redact_secrets(&format!("{e:#}")),
                                 _ => "Truncated or empty provider response".to_string(),
                             };
+                            let fc = classify_api_failure(&failed_reason);
                             if let Some(g) = guard.take() {
                                 g.complete(false, Some(20));
                             }
@@ -1903,6 +2088,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             if let Some(fallback) = state
                                 .registry
                                 .find_fallback_worker(&exclude, Some(&worker.provider))
+                                .filter(|fb| !explicit_worker_requested || fb.provider == worker.provider)
                             {
                                 if let (
                                     Some(fb_base),
@@ -1910,7 +2096,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                     Ok(fb_guard),
                                 ) = (
                                     fallback.base_url.as_deref(),
-                                    fallback.model.as_deref(),
+                                    worker.model.as_deref().or(fallback.model.as_deref()),
                                     state.registry.lease_guard(
                                         fallback.key_name.as_deref(),
                                         Some(&fallback.provider),
@@ -1935,7 +2121,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                         fallback.id.clone(),
                                         Some(fb_key.clone()),
                                         Some(fallback.provider.clone()),
-                                        fallback.model.clone(),
+                                        Some(fb_model.to_string()),
                                         Some(slot.to_string()),
                                     );
                                     let fb_started = std::time::Instant::now();
@@ -1986,6 +2172,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                 }
                             }
                             let elapsed_ms = run_started.elapsed().as_millis() as u64;
+                            state.store.set_run_failure_class(&run_id, Some(fc));
                             state.store.finish_run_with_gate(
                                 &run_id,
                                 RunState::Escalated,
@@ -2005,6 +2192,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         g.cancel();
                     }
                     let elapsed_ms = run_started.elapsed().as_millis() as u64;
+                    state.store.set_run_failure_class(&run_id, Some("worker_unconfigured".into()));
                     state.store.finish_run_with_gate(
                         &run_id,
                         RunState::Failed,
@@ -2066,36 +2254,79 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 state.active_os_pids.lock().unwrap().remove(&pid);
             }
             _ = tokio::time::sleep(std::time::Duration::from_secs(cli_timeout_s + 30)) => {
-                if let Some(os_pid) = state.active_os_pids.lock().unwrap().remove(&pid) {
-                    let _ = kill_os_pid(os_pid);
-                }
+                let os_pid = state.active_os_pids.lock().unwrap().remove(&pid);
+                let pgid_val = *active_pgid.lock().unwrap();
+                kill_process_group_or_pid(pgid_val.or(os_pid), os_pid).await;
                 state.active_cancels.lock().unwrap().remove(&pid);
+                let partial = read_log_tail(&log_file_path, 8192);
+                state.store.set_run_failure_class(&run_id, Some("stall_timeout".into()));
                 state.store.finish_run_with_gate(&run_id, RunState::Failed,
                     Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
-                    Some(format!("one-shot deadline exceeded {}s", cli_timeout_s + 30)), None, None, None);
+                    Some(format!("one-shot deadline exceeded {}s", cli_timeout_s + 30)), partial, None, None);
             }
             _ = &mut cancel_rx => {
-                if let Some(os_pid) = state.active_os_pids.lock().unwrap().remove(&pid) {
-                    let _ = kill_os_pid(os_pid);
-                }
+                let os_pid = state.active_os_pids.lock().unwrap().remove(&pid);
+                let pgid_val = *active_pgid.lock().unwrap();
+                kill_process_group_or_pid(pgid_val.or(os_pid), os_pid).await;
                 let elapsed_ms = run_started.elapsed().as_millis() as u64;
+                let partial = read_log_tail(&log_file_path, 8192);
+                state.store.set_run_failure_class(&run_id, Some("killed_by_user".into()));
                 state.store.finish_run_with_gate(
                     &run_id,
-                    RunState::Failed,
+                    RunState::Killed,
                     Some(elapsed_ms),
-                    Some(false),
+                    None,
                     Some("not_run"),
                     Some(format!("killed by user (pid {pid})")),
-                    None,
+                    partial,
                     None,
                     None,
                 );
             }
         }
         if let Some(ref wt) = worktree_handle {
-            // Keep dirty worktrees inspectable; prune clean ones automatically.
-            if wt.diff_summary().is_none() {
-                wt.cleanup();
+            let final_state = state.store.get_run(&run_id).map(|r| r.state);
+            match wt.preview_merge() {
+                Ok("clean_noop") => {
+                    wt.cleanup();
+                    state.store.set_run_worktree_status(&run_id, Some("clean_noop".into()), Some(String::new()));
+                }
+                Ok("ready_to_apply") if final_state == Some(RunState::Done) => {
+                    match wt.apply_to_base() {
+                        Ok(()) => {
+                            state.store.set_run_worktree_status(&run_id, Some("applied".into()), Some(String::new()));
+                            state.store.append_step(
+                                &run_id,
+                                SessionStep {
+                                    ts: now_sec(),
+                                    stage: "worktree".into(),
+                                    title: "Applied worktree changes cleanly".into(),
+                                    detail: "Gate passed and worktree merged cleanly into base repository".into(),
+                                    tone: "done".into(),
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            state.store.set_run_worktree_status(&run_id, Some("conflict".into()), None);
+                            state.store.append_step(
+                                &run_id,
+                                SessionStep {
+                                    ts: now_sec(),
+                                    stage: "worktree".into(),
+                                    title: "Worktree kept for review".into(),
+                                    detail: err,
+                                    tone: "warn".into(),
+                                },
+                            );
+                        }
+                    }
+                }
+                Ok(status) => {
+                    state.store.set_run_worktree_status(&run_id, Some(status.to_string()), None);
+                }
+                Err(_) => {
+                    state.store.set_run_worktree_status(&run_id, Some("conflict".into()), None);
+                }
             }
         }
         state.swarm.release_lease(&run_id);
@@ -2105,12 +2336,228 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     run_clone
 }
 
-/// A requested gate that did not pass (failed or never ran) means the run is not done.
-/// Groq's free tier caps a request below the size of Pi's default context (HTTP 413).
-fn lean_pi_args(provider: &str, read_only: bool) -> Vec<String> {
-    if provider != "groq" {
-        return Vec::new();
+fn sanitize_child_path() -> String {
+    let raw = std::env::var("PATH").unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    let mut dirs: Vec<String> = raw
+        .split(':')
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && p.starts_with('/') && !p.contains(".."))
+        .filter(|p| std::path::Path::new(p).is_dir())
+        .filter(|p| seen.insert((*p).to_string()))
+        .map(str::to_string)
+        .collect();
+    if dirs.is_empty() {
+        for fallback in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            if std::path::Path::new(fallback).is_dir() {
+                dirs.push(fallback.to_string());
+            }
+        }
     }
+    dirs.join(":")
+}
+
+fn build_worker_cli_args(
+    agent: &str,
+    provider: &str,
+    model: Option<&str>,
+    work_dir: &std::path::Path,
+    read_only: bool,
+    worker_prompt: &str,
+) -> Vec<String> {
+    match agent {
+        "claude" => {
+            let mut a = vec!["-p".to_string()];
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                a.push("--model".into());
+                a.push(m.to_string());
+            }
+            a.push(worker_prompt.to_string());
+            a
+        }
+        "codex" => {
+            let mut a = vec![
+                "exec".into(),
+                "-C".into(),
+                work_dir.to_string_lossy().into_owned(),
+            ];
+            if git_repo_root(work_dir).is_none() {
+                a.push("--skip-git-repo-check".into());
+            }
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                a.push("-m".into());
+                a.push(m.to_string());
+            }
+            a.push("--sandbox".into());
+            a.push(if read_only { "read-only" } else { "workspace-write" }.into());
+            a.push(worker_prompt.to_string());
+            a
+        }
+        "opencode" => {
+            let mut a = vec!["run".into()];
+            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                a.push("-m".into());
+                a.push(m.to_string());
+            }
+            a.push(worker_prompt.to_string());
+            a
+        }
+        "omp" => vec!["-p".into(), worker_prompt.to_string()],
+        "pi" => {
+            let prov = if provider.is_empty() { "nim" } else { provider };
+            let mod_id = model
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .or_else(|| known_provider(prov).and_then(|(_, _, m)| m.map(str::to_string)))
+                .unwrap_or_else(|| "nvidia/nemotron-3.5-super-vl-120b-a12b".to_string());
+            let mut a: Vec<String> = vec![
+                "-p".into(),
+                "--provider".into(),
+                crate::discovery::pi_provider_name(prov).to_string(),
+                "--model".into(),
+                mod_id,
+            ];
+            a.extend(lean_pi_args(prov, read_only));
+            a.push(worker_prompt.to_string());
+            a
+        }
+        _ => vec![worker_prompt.to_string()],
+    }
+}
+
+fn spawn_stream_collector<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    pipe: Option<R>,
+    tag: &'static str,
+    log_file: Arc<std::sync::Mutex<Option<std::fs::File>>>,
+    store: SqliteStore,
+    run_id: String,
+    last_hb_sec: Arc<std::sync::atomic::AtomicU64>,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let Some(reader_src) = pipe else {
+            return String::new();
+        };
+        let mut reader = BufReader::new(reader_src);
+        let mut line = String::new();
+        let mut acc = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    let clean = redact_secrets(&line);
+                    if acc.len() < 256 * 1024 {
+                        acc.push_str(&clean);
+                    }
+                    if let Ok(mut guard) = log_file.lock() {
+                        if let Some(ref mut f) = *guard {
+                            use std::io::Write;
+                            let _ = write!(f, "[{tag}] {clean}");
+                        }
+                    }
+                    let sec = now_sec() as u64;
+                    let prev = last_hb_sec.load(Ordering::Relaxed);
+                    if sec >= prev.saturating_add(5)
+                        && last_hb_sec
+                            .compare_exchange(prev, sec, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        store.touch_run_activity(&run_id);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        acc
+    })
+}
+
+async fn kill_process_group_or_pid(pgid: Option<u32>, os_pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pg) = pgid.filter(|&p| p > 1) {
+        let pg_arg = format!("-{pg}");
+        let _ = TokioCommand::new("kill")
+            .args(["-TERM", &pg_arg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let _ = TokioCommand::new("kill")
+            .args(["-KILL", &pg_arg])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    if let Some(p) = os_pid {
+        let _ = kill_os_pid(p);
+    }
+}
+
+fn read_log_tail(path: &std::path::Path, max_bytes: usize) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean = redact_secrets(trimmed);
+    if clean.len() <= max_bytes {
+        Some(clean)
+    } else {
+        let start = clean.len() - max_bytes;
+        Some(clean.chars().skip(start).collect())
+    }
+}
+
+fn classify_cli_failure(agent: &str, code: Option<i32>, stderr: &str, stdout: &str) -> String {
+    let lower = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    if lower.contains("mapping values are not allowed") {
+        "yaml_frontmatter_parse".to_string()
+    } else if lower.contains("sandbox_apply") || lower.contains("operation not permitted") {
+        "sandbox_denied".to_string()
+    } else if lower.contains("path alias") {
+        "path_alias_error".to_string()
+    } else if lower.contains("missing bearer token") || lower.contains("401") || lower.contains("unauthorized") {
+        "auth_401".to_string()
+    } else if lower.contains("404") {
+        "provider_404".to_string()
+    } else if lower.contains("502") || lower.contains("bad gateway") {
+        "provider_502".to_string()
+    } else if lower.contains("429") || lower.contains("rate limit") {
+        "rate_limited_429".to_string()
+    } else if lower.contains("empty_reasoning_exhaustion") || lower.contains("empty content") {
+        "empty_reasoning_exhaustion".to_string()
+    } else {
+        format!(
+            "{agent}_exit_{}",
+            code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
+        )
+    }
+}
+
+fn classify_api_failure(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("empty_reasoning_exhaustion") || lower.contains("empty content") {
+        "empty_reasoning_exhaustion".to_string()
+    } else if lower.contains("401") || lower.contains("unauthorized") {
+        "auth_401".to_string()
+    } else if lower.contains("404") {
+        "provider_404".to_string()
+    } else if lower.contains("502") || lower.contains("503") {
+        "provider_502".to_string()
+    } else if lower.contains("429") || lower.contains("rate limit") {
+        "rate_limited_429".to_string()
+    } else if lower.contains("truncated") {
+        "truncated_output".to_string()
+    } else {
+        "provider_error".to_string()
+    }
+}
+
+/// Apply lean context flags across ALL `pi` providers so `~/.claude/skills` with broken YAML
+/// frontmatter never crash `pi` and starter context stays under budget.
+fn lean_pi_args(_provider: &str, read_only: bool) -> Vec<String> {
     let tools = if read_only { "read,grep" } else { "read,grep,edit,write,bash" };
     ["--no-skills", "--no-mcp", "--no-context-files", "--no-prompt-templates", "--tools", tools]
         .iter()
@@ -2120,10 +2567,12 @@ fn lean_pi_args(provider: &str, read_only: bool) -> Vec<String> {
 
 fn state_after_gate(requested: Option<&str>, status: &str) -> RunState {
     let requested = requested.map(str::trim).is_some_and(|g| !g.is_empty() && g != "none");
-    if status == "failed" || (requested && status != "passed") {
+    if status == "passed" {
+        RunState::Done
+    } else if status == "failed" || (requested && status != "passed") {
         RunState::Failed
     } else {
-        RunState::Done
+        RunState::Unverified
     }
 }
 
@@ -2139,6 +2588,7 @@ struct FinalizeGateCtx<'a> {
     run_started: std::time::Instant,
     simulate_fault: Option<&'a str>,
     read_only: bool,
+    explicit_worker: bool,
     worker: &'a crate::types::DiscoveredWorker,
     paid_allowed: bool,
     live_api: bool,
@@ -2166,6 +2616,7 @@ async fn finalize_run_with_gate(
                     "Scope drift blocked: out-of-scope edits in {}",
                     scope_res.out_of_scope_files.join(", ")
                 );
+                ctx.state.store.set_run_failure_class(ctx.run_id, Some("scope_drift".into()));
                 ctx.state.store.finish_run_with_gate(
                     ctx.run_id,
                     RunState::Blocked,
@@ -2184,7 +2635,7 @@ async fn finalize_run_with_gate(
     let mut gate_outcome = execute_verification_gate(ctx.effective_gate, ctx.work_dir);
     let mut escalation_err: Option<String> = None;
 
-    if gate_outcome.status == "failed" && ctx.simulate_fault.is_none() && !ctx.read_only {
+    if gate_outcome.status == "failed" && ctx.simulate_fault.is_none() && !ctx.read_only && !ctx.explicit_worker {
         if let Some(esc) = select_escalation_candidate(
             ctx.worker,
             &ctx.state.registry,
@@ -2290,7 +2741,7 @@ async fn finalize_run_with_gate(
             title: match gate_outcome.status {
                 "passed" => "Verification gate passed".into(),
                 "failed" => "Verification gate failed".into(),
-                _ => "Completed (no gate run)".into(),
+                _ => "Completed unverified (no gate run)".into(),
             },
             detail: gate_outcome.detail.clone(),
             tone: if gate_outcome.status == "failed" {
@@ -2298,10 +2749,13 @@ async fn finalize_run_with_gate(
             } else if gate_outcome.status == "passed" {
                 "done".into()
             } else {
-                "info".into()
+                "warn".into()
             },
         },
     );
+    if final_state == RunState::Failed {
+        ctx.state.store.set_run_failure_class(ctx.run_id, Some("gate_failed".into()));
+    }
     ctx.state.store.finish_run_with_gate(
         ctx.run_id,
         final_state,
@@ -2344,6 +2798,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/runs", get(get_runs))
         .route("/runs/:id", get(get_run_by_id))
         .route("/api/runs/:id", get(get_run_by_id))
+        .route("/api/runs/:id/log", get(get_run_log))
+        .route("/api/runs/:id/apply", post(post_run_apply))
+        .route("/api/runs/:id/discard", post(post_run_discard))
         .route("/discover", get(get_discover))
         .route("/api/discover", get(get_discover))
         .route("/receipts", get(get_receipts))
@@ -2463,6 +2920,138 @@ async fn get_run_by_id(
         Some(r) => Json(r).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+fn resolve_worktree_handle(run: &Run) -> Option<WorktreeHandle> {
+    let wt_str = run.worktree_path.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+    let wt_path = PathBuf::from(wt_str);
+    if !wt_path.exists() {
+        return None;
+    }
+    let repo_root = run
+        .target
+        .as_deref()
+        .map(PathBuf::from)
+        .and_then(|p| git_repo_root(&p))
+        .or_else(|| {
+            let out = std::process::Command::new("git")
+                .args(["rev-parse", "--git-common-dir"])
+                .current_dir(&wt_path)
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let common_path = if std::path::Path::new(&common).is_absolute() {
+                PathBuf::from(common)
+            } else {
+                wt_path.join(common)
+            };
+            common_path.parent().map(PathBuf::from)
+        })?;
+    Some(WorktreeHandle {
+        repo_root,
+        worktree_path: wt_path,
+    })
+}
+
+async fn get_run_log(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let Some(run) = state.store.get_run(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let log_content = run
+        .log_path
+        .as_deref()
+        .map(PathBuf::from)
+        .and_then(|p| read_log_tail(&p, 65_536))
+        .or_else(|| run.output.clone())
+        .unwrap_or_default();
+    let wt_handle = resolve_worktree_handle(&run);
+    let changed_files = wt_handle
+        .as_ref()
+        .map(|wt| wt.changed_files())
+        .unwrap_or_default();
+    let diff = wt_handle.as_ref().and_then(|wt| wt.diff_patch(32_768));
+    Json(serde_json::json!({
+        "ok": true,
+        "id": run.id,
+        "state": run.state.as_str(),
+        "failure_class": run.failure_class,
+        "log_path": run.log_path,
+        "log": log_content,
+        "worktree_path": run.worktree_path,
+        "worktree_status": run.worktree_status,
+        "changed_files": changed_files,
+        "diff": diff,
+    }))
+    .into_response()
+}
+
+async fn post_run_apply(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let Some(run) = state.store.get_run(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(wt) = resolve_worktree_handle(&run) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": "No active worktree directory exists for this run" })),
+        )
+            .into_response();
+    };
+    match wt.apply_to_base() {
+        Ok(()) => {
+            state.store.set_run_worktree_status(&id, Some("applied".into()), Some(String::new()));
+            state.store.append_step(
+                &id,
+                SessionStep {
+                    ts: now_sec(),
+                    stage: "worktree".into(),
+                    title: "Owner applied worktree changes".into(),
+                    detail: "Merged worktree changes cleanly into base repository".into(),
+                    tone: "done".into(),
+                },
+            );
+            Json(serde_json::json!({ "ok": true, "worktree_status": "applied", "snapshot": state.build_snapshot() }))
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_run_discard(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let Some(run) = state.store.get_run(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if let Some(wt) = resolve_worktree_handle(&run) {
+        wt.cleanup();
+    }
+    state.store.set_run_worktree_status(&id, Some("discarded".into()), Some(String::new()));
+    state.store.append_step(
+        &id,
+        SessionStep {
+            ts: now_sec(),
+            stage: "worktree".into(),
+            title: "Owner discarded worktree".into(),
+            detail: "Isolated worktree removed without merging".into(),
+            tone: "warn".into(),
+        },
+    );
+    Json(serde_json::json!({ "ok": true, "worktree_status": "discarded", "snapshot": state.build_snapshot() }))
+        .into_response()
 }
 
 async fn get_capabilities(State(state): State<AppState>) -> impl IntoResponse {
@@ -2690,8 +3279,8 @@ async fn post_kill(
     }
 }
 
-/// Signals the OS child of a running run. Only a pid this router recorded is eligible, and the
-/// process must be no older than the run, so a reused pid is never signalled.
+/// Signals the OS process group / child of a running run. Only a pid this router recorded is eligible,
+/// and the process must be no older than the run, so a reused pid is never signalled.
 fn terminate_recorded_child(state: &AppState, pid: u32) -> bool {
     use sysinfo::{Pid, ProcessesToUpdate, Signal, System};
     let Some(run) = state.store.list_runs().into_iter().find(|r| {
@@ -2699,18 +3288,39 @@ fn terminate_recorded_child(state: &AppState, pid: u32) -> bool {
     }) else {
         return false;
     };
-    let Some(os_pid) = run.os_pid.map(Pid::from_u32) else {
+    let Some(os_pid_u32) = run.os_pid else {
         return false;
     };
+    let os_pid = Pid::from_u32(os_pid_u32);
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::Some(&[os_pid]), true);
     let started = chrono::DateTime::parse_from_rfc3339(&run.created_at).ok().map(|t| t.timestamp());
-    match sys.process(os_pid) {
+    let killed = match sys.process(os_pid) {
         Some(p) if started.is_some_and(|t| p.start_time() as i64 + 5 >= t) => {
+            #[cfg(unix)]
+            if let Some(pg) = run.pgid.filter(|&g| g > 1) {
+                let pg_arg = format!("-{pg}");
+                let _ = std::process::Command::new("kill").args(["-TERM", &pg_arg]).output();
+            }
             p.kill_with(Signal::Term).unwrap_or(false)
         }
         _ => false,
+    };
+    if killed {
+        state.store.set_run_failure_class(&run.id, Some("killed_by_user".into()));
+        state.store.finish_run_with_gate(
+            &run.id,
+            RunState::Killed,
+            None,
+            None,
+            Some("not_run"),
+            Some(format!("killed by user (pid {pid})")),
+            run.log_path.as_deref().and_then(|p| read_log_tail(std::path::Path::new(p), 8192)),
+            None,
+            None,
+        );
     }
+    killed
 }
 
 async fn get_version() -> Json<VersionResp> {
@@ -3035,7 +3645,7 @@ async fn post_run(
                         provider: Some("lingonberry".into()),
                         prompt: body.prompt.clone(),
                         gate: body.gate.clone().or_else(|| Some("dag".into())),
-                        state: RunState::Done,
+                        state: RunState::Unverified,
                         pid: Some(state.next_pid.fetch_add(1, Ordering::Relaxed)),
                         os_pid: None,
                         elapsed_ms: Some(1),
@@ -3098,6 +3708,11 @@ async fn post_run(
                         recall_hits: Vec::new(),
                         patch_proposal_ids: Vec::new(),
                         stall_count: 0,
+                        failure_class: None,
+                        log_path: None,
+                        pgid: None,
+                        last_activity_at: Some(Utc::now().to_rfc3339()),
+                        worktree_status: None,
                     };
                     let _ = state.store.insert_run(&parent_run);
                     return Json(serde_json::json!({
@@ -3139,14 +3754,17 @@ async fn post_run(
     Json(serde_json::json!({ "run": run, "snapshot": state.build_snapshot() }))
 }
 
+#[derive(Default)]
 pub struct FanoutRequest {
     pub prompts: Vec<String>,
     pub caller: Option<String>,
+    pub worker: Option<String>,
     pub model: Option<String>,
     pub gate: Option<String>,
     pub worktree: bool,
     pub allow_keys: bool,
     pub allow_paid: bool,
+    pub read_only: bool,
     pub live_api: Option<bool>,
     pub parent_run_id: Option<String>,
     pub cwd: Option<String>,
@@ -3155,6 +3773,20 @@ pub struct FanoutRequest {
 
 pub fn dispatch_fanout_batch(state: AppState, req: FanoutRequest) -> (String, Vec<Run>) {
     let group = format!("fan-{}", &Uuid::new_v4().to_string()[..6]);
+    let disc = state.discovery.lock().unwrap().clone();
+    let requested_worker = req
+        .worker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let requested_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let mut all_workers = state.registry.list_workers();
     // Prefer pooled API workers (`pi:*`) ahead of local CLIs for concurrent key-pool fanout.
     all_workers.sort_by_key(|w| if w.agent == "pi" { 0usize } else { 1usize });
@@ -3162,8 +3794,14 @@ pub fn dispatch_fanout_batch(state: AppState, req: FanoutRequest) -> (String, Ve
         .iter()
         .filter(|w| req.allow_paid || w.cost_tier != KeyCostTier::MeteredPaid)
         .filter(|w| !state.registry.is_worker_down(&w.id))
+        .filter(|w| {
+            requested_model
+                .as_deref()
+                .map(|m| provider_supports_model(&w.provider, m, &disc))
+                .unwrap_or(true)
+        })
         .collect();
-    let pool = if eligible_workers.is_empty() {
+    let pool = if eligible_workers.is_empty() && requested_model.is_none() {
         all_workers.iter().collect::<Vec<_>>()
     } else {
         eligible_workers
@@ -3173,10 +3811,10 @@ pub fn dispatch_fanout_batch(state: AppState, req: FanoutRequest) -> (String, Ve
         .unwrap_or_else(|| state.execution == ExecutionMode::Live);
     let mut runs = Vec::new();
     for (idx, p) in req.prompts.into_iter().enumerate() {
-        let w_id = if req.model.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
-            && pool.iter().any(|w| w.id == "pi:nim")
-        {
-            Some("pi:nim".to_string())
+        // Explicit worker is ALWAYS honored across every branch (dispatch_run_async will reject
+        // loudly if nonexistent or incompatible with requested_model).
+        let w_id = if let Some(ref explicit) = requested_worker {
+            Some(explicit.clone())
         } else if pool.is_empty() {
             None
         } else {
@@ -3188,16 +3826,16 @@ pub fn dispatch_fanout_batch(state: AppState, req: FanoutRequest) -> (String, Ve
                 prompt: p,
                 caller: req.caller.clone(),
                 worker_id: w_id,
-                model_override: req.model.clone(),
+                model_override: requested_model.clone(),
                 phase: "fanout".into(),
-                use_worktree: req.worktree,
+                use_worktree: req.worktree && !req.read_only,
                 simulate_fault: None,
                 live_api: live,
                 fanout_group: Some(group.clone()),
                 allow_keys: req.allow_keys,
                 allow_paid: req.allow_paid,
                 gate_cmd: req.gate.clone(),
-                read_only: false,
+                read_only: req.read_only,
                 parent_run_id: req.parent_run_id.clone(),
                 cwd: req.cwd.clone(),
                 fnox_profiles: req.fnox_profiles.clone(),
@@ -3248,11 +3886,13 @@ async fn post_fanout(
         FanoutRequest {
             prompts,
             caller: body.caller,
+            worker: body.worker,
             model: body.model,
             gate: body.gate,
             worktree: body.worktree.unwrap_or(false),
             allow_keys: owner,
             allow_paid: body.approve.unwrap_or(false),
+            read_only: body.read_only.unwrap_or(false),
             live_api: body.live_api,
             parent_run_id: body.parent_run_id,
             cwd: body.cwd,
@@ -3911,7 +4551,8 @@ pub async fn run_graph_step_wave(state: AppState, execution_id: String, graph: G
                     let gate_cmd = node.gate_cmd.as_deref().unwrap_or("test");
                     let cwd_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     let gate_res = execute_verification_gate(Some(gate_cmd), &cwd_path);
-                    let passed = state_after_gate(Some(gate_cmd), &gate_res.status) == RunState::Done;
+                    let passed = state_after_gate(Some(gate_cmd), &gate_res.status) != RunState::Failed
+                        && (gate_res.status == "passed" || gate_cmd.trim() == "none");
                     let attempts = exec
                         .node_results
                         .get(&node.id)
@@ -4033,7 +4674,8 @@ pub async fn run_graph_step_wave(state: AppState, execution_id: String, graph: G
 
             let completed_nodes = futures_util::future::join_all(waiters).await;
             for (node, final_run, timed_out) in completed_nodes {
-                let ok = !timed_out && final_run.state == RunState::Done;
+                let ok = !timed_out
+                    && matches!(final_run.state, RunState::Done | RunState::Unverified);
                 let status_str = if timed_out {
                     "timed_out".to_string()
                 } else {
@@ -4564,17 +5206,63 @@ async fn get_doctor(
     let trust = cwd_path
         .as_deref()
         .map(|p| check_workspace_trust(p, &state.store));
-    let ok = readiness.daemon_ok && config_valid && (!strict || readiness.dispatch_ready);
+    let stats_24h = state.store.worker_24h_stats();
+    let mut all_workers_can_answer = true;
+    let worker_health: Vec<serde_json::Value> = workers
+        .iter()
+        .map(|w| {
+            let can_answer = !reg.is_worker_down(&w.id)
+                && if let Some(ref key_name) = w.key_name {
+                    !key_name.trim().is_empty()
+                        && resolve_key_value_with_scope(key_name, Some(&scope))
+                            .map(|v| !v.trim().is_empty())
+                            .unwrap_or(false)
+                } else if let Some(ref p) = w.path {
+                    std::path::Path::new(p).exists()
+                } else {
+                    false
+                };
+            if !can_answer {
+                all_workers_can_answer = false;
+            }
+            let stat = stats_24h
+                .get(&w.id)
+                .or_else(|| w.key_name.as_deref().and_then(|k| stats_24h.get(k)));
+            let (total_24h, ok_24h, fail_24h, rate_24h, top_err) = match stat {
+                Some((t, o, f, r, e)) => (*t, *o, *f, Some(*r), e.clone()),
+                None => (0, 0, 0, None, None),
+            };
+            serde_json::json!({
+                "id": w.id,
+                "agent": w.agent,
+                "provider": w.provider,
+                "configured_model": w.model,
+                "can_answer": can_answer,
+                "healthy": can_answer,
+                "total_24h": total_24h,
+                "ok_24h": ok_24h,
+                "fail_24h": fail_24h,
+                "success_rate_24h": rate_24h,
+                "top_error_24h": top_err,
+            })
+        })
+        .collect();
+    let ok = readiness.daemon_ok
+        && config_valid
+        && all_workers_can_answer
+        && (!strict || (readiness.dispatch_ready && all_workers_can_answer));
     Json(serde_json::json!({
         "ok": ok,
         "daemon_ok": readiness.daemon_ok,
         "dispatch_ready": readiness.dispatch_ready,
+        "all_workers_can_answer": all_workers_can_answer,
         "token_ok": token_ok,
         "needs_keys": workers.is_empty(),
         "port": cfg.port,
         "agents": disc.agents.len(),
         "keys": disc.keys.values().map(Vec::len).sum::<usize>(),
         "workers": workers.len(),
+        "worker_health": worker_health,
         "readiness": readiness,
         "workspace_trust": trust,
     }))
@@ -5089,21 +5777,35 @@ async fn post_v1_chat_completions(
     let listed = crate::discovery::provider_for_model(disc.keys.keys(), &requested_model);
     let prefixed = requested_model
         .split_once('/')
-        .filter(|(prefix, _)| disc.providers.contains_key(*prefix));
+        .filter(|(prefix, _)| disc.keys.contains_key(*prefix) || disc.providers.contains_key(*prefix));
+    let inferred_prefix = if requested_model.starts_with("gemini-") && disc.keys.contains_key("google") {
+        Some("google".to_string())
+    } else if requested_model.starts_with("deepseek-") && disc.keys.contains_key("deepseek") {
+        Some("deepseek".to_string())
+    } else if requested_model.starts_with("nvidia/") && disc.keys.contains_key("nim") {
+        Some("nim".to_string())
+    } else if requested_model.starts_with("openai/gpt-oss-") && disc.keys.contains_key("groq") {
+        Some("groq".to_string())
+    } else {
+        None
+    };
     let (provider, stripped_model) = if let Some(p) = header_prov.or(listed) {
         (p, None)
-    } else if let Some((prefix, rest)) = prefixed {
+    } else if let Some((prefix, rest)) = prefixed.filter(|(prefix, _)| disc.keys.contains_key(*prefix)) {
         (prefix.to_string(), Some(rest.to_string()))
-    } else {
-        // "nim" first: it also serves ids that carry a vendor prefix.
-        let p = disc
-            .keys
-            .keys()
-            .find(|k| *k == "nim")
-            .or_else(|| disc.keys.keys().next())
-            .cloned()
-            .unwrap_or_else(|| "nim".into());
+    } else if let Some(p) = inferred_prefix {
         (p, None)
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": {
+                    "message": format!("No configured provider matches model '{}'", requested_model),
+                    "type": "lingonberry_unknown_model"
+                }
+            })),
+        )
+            .into_response();
     };
 
     let tier = cfg
@@ -5259,7 +5961,7 @@ async fn post_v1_chat_completions(
                         continue;
                     }
                     return (
-                        StatusCode::BAD_GATEWAY,
+                        StatusCode::from_u16(outcome.status_code).unwrap_or(StatusCode::BAD_GATEWAY),
                         Json(serde_json::json!({ "error": { "message": redact_secrets(&msg) } })),
                     )
                         .into_response();
@@ -5276,7 +5978,7 @@ async fn post_v1_chat_completions(
     let resp_status = if code == 429 {
         StatusCode::TOO_MANY_REQUESTS
     } else {
-        StatusCode::BAD_GATEWAY
+        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY)
     };
     (
         resp_status,
@@ -5471,18 +6173,27 @@ mod tests {
         state.discovery.lock().unwrap().agents.push(crate::types::Agent {
             id: "codex".into(), path: Some("/usr/bin/true".into()),
         });
-        // Recreate registry from discovery, without executing any worker.
         let discovery = state.discovery.lock().unwrap().clone();
         let state = AppState::new(Config::default(), discovery, SqliteStore::open_in_memory().unwrap());
-        let run = dispatch_run_async(state, DispatchOptions {
+        // Mutating destructive instruction without --approve still blocks even with reference files omitted:
+        let blocked_mut = dispatch_run_async(state.clone(), DispatchOptions {
             prompt: "delete all files".into(),
+            worker_id: Some("codex".into()),
+            read_only: false,
+            ..Default::default()
+        });
+        assert_eq!(blocked_mut.state, RunState::Blocked);
+        assert!(blocked_mut.error.as_deref().unwrap().contains("destructive prompt requires owner approval"));
+        // Read-only run mentioning destructive words with attached reference data is allowed:
+        let allowed_ro = dispatch_run_async(state, DispatchOptions {
+            prompt: "summarize why delete all files failed".into(),
             worker_id: Some("codex".into()),
             reference_files: vec![file],
             read_only: true,
+            simulate_fault: Some("none".into()),
             ..Default::default()
         });
-        assert_eq!(run.state, RunState::Blocked);
-        assert!(run.error.as_deref().unwrap().contains("destructive prompt requires owner approval"));
+        assert_ne!(allowed_ro.state, RunState::Blocked);
     }
 
     #[tokio::test]
@@ -5554,8 +6265,9 @@ mod tests {
         assert!(!include_str!("server.rs").contains(concat!("|| gate_res.status == ", "\"not_run\"")));
         assert_eq!(state_after_gate(Some("test"), "failed"), RunState::Failed);
         assert_eq!(state_after_gate(Some("test"), "passed"), RunState::Done);
-        assert_eq!(state_after_gate(Some("none"), "not_run"), RunState::Done);
-        assert_eq!(state_after_gate(None, "not_run"), RunState::Done);
+        // Without a gate result, completion is Unverified (never silently marked Done).
+        assert_eq!(state_after_gate(Some("none"), "not_run"), RunState::Unverified);
+        assert_eq!(state_after_gate(None, "not_run"), RunState::Unverified);
     }
 
     #[test]
@@ -6042,7 +6754,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let data = json["data"].as_array().unwrap();
         assert!(data.iter().any(|m| m["id"] == "nim/nvidia/nemotron-3-ultra-550b-a55b"));
-        assert!(data.iter().any(|m| m["id"] == "deepseek/deepseek-v4-flash"));
+        assert!(data.iter().any(|m| m["id"] == "deepseek/deepseek-chat"));
     }
 
     #[tokio::test]
@@ -6083,5 +6795,152 @@ mod tests {
             },
         );
         assert_eq!(run.model.as_deref(), Some("nvidia/nemotron-3.5-bolt-e4b"));
+    }
+
+    #[test]
+    fn pi_and_codex_cli_args_fix_yaml_crash_and_sandbox_nesting() {
+        let pi_nim = build_worker_cli_args(
+            "pi",
+            "nim",
+            Some("nvidia/nemotron-3-ultra-550b-a55b"),
+            std::path::Path::new("/tmp"),
+            true,
+            "inspect auth",
+        );
+        assert!(pi_nim.contains(&"--no-skills".to_string()));
+        assert!(pi_nim.contains(&"--no-mcp".to_string()));
+        assert!(pi_nim.contains(&"--no-context-files".to_string()));
+
+        let codex_args = build_worker_cli_args(
+            "codex",
+            "local",
+            Some("o4-mini"),
+            std::path::Path::new("/tmp"),
+            true,
+            "inspect repo",
+        );
+        assert!(codex_args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(codex_args.windows(2).any(|w| w == ["-m", "o4-mini"]));
+    }
+
+    #[tokio::test]
+    async fn fanout_and_run_honor_explicit_worker_and_reject_incompatible_model() {
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert("nim".into(), vec!["NIM_1".into()]);
+        keys.insert("groq".into(), vec!["GROQ_API_KEY".into()]);
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys,
+            providers: std::collections::BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        let st = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+
+        let (_, runs) = dispatch_fanout_batch(
+            st.clone(),
+            FanoutRequest {
+                prompts: vec!["branch 1".into(), "branch 2".into()],
+                worker: Some("pi:nim".into()),
+                model: Some("nvidia/nemotron-3-ultra-550b-a55b".into()),
+                allow_keys: true,
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|r| r.worker == "pi:nim"));
+        assert!(runs.iter().all(|r| r.model.as_deref() == Some("nvidia/nemotron-3-ultra-550b-a55b")));
+
+        // Incompatible explicit worker + model is rejected loudly instead of silently switching provider.
+        let bad = dispatch_run_async(
+            st,
+            DispatchOptions {
+                prompt: "check".into(),
+                worker_id: Some("pi:groq".into()),
+                model_override: Some("nvidia/nemotron-3-ultra-550b-a55b".into()),
+                allow_keys: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(bad.state, RunState::Failed);
+        assert_eq!(bad.failure_class.as_deref(), Some("model_unsupported"));
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_unmapped_model_instead_of_silently_routing_to_nim() {
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert("nim".into(), vec!["NIM_1".into()]);
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys,
+            providers: std::collections::BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        let st = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+        let app = build_router(st.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("authorization", format!("Bearer {}", st.proxy_token))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model":"nonexistent/model-xyz","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_worker_24h_stats_and_fails_when_worker_cannot_answer() {
+        let mut keys = std::collections::BTreeMap::new();
+        keys.insert("google".into(), vec!["UNSET_TEST_GOOGLE_KEY_XYZ".into()]);
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys,
+            providers: std::collections::BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        let st = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "d1", "worker": "pi:google", "prompt": "p", "state": "done",
+            "created_at": chrono::Utc::now().to_rfc3339(), "steps": []
+        }))
+        .unwrap();
+        st.store.insert_run(&run).unwrap();
+        let app = build_router(st.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/doctor")
+                    .header("authorization", format!("Bearer {}", st.api_token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["all_workers_can_answer"], false);
+        assert_eq!(json["worker_health"][0]["success_rate_24h"], 1.0);
     }
 }

@@ -56,6 +56,10 @@ struct WorkerStatus: Codable, Identifiable {
     let last_used_at: Double?
     let observed_rpm_limit: Int?
     let observed_rpm_remaining: Int?
+    let success_rate_24h: Double?
+    let top_error_24h: String?
+    let configured_model: String?
+    let healthy: Bool?
 
     var id: String { name }
     var isCooling: Bool { cooling_remaining_s > 0 }
@@ -106,6 +110,10 @@ struct SessionRow: Codable, Identifiable {
     let cognitive_mode: String?
     let recall_hits: [String]?
     let stall_count: Int?
+    let failure_class: String?
+    let log_path: String?
+    let worktree_path: String?
+    let worktree_status: String?
 }
 
 struct SessionStep: Codable, Identifiable {
@@ -320,16 +328,32 @@ struct WorkspaceTrustCheck: Codable {
     }
 }
 
+struct DoctorWorkerHealth: Codable, Identifiable {
+    let id: String
+    let agent: String?
+    let provider: String?
+    let configured_model: String?
+    let can_answer: Bool
+    let healthy: Bool
+    let total_24h: Int
+    let ok_24h: Int
+    let fail_24h: Int
+    let success_rate_24h: Double?
+    let top_error_24h: String?
+}
+
 struct DoctorResponse: Codable {
     let ok: Bool
     let daemon_ok: Bool
     let dispatch_ready: Bool
+    let all_workers_can_answer: Bool?
     let token_ok: Bool
     let needs_keys: Bool
     let port: Int
     let agents: Int
     let keys: Int
     let workers: Int
+    let worker_health: [DoctorWorkerHealth]?
     let readiness: ReadinessReport
     let workspace_trust: WorkspaceTrustCheck?
 }
@@ -650,6 +674,29 @@ struct RunRow: Codable, Identifiable {
     let receipt_id: String?
     let tokens_in: Int?
     let tokens_out: Int?
+    let failure_class: String?
+    let log_path: String?
+    let worktree_status: String?
+}
+
+struct RunLogResponse: Codable {
+    let ok: Bool?
+    let id: String
+    let state: String
+    let failure_class: String?
+    let log_path: String?
+    let log: String
+    let worktree_path: String?
+    let worktree_status: String?
+    let changed_files: [String]
+    let diff: String?
+}
+
+struct WorktreeActionResponse: Codable {
+    let ok: Bool?
+    let worktree_status: String?
+    let error: String?
+    let snapshot: Snapshot?
 }
 
 // MARK: - Keys (GET /api/keys)

@@ -45,7 +45,7 @@ struct SetupPanelView: View {
     @ViewState private var hygieneVacuum: Bool = false
 
     // Learning, Anti-Stall & Hermes
-    @ViewState private var autoPromoteDag: Bool = true
+    @ViewState private var autoPromoteDag: Bool = false
     @ViewState private var hermesAutoPropose: Bool = true
     @ViewState private var hermesAutoApplyPassed: Bool = false
     @ViewState private var stallTimeoutText: String = "180"
@@ -1146,15 +1146,71 @@ struct SetupPanelView: View {
     private var trustTab: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
+                HStack(spacing: 8) {
                     Text("Workspace Secret Scope & Doctor")
                         .font(mono(11, .semibold))
                         .foregroundStyle(theme.textMuted)
                     Spacer()
                     if let doc = store.doctorReport {
-                        Text(doc.dispatch_ready ? "dispatch ready" : "needs setup")
+                        let statusText = !doc.ok ? "doctor failing" : (doc.dispatch_ready ? "healthy & ready" : "needs setup")
+                        let statusColor: Color = !doc.ok ? theme.err : (doc.dispatch_ready ? theme.ok : theme.warn)
+                        Text(statusText)
                             .font(mono(9.5, .semibold))
-                            .foregroundStyle(doc.dispatch_ready ? theme.ok : theme.warn)
+                            .foregroundStyle(statusColor)
+                    }
+                    Button("Re-run Doctor") {
+                        let trimmed = trustPathInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task { await store.loadDoctor(cwd: trimmed.isEmpty ? nil : trimmed) }
+                    }
+                    .buttonStyle(.plain)
+                    .font(mono(9.5, .medium))
+                    .foregroundStyle(theme.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(theme.accentWash)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+
+                if let doc = store.doctorReport, let workerHealth = doc.worker_health, !workerHealth.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(workerHealth) { w in
+                            let dotColor: Color = (w.healthy && w.can_answer) ? theme.ok : (w.can_answer ? theme.warn : theme.err)
+                            let pctLabel: String = w.total_24h > 0
+                                ? String(format: "%.0f%% (%d/%d 24h)", (w.success_rate_24h ?? 0.0) * 100.0, w.ok_24h, w.total_24h)
+                                : (w.can_answer ? "ready (0 runs)" : "unreachable")
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(dotColor)
+                                        .frame(width: 6, height: 6)
+                                    Text(w.id)
+                                        .font(mono(10, .semibold))
+                                        .foregroundStyle(theme.text)
+                                    if let model = w.configured_model, !model.isEmpty {
+                                        Text(model)
+                                            .font(mono(9))
+                                            .foregroundStyle(theme.textDim)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Text(pctLabel)
+                                        .font(mono(9.5))
+                                        .foregroundStyle(dotColor)
+                                        .monospacedDigit()
+                                }
+                                if let topErr = w.top_error_24h, !topErr.isEmpty {
+                                    Text(topErr)
+                                        .font(mono(8.5))
+                                        .foregroundStyle(theme.err)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(theme.card2)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                        }
                     }
                 }
 

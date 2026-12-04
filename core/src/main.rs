@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use lingonberry_core::agents::{
     apply_self_config_targets, build_brief_response, build_self_config_plan,
-    format_brief_hook_text, remove_self_config_targets, route_prompt_with_context,
+    format_brief_hook_text, remove_self_config_targets, route_prompt_with_context_mode,
     serialize_brief_under_limit, shared_http_client,
 };
 use lingonberry_core::check::{
@@ -11,15 +11,17 @@ use lingonberry_core::check::{
 };
 use lingonberry_core::chopper::run_chop_eval;
 use lingonberry_core::config::{
-    api_token_path, ensure_api_token, ensure_proxy_token, load_config, save_config, validate_config,
-    write_default_config,
+    api_token_path, ensure_api_token, ensure_proxy_token, load_config, redact_secrets, save_config,
+    validate_config, write_default_config,
 };
+use lingonberry_core::cron::kill_os_pid;
 use lingonberry_core::discovery::{
-    configure_pi_rust, recommended_pi_install_cmd, scan_discovery, scan_discovery_with_scope,
+    configure_pi_rust, recommended_pi_install_cmd, resolve_key_value_with_scope, scan_discovery,
+    scan_discovery_with_scope,
 };
 use lingonberry_core::env_scope::{check_workspace_trust, resolve_env_scope, trust_workspace_dir};
 use lingonberry_core::graph_builder::{critical_path_analysis, export_dot, export_mermaid};
-use lingonberry_core::harness::{build_readiness_report_with_store, ensure_mini_harness};
+use lingonberry_core::harness::{build_readiness_report_with_store, ensure_mini_harness, git_repo_root, WorktreeHandle};
 use lingonberry_core::hermes::{
     apply_patch_proposal, build_hermes_summary, propose_from_recent_failures,
 };
@@ -155,6 +157,8 @@ enum Commands {
         #[arg(long)]
         worktree: bool,
         #[arg(long)]
+        read_only: bool,
+        #[arg(long)]
         cwd: Option<String>,
         #[arg(long = "profile")]
         profiles: Vec<String>,
@@ -170,7 +174,7 @@ enum Commands {
         worktree: bool,
         #[arg(long)]
         live_api: bool,
-        /// Model id for pi workers (e.g. nvidia/nemotron-3-ultra-550b-a55b)
+        /// Model id for pi or CLI workers (e.g. nvidia/nemotron-3-ultra-550b-a55b)
         #[arg(long)]
         model: Option<String>,
         /// Verification gate command/preset to run before marking gate_passed (e.g. test, build, gitleaks, or custom cmd)
@@ -201,7 +205,10 @@ enum Commands {
     /// Dispatch multiple prompts in parallel across pooled keys/workers
     Fanout {
         prompts: Vec<String>,
-        /// Model id for pi workers
+        /// Explicit worker id to pin across all fanout branches (e.g. pi:nim)
+        #[arg(long)]
+        worker: Option<String>,
+        /// Model id for pi or CLI workers
         #[arg(long)]
         model: Option<String>,
         #[arg(long, env = "ROUTER_CALLER")]
@@ -211,11 +218,23 @@ enum Commands {
         #[arg(long)]
         worktree: bool,
         #[arg(long)]
+        read_only: bool,
+        #[arg(long)]
         approve: bool,
         #[arg(long)]
         cwd: Option<String>,
         #[arg(long = "profile")]
         profiles: Vec<String>,
+    },
+    /// Terminate a running session and its worker process group (by run ID or PID)
+    Kill {
+        /// Run ID, router PID, or child OS PID
+        target: String,
+    },
+    /// Inspect full session details, streamed logs, and isolated worktree diff for a run ID
+    Inspect {
+        /// Run ID
+        id: String,
     },
     /// Preview, apply, or remove native MCP + UserPromptSubmit brief hook wiring across Claude, Codex, OpenCode
     SelfConfig {
@@ -421,7 +440,50 @@ async fn main() -> Result<()> {
             let trust = cwd_path
                 .as_deref()
                 .map(|p| check_workspace_trust(p, &store));
-            let ok = readiness.daemon_ok && (!strict || readiness.dispatch_ready);
+            let stats_24h = store.worker_24h_stats();
+            let mut all_workers_can_answer = true;
+            let worker_health: Vec<serde_json::Value> = workers
+                .iter()
+                .map(|w| {
+                    let can_answer = !reg.is_worker_down(&w.id)
+                        && if let Some(ref key_name) = w.key_name {
+                            !key_name.trim().is_empty()
+                                && resolve_key_value_with_scope(key_name, Some(&scope))
+                                    .map(|v| !v.trim().is_empty())
+                                    .unwrap_or(false)
+                        } else if let Some(ref p) = w.path {
+                            std::path::Path::new(p).exists()
+                        } else {
+                            false
+                        };
+                    if !can_answer {
+                        all_workers_can_answer = false;
+                    }
+                    let stat = stats_24h
+                        .get(&w.id)
+                        .or_else(|| w.key_name.as_deref().and_then(|k| stats_24h.get(k)));
+                    let (total_24h, ok_24h, fail_24h, rate_24h, top_err) = match stat {
+                        Some((t, o, f, r, e)) => (*t, *o, *f, Some(*r), e.clone()),
+                        None => (0, 0, 0, None, None),
+                    };
+                    serde_json::json!({
+                        "id": w.id,
+                        "agent": w.agent,
+                        "provider": w.provider,
+                        "configured_model": w.model,
+                        "can_answer": can_answer,
+                        "healthy": can_answer,
+                        "total_24h": total_24h,
+                        "ok_24h": ok_24h,
+                        "fail_24h": fail_24h,
+                        "success_rate_24h": rate_24h,
+                        "top_error_24h": top_err,
+                    })
+                })
+                .collect();
+            let ok = readiness.daemon_ok
+                && all_workers_can_answer
+                && (!strict || (readiness.dispatch_ready && all_workers_can_answer));
             let needs_keys = workers.is_empty();
             println!(
                 "{}",
@@ -429,12 +491,14 @@ async fn main() -> Result<()> {
                     "ok": ok,
                     "daemon_ok": readiness.daemon_ok,
                     "dispatch_ready": readiness.dispatch_ready,
+                    "all_workers_can_answer": all_workers_can_answer,
                     "token_ok": token_ok,
                     "needs_keys": needs_keys,
                     "port": cfg.port,
                     "agents": disc.agents.len(),
                     "keys": disc.keys.values().map(Vec::len).sum::<usize>(),
                     "workers": workers.len(),
+                    "worker_health": worker_health,
                     "readiness": readiness,
                     "workspace_trust": trust,
                 }))?
@@ -468,6 +532,7 @@ async fn main() -> Result<()> {
             phase,
             caller,
             worktree,
+            read_only,
             cwd,
             profiles,
         } => {
@@ -482,17 +547,18 @@ async fn main() -> Result<()> {
             };
             let reg = Registry::new(&disc, &cfg);
             let allow_paid = !cfg.paid_keys_require_approval;
-            let receipt = route_prompt_with_context(
+            let receipt = route_prompt_with_context_mode(
                 &prompt,
                 &phase,
                 caller.as_deref(),
                 &disc,
                 &reg,
-                worktree,
+                worktree && !read_only,
                 true,
                 allow_paid,
                 Some(&store),
                 cwd_path.as_deref(),
+                read_only,
             );
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
@@ -569,6 +635,21 @@ async fn main() -> Result<()> {
                         println!("{}", serde_json::to_string_pretty(&final_run)?);
                     }
                 }
+                RunState::Unverified => {
+                    if let Some(output) = &final_run.output {
+                        print!("{output}");
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&final_run)?);
+                    }
+                    eprintln!("[unverified] no verification gate passed");
+                }
+                RunState::Killed => {
+                    eprintln!(
+                        "killed: {}",
+                        final_run.error.unwrap_or_else(|| "interrupted".to_string())
+                    );
+                    std::process::exit(130);
+                }
                 RunState::Failed | RunState::Escalated | RunState::Blocked => {
                     eprintln!(
                         "{}",
@@ -583,11 +664,13 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Fanout {
+            worker,
             model,
             prompts,
             caller,
             gate,
             worktree,
+            read_only,
             approve,
             cwd,
             profiles,
@@ -607,11 +690,13 @@ async fn main() -> Result<()> {
                 FanoutRequest {
                     prompts,
                     caller,
+                    worker,
                     model,
                     gate,
                     worktree,
                     allow_keys: true,
                     allow_paid: approve,
+                    read_only,
                     live_api: Some(true),
                     parent_run_id: None,
                     cwd,
@@ -630,6 +715,110 @@ async fn main() -> Result<()> {
             }
             let final_runs: Vec<_> = ids.iter().filter_map(|id| state.store.get_run(id)).collect();
             println!("{}", serde_json::to_string_pretty(&final_runs)?);
+        }
+        Commands::Kill { target } => {
+            let cfg = load_config()?;
+            let store = SqliteStore::open_default()?;
+            let runs = store.list_runs();
+            let numeric = target.parse::<u32>().ok();
+            let found = runs.into_iter().find(|r| {
+                r.id == target
+                    || (numeric.is_some() && (r.pid == numeric || r.os_pid == numeric))
+            });
+            let mut killed_via_daemon = false;
+            let token = ensure_api_token().ok();
+            let cancel_pid = found.as_ref().and_then(|r| r.pid).or(numeric);
+            if let (Some(pid), Some(tok)) = (cancel_pid, token) {
+                let url = format!("http://127.0.0.1:{}/api/kill/{pid}", cfg.port);
+                if let Ok(resp) = shared_http_client()
+                    .post(&url)
+                    .bearer_auth(tok)
+                    .send()
+                    .await
+                {
+                    killed_via_daemon = resp.status().is_success();
+                }
+            }
+            let mut killed_local = false;
+            if let Some(ref run) = found {
+                #[cfg(unix)]
+                if let Some(pg) = run.pgid.filter(|&g| g > 1) {
+                    let pg_arg = format!("-{pg}");
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &pg_arg])
+                        .output();
+                }
+                if let Some(os_pid) = run.os_pid {
+                    killed_local = kill_os_pid(os_pid);
+                }
+                if matches!(run.state, RunState::Running | RunState::Leased) {
+                    store.set_run_failure_class(&run.id, Some("killed_by_user".into()));
+                    store.finish_run_with_gate(
+                        &run.id,
+                        RunState::Killed,
+                        None,
+                        None,
+                        Some("not_run"),
+                        Some(format!("killed by user (target {target})")),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": killed_via_daemon || killed_local || found.is_some(),
+                    "target": target,
+                    "run_id": found.as_ref().map(|r| &r.id),
+                    "killed_via_daemon": killed_via_daemon,
+                    "killed_local": killed_local,
+                }))?
+            );
+            if !killed_via_daemon && !killed_local && found.is_none() {
+                std::process::exit(1);
+            }
+        }
+        Commands::Inspect { id } => {
+            let store = SqliteStore::open_default()?;
+            let Some(run) = store.get_run(&id) else {
+                eprintln!("run '{id}' not found");
+                std::process::exit(1);
+            };
+            let log_tail = run
+                .log_path
+                .as_deref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|raw| redact_secrets(&raw));
+            let wt_diff = run.worktree_path.as_deref().and_then(|wt| {
+                let wt_path = PathBuf::from(wt);
+                if !wt_path.exists() {
+                    return None;
+                }
+                let root = run
+                    .target
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .and_then(|p| git_repo_root(&p))
+                    .unwrap_or_else(|| wt_path.clone());
+                let handle = WorktreeHandle {
+                    repo_root: root,
+                    worktree_path: wt_path,
+                };
+                Some(serde_json::json!({
+                    "changed_files": handle.changed_files(),
+                    "diff": handle.diff_patch(32_768),
+                }))
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "run": run,
+                    "log": log_tail,
+                    "worktree": wt_diff,
+                }))?
+            );
         }
         Commands::SelfConfig { apply, remove } => {
             let cfg = load_config()?;
@@ -1142,5 +1331,39 @@ mod reference_cli_tests {
             }
             _ => panic!("expected run"),
         }
+    }
+
+    #[test]
+    fn fanout_kill_and_inspect_flags_parse_cleanly() {
+        let f = Cli::try_parse_from([
+            "lb",
+            "fanout",
+            "task a",
+            "task b",
+            "--worker",
+            "pi:nim",
+            "--model",
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "--read-only",
+        ])
+        .unwrap();
+        match f.command {
+            Commands::Fanout { worker, model, read_only, prompts, .. } => {
+                assert_eq!(worker.as_deref(), Some("pi:nim"));
+                assert_eq!(model.as_deref(), Some("nvidia/nemotron-3-ultra-550b-a55b"));
+                assert!(read_only);
+                assert_eq!(prompts.len(), 2);
+            }
+            _ => panic!("expected fanout"),
+        }
+
+        assert!(matches!(
+            Cli::try_parse_from(["lb", "kill", "abc123"]).unwrap().command,
+            Commands::Kill { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["lb", "inspect", "abc123"]).unwrap().command,
+            Commands::Inspect { .. }
+        ));
     }
 }

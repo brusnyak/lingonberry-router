@@ -197,13 +197,21 @@ pub fn detect_stalls_and_loops(
         .map(|(s, _)| s);
 
     for run in active {
-        let age_s = DateTime::parse_from_rfc3339(&run.created_at)
+        let activity_ref = run
+            .last_activity_at
+            .as_deref()
+            .unwrap_or(&run.created_at);
+        let idle_s = DateTime::parse_from_rfc3339(activity_ref)
             .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
             .unwrap_or(0);
+        let age_s = DateTime::parse_from_rfc3339(&run.created_at)
+            .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
+            .unwrap_or(idle_s);
         let dead_pid = run.os_pid.map(|pid| pid > 0 && !is_os_pid_alive(pid)).unwrap_or(false);
-        let timed_out = age_s > timeout_s;
+        let timed_out = idle_s > timeout_s;
 
         if dead_pid || timed_out {
+            let failure_cls = if dead_pid { "stall_dead_pid" } else { "stall_timeout" };
             let reason = if dead_pid {
                 format!(
                     "stall_dead_pid: worker OS pid {:?} exited without completion callback",
@@ -211,11 +219,12 @@ pub fn detect_stalls_and_loops(
                 )
             } else {
                 format!(
-                    "stall_timeout: exceeded {}s without gate/output completion (pivoting to gather diagnostics)",
+                    "stall_timeout: exceeded {}s without activity/completion (pivoting to gather diagnostics)",
                     timeout_s
                 )
             };
             store.increment_run_stall_count(&run.id);
+            store.set_run_failure_class(&run.id, Some(failure_cls.into()));
             store.append_step(
                 &run.id,
                 SessionStep {
@@ -422,14 +431,27 @@ mod tests {
             recall_hits: vec![],
             patch_proposal_ids: vec![],
             stall_count: 0,
+            failure_class: None,
+            log_path: None,
+            pgid: None,
+            last_activity_at: None,
+            worktree_status: None,
         };
         store.insert_run(&r).unwrap();
         assert_eq!(detect_stalls_and_loops(&store, &registry, &cfg), 0);
         assert_eq!(store.get_run(&r.id).unwrap().state, RunState::Running);
-        r.created_at = (Utc::now() - chrono::Duration::seconds(361)).to_rfc3339();
+        // Active streaming heartbeat keeps an old run alive cleanly.
+        r.created_at = (Utc::now() - chrono::Duration::seconds(500)).to_rfc3339();
+        r.last_activity_at = Some(Utc::now().to_rfc3339());
+        store.insert_run(&r).unwrap();
+        assert_eq!(detect_stalls_and_loops(&store, &registry, &cfg), 0);
+        // Without recent activity past timeout, watchdog intervenes and tags stall_timeout.
+        r.last_activity_at = Some((Utc::now() - chrono::Duration::seconds(361)).to_rfc3339());
         store.insert_run(&r).unwrap();
         assert_eq!(detect_stalls_and_loops(&store, &registry, &cfg), 1);
-        assert_eq!(store.get_run(&r.id).unwrap().state, RunState::Failed);
+        let failed = store.get_run(&r.id).unwrap();
+        assert_eq!(failed.state, RunState::Failed);
+        assert_eq!(failed.failure_class.as_deref(), Some("stall_timeout"));
     }
 
     #[test]
@@ -481,6 +503,11 @@ mod tests {
                 recall_hits: vec![],
                 patch_proposal_ids: vec![],
                 stall_count: 0,
+                failure_class: None,
+                log_path: None,
+                pgid: None,
+                last_activity_at: None,
+                worktree_status: None,
             };
             store.insert_run(&r).unwrap();
             record_run_learning(&store, &cfg, &r);

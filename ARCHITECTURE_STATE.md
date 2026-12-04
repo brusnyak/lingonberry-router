@@ -95,7 +95,7 @@ Lingonberry is not "which model is fastest." It is **constraint-first routing**:
 
 | Orchestrator (planning) | Executor (fanout/DAG) |
 |-------------------------|-----------------------|
-| `claude`, `pi:google --model gemini-4-neon`, `pi:nim --model nemotron-3-ultra-550b-a55b` | `pi:deepseek --model deepseek-v4-flash`, `pi:nim --model nemotron-3.5-bolt-e4b`, `pi:nim --model nemotron-3.5-super-vl-120b-a12b`, `pi:groq --model llama-3.3-70b-versatile` |
+| `claude`, `pi:google --model gemini-2.5-pro`, `pi:nim --model nvidia/nemotron-3-ultra-550b-a55b` | `pi:deepseek --model deepseek-chat`, `pi:nim --model nvidia/nemotron-3.5-bolt-e4b`, `pi:nim --model nvidia/nemotron-3.5-super-vl-120b-a12b`, `pi:groq --model llama-3.3-70b-versatile` |
 
 ### Capability routing (research: `core/CAPABILITY_ROUTING_RESEARCH.md`)
 
@@ -148,7 +148,7 @@ MCP tools: `lingonberry_route`, `lingonberry_discover`, `lingonberry_snapshot`, 
 ### Execution (fast/cheap executor, fanout)
 ```bash
 # Single task to a specific worker
-./target/release/lingonberry-core run "Fix the timeout bug" --worker pi:deepseek --model deepseek-v4-flash --gate test
+./target/release/lingonberry-core run "Fix the timeout bug" --worker pi:deepseek --model deepseek-chat --gate test
 
 # Fanout: same prompt to N workers in parallel
 ./target/release/lingonberry-core fanout "Review this PR" "Review this PR" "Review this PR" --model pi:nim --model nemotron-3.5-bolt-e4b

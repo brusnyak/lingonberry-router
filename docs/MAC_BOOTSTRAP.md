@@ -46,13 +46,13 @@ live-worker smoke check separately after configuring the chosen provider.
 
 ---
 
-## 3. Real E2E & Git Worktree Verification Checklist (After Onboarding Keys)
+## 3. Real E2E, Unbloat & Acceptance Verification Checklist (After Onboarding Keys)
 
-Once you add at least one free key in **Menu Bar -> Setup -> Keys** (or start `ollama serve`):
+Once synced on macOS with at least one free key in **Menu Bar -> Setup -> Keys** (or `ollama serve`):
 
-1. **Menu Bar Icon & Idle State**:
-   - Confirm the monochrome branching lingonberry icon adapts cleanly to both Light & Dark macOS menu bars.
-   - Open the popover when idle: the Routing Graph collapses to a 1-line summary and idle worker cards remain hidden.
+1. **Menu Bar Compact & Switch-to-Dashboard State**:
+   - Confirm the monochrome branching lingonberry icon adapts cleanly to Light & Dark menu bars.
+   - Click any Recent/Live session row in Compact mode or click **Dashboard** / **Pop-out** to jump straight into Classic session inspection (log tail, changed files, diff, `Apply` / `Discard`), or open **Setup -> Trust** to inspect 24h per-worker Doctor health.
 2. **Bearer Auth Enforcement**:
    - Unauthenticated mutation must fail (`401`):
      ```sh
@@ -63,41 +63,33 @@ Once you add at least one free key in **Menu Bar -> Setup -> Keys** (or start `o
      TOKEN="$(cat ~/.lingonberry/api.token)"
      curl -sf -H "Authorization: Bearer $TOKEN" -X POST http://127.0.0.1:8799/api/rescan | jq .ok
      ```
-3. **Real Worktree Isolation, Gate Verification & Cleanup**:
-   - Before running, record your baseline worktrees and confirm a clean working tree:
+3. **Context Unbloating & Startup Token Check**:
+   - Audit always-loaded docs & dormant skills and archive stale entries reversibly:
      ```sh
-     git status --short
-     git worktree list
+     lingonberry check .
+     lingonberry check --apply --all-stale
+     lingonberry brief "fix flaky sqlite concurrency test"
      ```
-   - Dispatch a real verified run inside an isolated temporary `git worktree`:
+4. **Worktree Isolation, Gate Verification, Inspect & Kill**:
+   - Dispatch a gated run inside an isolated `git worktree` and verify `done` requires a passing gate:
      ```sh
      lingonberry-core run "List crate modules and verify cargo test passes" --worktree --gate test
+     lingonberry-core run "Summarize repo layout" --worker pi:nim # completes as unverified without --gate
+     lingonberry-core inspect <run_id>
      ```
-   - While running, open the Menu Bar popover to confirm live **Caller -> Router -> Worker** curves and the `Kill` PID button render cleanly.
-   - After completion, confirm your main checkout stayed untouched and no orphan worktree dirs leaked:
-     ```sh
-     git status --short
-     git worktree list
-     ls -la /tmp/lb-wt 2>/dev/null || true
-     ```
-4. **Read-Only Host Cron Boundary**:
-   - Confirm discovered host `launchd` / `crontab` entries appear read-only (`scope = "discovered"`) and never execute as LLM dispatches.
-5. **Kiro SHA-256 Spec Lock**:
-   - Create a draft spec in **Setup -> Overnight** (or via `/api/specs`), confirm running an unapproved draft is rejected, then approve/sign and execute it against a scoped `allowed_path_globs` target.
+   - While a long run executes, confirm inline `Kill` (UI or `lingonberry-core kill <run_id|pid>`) terminates the child process group cleanly and marks the session `killed`.
+   - Confirm clean base git state afterwards (`git status --short` and `git worktree list`).
+5. **Doctor & 50-Run Local Smoke Acceptance**:
+   - Confirm `lingonberry-core doctor` verifies `all_workers_can_answer` and exits non-zero if a configured worker is unreachable.
+   - Run 50 consecutive mixed smoke runs across your configured local/free workers (`pi:nim`, `pi:google`, `codex`, `claude`, etc.) and verify >= 48/50 pass with classified failures on any misses.
 
 ---
 
-## 4. Continuation Tasks for Your Local Mac Agent
+## 4. Next Milestones (Only After Local Acceptance Passes)
 
-Once synced on macOS, your local agent can complete these macOS-only native items directly against real Xcode/macOS APIs:
+Per project discipline, keep core routing frozen until local verification and 50 mixed smoke runs pass:
 
-1. **Worktree GC + Failure Post-Mortem Capture (`git worktree prune`)**:
-   - When a `--worktree` run fails a verification gate, snapshot `git diff`, failing gate stderr, model/provider metadata, and `run_id` into `~/.lingonberry/failures/<run_id>.md` (so overnight roast/critic memory never loses the failure context), **then** immediately remove the temporary worktree and run `git worktree prune`.
-   - On daemon startup (`core/src/server.rs`) and after SIGTERM/timeout cleanup, prune any remaining stale worktrees and orphaned `/tmp/lb-wt/*` directories left by hard-killed runs.
-2. **Launch at Login (`SMAppService`)**:
-   - Add a native macOS `SMAppService.mainApp` toggle inside `ui/macos-swift/Sources/LingonberryBar/Views/SetupSheetView.swift` so `Lingonberry Router.app` can start automatically with your Mac session.
-3. **Live Keychain + `pi-rust` Smoke Suite**:
-   - Run an authenticated end-to-end smoke script hitting `/api/keys/test`, `/v1/chat/completions` (via `pi-rust`), `--worktree --gate test`, and `/api/kill/{pid}` against a dummy long-running worker.
-4. **Optional Single-Source Design System (`design/tokens.json`)**:
-   - If iterating on the marketing site and macOS UI together, extract shared palette/spacing tokens into `design/tokens.json` so Tailwind (`src/index.css`) and SwiftUI (`PopoverView.swift`) generate from one source of truth, and keep any 3D/hero artwork strictly on the web hero rather than inside the menu bar tray.
+1. **Measure Before/After Session Startup Tokens**: Compare initial Claude/Codex context token count before and after unbloating `CLAUDE.md` + archiving dormant skills into `~/.lingonberry/archive/skills/`.
+2. **Large Doc Section Splitting (`FEATURE_DESIGN.md`)**: If oversized rule files remain, split `CLAUDE.md` / `AGENTS.md` headings into cold-indexed skill chunks loaded on demand via `lb_skill`.
+3. **Optional `--compact` Receipt Format & Web Dashboard Sync**: Once macOS + Rust core are rock-solid in daily use, optionally mirror the new Doctor/inspect views in the web UI (`src/client/`).
 

@@ -32,6 +32,7 @@ final class RouterStore: ObservableObject {
     // UI state kept off @State: the CLT toolchain cannot load SwiftUIMacros.
     @Published var selectedJob: String?
     @Published var expandedSession: String?
+    @Published var runLogsById: [String: RunLogResponse] = [:]
     @Published var sessionFilter: String = "all"
     @Published var showSetup: Bool = false
     @Published var setupTab: SetupTab = .keys
@@ -217,6 +218,48 @@ final class RouterStore: ObservableObject {
             await refresh()
         } catch {
             self.lastError = "Kill failed: \(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    func loadRunLog(id: String) async {
+        do {
+            let logResp = try await client.fetchRunLog(id: id)
+            self.runLogsById[id] = logResp
+        } catch {
+            self.actionError = "Log fetch failed: \(error.localizedDescription)"
+        }
+    }
+
+    @MainActor
+    func applyWorktree(id: String) async {
+        isBusyAction = true
+        actionError = nil
+        defer { isBusyAction = false }
+        do {
+            let resp = try await client.applyWorktree(id: id)
+            if let snap = resp.snapshot { self.snapshot = snap }
+            await loadRunLog(id: id)
+            await refresh()
+            self.actionNotice = "Applied isolated worktree changes to repository"
+        } catch {
+            self.actionError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func discardWorktree(id: String) async {
+        isBusyAction = true
+        actionError = nil
+        defer { isBusyAction = false }
+        do {
+            let resp = try await client.discardWorktree(id: id)
+            if let snap = resp.snapshot { self.snapshot = snap }
+            await loadRunLog(id: id)
+            await refresh()
+            self.actionNotice = "Discarded isolated worktree"
+        } catch {
+            self.actionError = error.localizedDescription
         }
     }
 

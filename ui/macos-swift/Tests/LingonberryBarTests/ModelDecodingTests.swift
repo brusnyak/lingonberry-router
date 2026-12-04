@@ -407,4 +407,140 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertTrue(restored.ok)
         XCTAssertEqual(restored.restored.name, "old-deploy")
     }
+
+    func testDecodesObservabilityRunStatesWorkerHealthAndRunLog() throws {
+        let snapJson = """
+        {
+          "ts": 1732896000.0,
+          "overview": {
+            "running": 0,
+            "live_workers": 0,
+            "completed_24h": 2,
+            "failed_24h": 1
+          },
+          "workers": [
+            {
+              "name": "pi:nim:NIM_1",
+              "status": "idle",
+              "calls_24h": 5,
+              "ok_24h": 4,
+              "provider": "nim",
+              "cooling_remaining_s": 0,
+              "rpm_limit": 40,
+              "inflight": 0,
+              "success_rate_24h": 0.8,
+              "top_error_24h": "stall_timeout",
+              "configured_model": "nvidia/nemotron-3-ultra-550b-a55b",
+              "healthy": true
+            }
+          ],
+          "workers_live": [],
+          "sessions": [
+            {
+              "id": "run-unv-1",
+              "ts": 1732896000.0,
+              "prompt": "inspect auth flow",
+              "worker": "pi:nim",
+              "state": "unverified",
+              "duration_s": 1.4,
+              "steps": [],
+              "failure_class": "ungated",
+              "log_path": "/Users/dev/.lingonberry/logs/run-unv-1.log",
+              "worktree_path": "/tmp/lb-wt-1",
+              "worktree_status": "ready_to_apply"
+            },
+            {
+              "id": "run-kill-1",
+              "ts": 1732896001.0,
+              "prompt": "long run",
+              "worker": "pi:groq",
+              "state": "killed",
+              "duration_s": 4.0,
+              "steps": [],
+              "failure_class": "killed_by_user"
+            }
+          ],
+          "jobs": [],
+          "cron_live": [],
+          "router": { "up": true, "serve": true, "proxy": true },
+          "system": {},
+          "telemetry": []
+        }
+        """.data(using: .utf8)!
+        let snap = try JSONDecoder().decode(Snapshot.self, from: snapJson)
+        XCTAssertEqual(snap.workers.first?.success_rate_24h, 0.8)
+        XCTAssertEqual(snap.workers.first?.configured_model, "nvidia/nemotron-3-ultra-550b-a55b")
+        XCTAssertEqual(snap.workers.first?.healthy, true)
+        XCTAssertEqual(snap.sessions.first?.state, "unverified")
+        XCTAssertEqual(snap.sessions.first?.failure_class, "ungated")
+        XCTAssertEqual(snap.sessions.first?.worktree_status, "ready_to_apply")
+        XCTAssertEqual(snap.sessions.last?.state, "killed")
+        XCTAssertEqual(snap.sessions.last?.failure_class, "killed_by_user")
+
+        let logJson = """
+        {
+          "ok": true,
+          "id": "run-unv-1",
+          "state": "unverified",
+          "failure_class": "ungated",
+          "log_path": "/Users/dev/.lingonberry/logs/run-unv-1.log",
+          "log": "stdout line 1\\nstderr line 2",
+          "worktree_path": "/tmp/lb-wt-1",
+          "worktree_status": "ready_to_apply",
+          "changed_files": ["M core/src/server.rs"],
+          "diff": "+let x = 1;"
+        }
+        """.data(using: .utf8)!
+        let logResp = try JSONDecoder().decode(RunLogResponse.self, from: logJson)
+        XCTAssertEqual(logResp.changed_files, ["M core/src/server.rs"])
+        XCTAssertEqual(logResp.worktree_status, "ready_to_apply")
+        XCTAssertEqual(logResp.diff, "+let x = 1;")
+
+        let doctorHealthJson = """
+        {
+          "ok": false,
+          "daemon_ok": true,
+          "dispatch_ready": true,
+          "all_workers_can_answer": false,
+          "token_ok": true,
+          "needs_keys": false,
+          "port": 8799,
+          "agents": 1,
+          "keys": 1,
+          "workers": 1,
+          "worker_health": [
+            {
+              "id": "pi:google",
+              "agent": "pi",
+              "provider": "google",
+              "configured_model": "gemini-2.5-flash",
+              "can_answer": false,
+              "healthy": false,
+              "total_24h": 4,
+              "ok_24h": 3,
+              "fail_24h": 1,
+              "success_rate_24h": 0.75,
+              "top_error_24h": "auth_failed"
+            }
+          ],
+          "readiness": {
+            "daemon_ok": true,
+            "dispatch_ready": true,
+            "pi_installed": true,
+            "mini_harness_ready": true,
+            "agents_count": 1,
+            "free_keys_count": 1,
+            "paid_keys_count": 0,
+            "external_skills_count": 0,
+            "mode": "free_first",
+            "recommendations": []
+          }
+        }
+        """.data(using: .utf8)!
+        let doc = try JSONDecoder().decode(DoctorResponse.self, from: doctorHealthJson)
+        XCTAssertFalse(doc.ok)
+        XCTAssertEqual(doc.all_workers_can_answer, false)
+        XCTAssertEqual(doc.worker_health?.first?.success_rate_24h, 0.75)
+        XCTAssertEqual(doc.worker_health?.first?.top_error_24h, "auth_failed")
+    }
 }
