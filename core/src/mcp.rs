@@ -878,6 +878,15 @@ pub async fn proxy_mcp_stdio_to_daemon(cfg: &Config) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Stands in for the local proxy so tests do not depend on a running daemon.
+    fn with_stub_proxy(mut cfg: crate::config::Config) -> crate::config::Config {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        cfg.port = listener.local_addr().unwrap().port();
+        std::mem::forget(listener);
+        cfg
+    }
+    
     use super::*;
     use crate::config::Config;
     use crate::storage::SqliteStore;
@@ -898,7 +907,7 @@ mod tests {
             stores: vec![],
             keychain_slots: vec![],
         };
-        AppState::new(Config::default(), disc, store)
+        AppState::new(with_stub_proxy(Config::default()), disc, store)
     }
 
     #[tokio::test]
@@ -1074,7 +1083,7 @@ mod tests {
             stores: vec![],
             keychain_slots: vec![],
         };
-        let st = AppState::new(Config::default(), disc, store);
+        let st = AppState::new(with_stub_proxy(Config::default()), disc, store);
 
         // Explicit worker + model in lb_fanout is honored on all branches:
         let ok_resp = handle_mcp_request(
