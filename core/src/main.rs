@@ -184,6 +184,9 @@ enum Commands {
         /// Approve metered/paid keys or open-ended execution
         #[arg(long)]
         approve: bool,
+        /// Accept an unverified result as exit 0 (failed gates still fail)
+        #[arg(long)]
+        accept_unverified: bool,
         /// Enforce read-only / non-mutating intent
         #[arg(long)]
         read_only: bool,
@@ -222,6 +225,9 @@ enum Commands {
         read_only: bool,
         #[arg(long)]
         approve: bool,
+        /// Accept an unverified result as exit 0 (failed gates still fail)
+        #[arg(long)]
+        accept_unverified: bool,
         #[arg(long)]
         cwd: Option<String>,
         #[arg(long = "profile")]
@@ -571,6 +577,7 @@ async fn main() -> Result<()> {
             live_api,
             gate,
             approve,
+            accept_unverified,
             read_only,
             reference_files,
             spec,
@@ -643,6 +650,9 @@ async fn main() -> Result<()> {
                         println!("{}", serde_json::to_string_pretty(&final_run)?);
                     }
                     eprintln!("[unverified] no verification gate passed");
+                    if !accept_unverified {
+                        std::process::exit(1);
+                    }
                 }
                 RunState::Killed => {
                     eprintln!(
@@ -673,6 +683,7 @@ async fn main() -> Result<()> {
             worktree,
             read_only,
             approve,
+            accept_unverified,
             cwd,
             profiles,
         } => {
@@ -716,6 +727,11 @@ async fn main() -> Result<()> {
             }
             let final_runs: Vec<_> = ids.iter().filter_map(|id| state.store.get_run(id)).collect();
             println!("{}", serde_json::to_string_pretty(&final_runs)?);
+            if final_runs.len() != ids.len() || final_runs.is_empty() || final_runs.iter().any(|r| {
+                r.state != RunState::Done && !(accept_unverified && r.state == RunState::Unverified)
+            }) {
+                std::process::exit(1);
+            }
         }
         Commands::Kill { target } => {
             let cfg = load_config()?;

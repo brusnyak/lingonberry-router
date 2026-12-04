@@ -2285,47 +2285,21 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             }
         }
         if let Some(ref wt) = worktree_handle {
-            let final_state = state.store.get_run(&run_id).map(|r| r.state);
-            match wt.preview_merge() {
-                Ok("clean_noop") => {
-                    wt.cleanup();
-                    state.store.set_run_worktree_status(&run_id, Some("clean_noop".into()), Some(String::new()));
-                }
-                Ok("ready_to_apply") if final_state == Some(RunState::Done) => {
-                    match wt.apply_to_base() {
-                        Ok(()) => {
-                            state.store.set_run_worktree_status(&run_id, Some("applied".into()), Some(String::new()));
-                            state.store.append_step(
-                                &run_id,
-                                SessionStep {
-                                    ts: now_sec(),
-                                    stage: "worktree".into(),
-                                    title: "Applied worktree changes cleanly".into(),
-                                    detail: "Gate passed and worktree merged cleanly into base repository".into(),
-                                    tone: "done".into(),
-                                },
-                            );
-                        }
-                        Err(err) => {
-                            state.store.set_run_worktree_status(&run_id, Some("conflict".into()), None);
-                            state.store.append_step(
-                                &run_id,
-                                SessionStep {
-                                    ts: now_sec(),
-                                    stage: "worktree".into(),
-                                    title: "Worktree kept for review".into(),
-                                    detail: err,
-                                    tone: "warn".into(),
-                                },
-                            );
-                        }
+            // Successful finalization already applied/cleaned the worktree. Preserve
+            // conflicts; only preview remaining failed or unverified work for review.
+            let status = state.store.get_run(&run_id).and_then(|r| r.worktree_status);
+            if !matches!(status.as_deref(), Some("applied" | "clean_noop" | "conflict")) {
+                match wt.preview_merge() {
+                    Ok("clean_noop") => {
+                        wt.cleanup();
+                        state.store.set_run_worktree_status(&run_id, Some("clean_noop".into()), Some(String::new()));
                     }
-                }
-                Ok(status) => {
-                    state.store.set_run_worktree_status(&run_id, Some(status.to_string()), None);
-                }
-                Err(_) => {
-                    state.store.set_run_worktree_status(&run_id, Some("conflict".into()), None);
+                    Ok(status) => {
+                        state.store.set_run_worktree_status(&run_id, Some(status.to_string()), None);
+                    }
+                    Err(_) => {
+                        state.store.set_run_worktree_status(&run_id, Some("conflict".into()), None);
+                    }
                 }
             }
         }
@@ -2696,9 +2670,8 @@ async fn finalize_run_with_gate(
         }
     }
 
-    let elapsed_ms = ctx.run_started.elapsed().as_millis() as u64;
-    let final_state = state_after_gate(ctx.effective_gate, gate_outcome.status);
-    let err = if final_state == RunState::Failed {
+    let mut final_state = state_after_gate(ctx.effective_gate, gate_outcome.status);
+    let mut err = if final_state == RunState::Failed {
         escalation_err.or_else(|| Some(gate_outcome.detail.clone()))
     } else {
         None
@@ -2722,15 +2695,6 @@ async fn finalize_run_with_gate(
             detail: post_hook_detail,
             tone: "info".into(),
         },
-    );
-    append_shared_memory_note(
-        ctx.session_key,
-        &format!(
-            "run {} ({}) finished {:?}",
-            ctx.run_id,
-            ctx.worker.id,
-            final_state.as_str()
-        ),
     );
 
     ctx.state.store.append_step(
@@ -2756,10 +2720,49 @@ async fn finalize_run_with_gate(
     if final_state == RunState::Failed {
         ctx.state.store.set_run_failure_class(ctx.run_id, Some("gate_failed".into()));
     }
+    // Keep the run nonterminal until the gated changes reach the base repository.
+    // apply_to_base preserves the isolated worktree on every error.
+    if final_state == RunState::Done {
+        if let Some(wt) = ctx.worktree_handle {
+            match wt.apply_to_base() {
+                Ok(()) => {
+                    ctx.state.store.set_run_worktree_status(
+                        ctx.run_id, Some("applied".into()), Some(String::new()),
+                    );
+                    ctx.state.store.append_step(ctx.run_id, SessionStep {
+                        ts: now_sec(), stage: "worktree".into(),
+                        title: "Applied worktree changes cleanly".into(),
+                        detail: "Gate passed and worktree applied to base repository".into(),
+                        tone: "done".into(),
+                    });
+                }
+                Err(error) => {
+                    final_state = RunState::Failed;
+                    err = Some(format!("Worktree apply failed; worktree preserved for review: {error}"));
+                    ctx.state.store.set_run_failure_class(ctx.run_id, Some("apply_failed".into()));
+                    ctx.state.store.set_run_worktree_status(ctx.run_id, Some("conflict".into()), None);
+                    ctx.state.store.append_step(ctx.run_id, SessionStep {
+                        ts: now_sec(), stage: "worktree".into(),
+                        title: "Worktree kept for review".into(),
+                        detail: err.clone().unwrap(), tone: "error".into(),
+                    });
+                }
+            }
+        }
+    }
+    append_shared_memory_note(
+        ctx.session_key,
+        &format!(
+            "run {} ({}) finished {:?}",
+            ctx.run_id,
+            ctx.worker.id,
+            final_state.as_str()
+        ),
+    );
     ctx.state.store.finish_run_with_gate(
         ctx.run_id,
         final_state,
-        Some(elapsed_ms),
+        Some(ctx.run_started.elapsed().as_millis() as u64),
         gate_outcome.passed,
         Some(gate_outcome.status),
         err,

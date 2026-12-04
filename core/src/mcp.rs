@@ -490,10 +490,12 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                 .into_iter()
                 .next()
                 .unwrap_or(run);
-            let ok = matches!(final_run.state, RunState::Done | RunState::Unverified);
+            let running = matches!(final_run.state, RunState::Running | RunState::Leased);
+            let ok = final_run.state == RunState::Done || running;
             json!({
                 "ok": ok,
                 "error": if ok { Value::Null } else { json!(final_run.error.clone().unwrap_or_else(|| format!("run finished in state {}", final_run.state.as_str()))) },
+                "status": if running { "running" } else { final_run.state.as_str() },
                 "failure_class": final_run.failure_class,
                 "run": final_run,
             })
@@ -660,12 +662,14 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
             let runs = wait_for_runs(state, &ids, wait_ms).await;
             let failed_count = runs
                 .iter()
-                .filter(|r| matches!(r.state, RunState::Failed | RunState::Blocked | RunState::Escalated | RunState::Killed))
+                .filter(|r| matches!(r.state, RunState::Failed | RunState::Blocked | RunState::Escalated | RunState::Killed | RunState::Unverified))
                 .count();
+            let running = runs.iter().any(|r| matches!(r.state, RunState::Running | RunState::Leased));
             let ok = !runs.is_empty() && failed_count == 0;
             json!({
                 "ok": ok,
                 "failed_count": failed_count,
+                "status": if failed_count > 0 { "failed" } else if running { "running" } else { "done" },
                 "fanout_group": group,
                 "runs": runs,
             })
@@ -986,7 +990,7 @@ mod tests {
         .await;
         let fan_payload: Value =
             serde_json::from_str(fan_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(fan_payload["ok"], true);
+        assert_eq!(fan_payload["ok"], false);
         assert_eq!(fan_payload["runs"].as_array().unwrap().len(), 2);
 
         let g_resp = handle_mcp_request(
@@ -1108,13 +1112,13 @@ mod tests {
         .await;
         let ok_payload: Value =
             serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(ok_payload["ok"], true);
+        assert_eq!(ok_payload["ok"], false);
         let runs = ok_payload["runs"].as_array().unwrap();
         assert_eq!(runs.len(), 2);
         assert!(runs.iter().all(|r| r["worker"] == "pi:nim"));
         assert!(runs.iter().all(|r| r["model"] == "nvidia/nemotron-3-ultra-550b-a55b"));
         // Without a gate command, finished runs report "unverified", never falsely "done":
-        assert!(runs.iter().all(|r| r["state"] == "unverified"));
+        assert!(runs.iter().all(|r| r["state"] == "unverified"), "errors: {:?}", runs.iter().map(|r| &r["error"]).collect::<Vec<_>>());
 
         // Incompatible explicit worker + model in lb_fanout is rejected with ok=false:
         let bad_resp = handle_mcp_request(
