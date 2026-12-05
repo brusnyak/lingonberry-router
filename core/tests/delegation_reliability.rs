@@ -224,7 +224,8 @@ async fn silent_worker_progress() {
     assert!(delta_seen, "silent worktree delta was not logged before exit");
     assert_eq!(stable, before_exit.last_activity_at, "unchanged content advanced activity");
     let log = fs::read_to_string(final_run.log_path.unwrap()).unwrap();
-    assert_eq!(log.matches("[worktree]").count(), 1, "same content counted twice");
+    assert_eq!(log.matches("[worktree]").count(), 1, "same content counted twice:\n{log}");
+    assert!(log.contains("file content delta: modified result"), "delta did not name the file:\n{log}");
     assert_eq!(final_run.state, RunState::Done);
     let activity = final_run.last_activity_at;
     state.store.touch_run_activity(&run.id);
