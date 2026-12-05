@@ -88,7 +88,7 @@ async fn apply_before_terminal() {
         let final_run = terminal(&state, &run.id).await;
         if scenario != "clean" {
             assert!(matches!(final_run.state, RunState::Failed | RunState::Blocked), "apply failure published as {:?}", final_run.state);
-            assert_eq!(final_run.worktree_status.as_deref(), Some("conflict"));
+            assert_eq!(final_run.worktree_status.as_deref(), Some("conflict"), "{:?}", final_run.error);
             assert!(final_run.error.as_deref().unwrap().contains(if scenario == "dirty" { "uncommitted" } else { "conflict" }));
             let wt = final_run.worktree_path.as_deref().unwrap();
             assert_eq!(fs::read_to_string(Path::new(wt).join("result")).unwrap(), "after\n");
@@ -190,9 +190,10 @@ async fn silent_worker_progress() {
     git(&repo, &["config", "user.name", "Test"]);
     git(&repo, &["config", "user.email", "test@example.invalid"]);
     fs::write(repo.join("result"), "before").unwrap();
+    fs::write(repo.join(".gitignore"), "*.tmp\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "initial"]);
-    let state = state(stub(dir.path(), "sleep 0.4\nprintf 'partial output '\nsleep 0.4\nprintf after > result\nsleep 2\nprintf after > result\nsleep 1"));
+    let state = state(stub(dir.path(), "sleep 0.4\nprintf 'partial output '\nsleep 0.4\nprintf after > r.tmp && mv r.tmp result\nsleep 2\nprintf after > r.tmp && mv r.tmp result\nsleep 1"));
     let run = dispatch_run_async(state.clone(), DispatchOptions {
         prompt: "update result".into(), worker_id: Some("codex".into()),
         cwd: Some(repo.to_string_lossy().into_owned()), use_worktree: true,
@@ -219,7 +220,7 @@ async fn silent_worker_progress() {
     }
     let before_exit = state.store.get_run(&run.id).unwrap();
     let final_run = terminal(&state, &run.id).await;
-    assert!(partial_seen, "unterminated output was buffered until exit");
+    assert!(partial_seen, "unterminated output was buffered until exit: {final_run:?}");
     assert!(delta_seen, "silent worktree delta was not logged before exit");
     assert_eq!(stable, before_exit.last_activity_at, "unchanged content advanced activity");
     let log = fs::read_to_string(final_run.log_path.unwrap()).unwrap();
@@ -458,7 +459,8 @@ fn apply_never_hangs() {
             .args(["--worktree", "--cwd", repo.to_str().unwrap()]).output().unwrap();
         assert!(!out.status.success(), "{subcommand} accepted hanging apply");
         assert!(start.elapsed().as_secs_f32() < 2.8, "apply deadline was not enforced");
-        let pid = fs::read_to_string(pid_file).unwrap();
+        let pid = fs::read_to_string(pid_file).unwrap_or_else(|e| panic!(
+            "{subcommand}/{stage} hook never ran: {e}; stderr={}", String::from_utf8_lossy(&out.stderr)));
         assert!(!Command::new("/bin/kill").args(["-0", pid.trim()]).output().unwrap().status.success(),
             "timed-out Git subprocess was left running");
         let store = SqliteStore::open_path(&router.join("router.db")).unwrap();
