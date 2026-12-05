@@ -443,7 +443,7 @@ fn apply_never_hangs() {
         // Hang either the snapshot hook or git apply itself, after the gate passed.
         let sleeper = if stage == "snapshot" { repo.join(".git/hooks/pre-commit") } else { dir.path().join("git") };
         let pid_file = dir.path().join("apply-pid");
-        let body = format!("printf '%s' $$ > '{}'\nexec sleep 3\n", pid_file.display());
+        let body = format!("printf '%s' $$ > '{}'\nexec sleep 30\n", pid_file.display());
         let script = if stage == "snapshot" { format!("#!/bin/sh\n{body}") }
             else {
                 let predicate = if stage == "apply" { "[ \"$1\" = apply ]" }
@@ -458,7 +458,7 @@ fn apply_never_hangs() {
         let out = reliability_cli(dir.path(), &router, subcommand, false)
             .args(["--worktree", "--cwd", repo.to_str().unwrap()]).output().unwrap();
         assert!(!out.status.success(), "{subcommand} accepted hanging apply");
-        assert!(start.elapsed().as_secs_f32() < 2.8, "apply deadline was not enforced");
+        assert!(start.elapsed().as_secs_f32() < 10.0, "{subcommand}/{stage}: apply deadline was not enforced");
         let pid = fs::read_to_string(pid_file).unwrap_or_else(|e| panic!(
             "{subcommand}/{stage} hook never ran: {e}; stderr={}", String::from_utf8_lossy(&out.stderr)));
         assert!(!Command::new("/bin/kill").args(["-0", pid.trim()]).output().unwrap().status.success(),

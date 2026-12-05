@@ -1,5 +1,7 @@
 # Studio handoff: next work (5 Dec 2026)
 
+**HOLD:** do not start building until the owner approves the final product vision.
+
 Builds on [STUDIO-HANDOFF.md](./STUDIO-HANDOFF.md) (delegation reliability). Branch: `fix/reliability`, PR #10.
 
 ## Goal
