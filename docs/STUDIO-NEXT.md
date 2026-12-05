@@ -1,8 +1,8 @@
 # Studio handoff: next work (5 Dec 2026)
 
-**HOLD:** do not start building until the owner approves the final product vision.
+**Read [VISION.md](./VISION.md) and [DELIVERY.md](./DELIVERY.md) first.** Studio may make design decisions inside it. This replaces the earlier hold.
 
-Builds on [STUDIO-HANDOFF.md](./STUDIO-HANDOFF.md) (delegation reliability). Branch: `fix/reliability`, PR #10.
+Builds on [STUDIO-HANDOFF.md](./STUDIO-HANDOFF.md) (delegation reliability). PR #10 is merged; start from `main`.
 
 ## Goal
 Lingonberry governs the assets of existing harnesses (Claude, Codex, OpenCode, OMP, ECC and others).
@@ -28,12 +28,13 @@ Limit: each client still chooses natively. Control is through what is enabled, h
 - `evals/fts_eval.py` uses a fixture catalog, so a pass there says little about the real catalog.
 
 ## Order
-1. PR #10 green, then the owner approves the merge.
-2. Failing tests for the two `brief` defects above, then fix.
-3. One-page governor design for owner approval: inventory per client, per-project profile,
-   selection with abstain, hooks, evidence.
-4. CLI: one interactive entry, dry-run first, doctor, no separate setup command.
-5. App: keep the default view, remove the compact view; session detail with assets read and step timings.
+1. Failing tests, then fixes: discussion prompt gets a suggestion; assets under `*.off` folders are indexed.
+   A local fix may arrive as a separate PR; check open PRs first.
+2. One design page for the VISION loop: data sources, core-set scoring, bundle format, adaptation,
+   how each client is changed and restored. Record decisions and why.
+3. First slice, read only: scan plus recent logs produce a proposed core set with a reason per asset.
+4. Bundles, then apply with preview and restore, then evidence per session.
+5. CLI entry, then the app changes.
 6. Install on the Mac and run the five gated tasks.
 
 ## Rules
