@@ -1,0 +1,11 @@
+{
+  "session_id": "lab-hook-pass-01",
+  "transcript_path": "transcript.jsonl",
+  "cwd": "__FIXTURE_CWD__",
+  "permission_mode": "default",
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "Fixed SQLite WAL and busy_timeout; all 10 repeated test runs passed.",
+  "background_tasks": [],
+  "session_crons": []
+}

@@ -1,0 +1,5 @@
+{
+  "name": "lb-asset-contracts-lab",
+  "description": "Test plugin for Lingonberry asset contracts v0: flaky SQLite test skill, Stop verification hook, and read-only audit report command.",
+  "version": "0.1.0"
+}

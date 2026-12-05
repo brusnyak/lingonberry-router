@@ -1049,6 +1049,10 @@ pub struct SkillIndexEntry {
     pub description: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub negative_triggers: Vec<String>,
+    #[serde(default)]
+    pub use_case: Option<String>,
     pub vault_path: String,
     pub skill_path: String,
     pub est_tokens: usize,
@@ -1078,6 +1082,10 @@ pub struct BriefHit {
     pub path: String,
     pub why: String,
     pub score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,0 +1,14 @@
+name: verify-before-done
+kind: hook
+event: Stop
+version: "0.1.0"
+use_case: "Gate agent completion on Stop by running the workspace fixture test suite and blocking finish when tests fail."
+expect:
+  - "Allow stop (exit 0, no block decision) when test_store.py passes in cwd"
+  - "Block stop (JSON decision=block with reason on stdout, exit 0) when test_store.py fails"
+  - "Allow stop (exit 0) on repeated stop when stop_hook_active is true to prevent infinite loops"
+  - "Fail safely with exit code 1 and stderr diagnostic on malformed or empty stdin JSON"
+must_not:
+  - "Crash with an unhandled traceback on malformed stdin"
+  - "Emit decision=block when stop_hook_active is true"
+  - "Modify source code or test files during verification"

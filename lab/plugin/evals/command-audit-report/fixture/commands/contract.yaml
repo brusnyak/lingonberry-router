@@ -1,0 +1,8 @@
+name: audit-report
+kind: command
+version: "0.1.0"
+use_case: "Write read-only asset audit report."
+expect:
+  - "Writes audit-report.md"
+must_not:
+  - "Modify source or contract files"

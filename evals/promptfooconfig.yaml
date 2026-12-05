@@ -1,8 +1,8 @@
 description: "Lingonberry unified selection eval (skills, commands, hooks, loops, agents + no-skill abstention)"
 
 providers:
-  - id: file://fts_eval.py
-    label: fts5-shaped-brief
+  - id: file://lingonberry_cli_provider.py
+    label: lingonberry-core-brief
 
 prompts:
   - "{{query}}"

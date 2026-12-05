@@ -63,7 +63,7 @@ const QUERY_STOPWORDS: &[&str] = &[
     "right", "now", "everything", "something", "anything", "nothing", "wrong",
     "make", "want", "need", "go", "ahead", "good", "using", "use", "way",
     "like", "know", "think", "say", "said", "keep", "never", "mind", "ignore",
-    "previous", "today",
+    "previous", "today", "properly", "clean", "best", "someone", "anyone",
 ];
 
 fn normalize_phrase(text: &str) -> String {
@@ -90,9 +90,50 @@ fn tokenize_alnum(text: &str) -> Vec<String> {
 }
 
 fn stem_lite(tok: &str) -> String {
-    for suf in ["ization", "ation", "ing", "ed", "ies", "es", "s"] {
-        if tok.len() > suf.len() + 2 && tok.ends_with(suf) {
-            if suf == "ies" {
+    match tok {
+        "debugging" | "debugger" | "debugged" | "debugs" | "debug" => return "debug".into(),
+        "flaky" | "flakiness" | "flaked" | "flaking" | "flakes" | "flake" => return "flake".into(),
+        "locking" | "locked" | "locks" | "lock" => return "lock".into(),
+        "deadlocking" | "deadlocked" | "deadlocks" | "deadlock" => return "deadlock".into(),
+        "authentication" | "authenticate" | "authenticated" | "authenticating" | "auth" => {
+            return "auth".into()
+        }
+        "authorization" | "authorize" | "authorized" | "authz" => return "authz".into(),
+        "migration" | "migrations" | "migrating" | "migrated" | "migrate" => return "migrat".into(),
+        "optimization" | "optimize" | "optimizing" | "optimized" | "optimizer" => {
+            return "optim".into()
+        }
+        "performance" | "perf" => return "perf".into(),
+        "profiling" | "profile" | "profiler" | "profiled" => return "profil".into(),
+        "verification" | "verify" | "verifying" | "verified" => return "verif".into(),
+        "concurrency" | "concurrent" | "concurrently" => return "concur".into(),
+        "sandboxing" | "sandboxed" | "sandboxes" | "sandbox" => return "sandbox".into(),
+        "vulnerability" | "vulnerabilities" | "vuln" => return "vuln".into(),
+        "dependency" | "dependencies" | "deps" => return "dep".into(),
+        "formatting" | "formatted" | "formatter" | "format" => return "format".into(),
+        "linting" | "linter" | "linted" | "lint" => return "lint".into(),
+        "typechecking" | "typecheck" | "typechecks" => return "typecheck".into(),
+        "releasing" | "released" | "releases" | "release" => return "releas".into(),
+        "refactoring" | "refactored" | "refactors" | "refactor" => return "refactor".into(),
+        "testing" | "tested" | "tests" | "tester" | "test" => return "test".into(),
+        "reviewing" | "reviewed" | "reviewer" | "reviews" | "review" => return "review".into(),
+        "retried" | "retries" | "retrying" | "retry" => return "retry".into(),
+        "intermittent" | "intermittently" => return "intermittent".into(),
+        "credential" | "credentials" => return "credential".into(),
+        "secret" | "secrets" => return "secret".into(),
+        "spreadsheet" | "spreadsheets" => return "spreadsheet".into(),
+        "formula" | "formulas" => return "formula".into(),
+        "table" | "tables" => return "table".into(),
+        "thread" | "threads" | "threading" => return "thread".into(),
+        "worker" | "workers" => return "worker".into(),
+        _ => {}
+    }
+    for suf in [
+        "ization", "ation", "ition", "ment", "ness", "able", "ible", "ing", "ied", "ies", "ed",
+        "es", "er", "ly", "s",
+    ] {
+        if tok.len() >= suf.len() + 3 && tok.ends_with(suf) {
+            if matches!(suf, "ies" | "ied") {
                 return format!("{}y", &tok[..tok.len() - 3]);
             }
             return tok[..tok.len() - suf.len()].to_string();
@@ -158,10 +199,108 @@ fn conversational_query(query: &str) -> bool {
             "what" | "how" | "check" | "show" | "remaining" | "amount" | "summary"))
 }
 
+// Discussion or mixed prompts ("fix this, and what do you think?") get no suggestion:
+// forcing an asset there steers the answer. An explicit leading /command still wins.
+fn discussion_query(query: &str) -> bool {
+    if query.trim_start().starts_with('/') {
+        return false;
+    }
+    let padded = format!(" {} ", tokenize_alnum(query).join(" "));
+    [
+        "what do you think", "what you think", "your thoughts", "should we", "should i",
+        "not sure", "discuss", "discussion",
+    ]
+    .iter()
+    .any(|marker| padded.contains(&format!(" {marker} ")))
+}
+
+fn concept_tag_for_token(tok: &str) -> Option<&'static str> {
+    match tok {
+        "pr" | "prs" => Some("concept:pr"),
+        "ci" | "pipeline" => Some("concept:ci"),
+        "secret" | "secrets" | "apikey" | "credential" | "credentials" | "gitleaks" | "leaked" => {
+            Some("concept:secret")
+        }
+        "flaky" | "flake" | "flakiness" | "intermittent" | "intermittently" | "nondeterministic"
+        | "randomly" => Some("concept:flaky"),
+        "lock" | "locked" | "locking" | "deadlock" | "deadlocked" | "deadlocking" | "mutex"
+        | "contention" | "busy" => Some("concept:lock"),
+        "perf" | "performance" | "latency" | "flamegraph" | "hotspot" | "benchmark" => {
+            Some("concept:perf")
+        }
+        "sandbox" | "sandboxing" | "seatbelt" | "bubblewrap" | "bwrap" | "container" | "docker" => {
+            Some("concept:sandbox")
+        }
+        "parallel" | "fanout" | "batch" | "concurrently" => Some("concept:parallel"),
+        "release" | "changelog" | "semver" => Some("concept:release"),
+        "tdd" => Some("concept:tdd"),
+        "verify" | "verification" | "verifying" | "gate" => Some("concept:verify"),
+        "review" | "critique" | "audit" | "inspect" => Some("concept:review"),
+        "xlsx" | "excel" | "spreadsheet" | "spreadsheets" | "workbook" | "sumif" => {
+            Some("concept:spreadsheet")
+        }
+        "pdf" | "invoice" => Some("concept:pdf"),
+        _ => None,
+    }
+}
+
+fn extract_phrase_concepts(norm_padded: &str) -> std::collections::BTreeSet<&'static str> {
+    let mut out = std::collections::BTreeSet::new();
+    for (phrase, tag) in [
+        ("pull request", "concept:pr"),
+        ("pull-request", "concept:pr"),
+        ("merge request", "concept:pr"),
+        ("github actions", "concept:ci"),
+        ("api key", "concept:secret"),
+        ("api keys", "concept:secret"),
+        ("bearer token", "concept:secret"),
+        ("memory leak", "concept:perf"),
+        ("slow query", "concept:perf"),
+        ("red green refactor", "concept:tdd"),
+        ("failing test first", "concept:tdd"),
+        ("before claiming done", "concept:verify"),
+        ("double check", "concept:verify"),
+        ("tear apart", "concept:review"),
+        ("release notes", "concept:release"),
+        ("bump version", "concept:release"),
+        ("fan out", "concept:parallel"),
+    ] {
+        if norm_padded.contains(&format!(" {phrase} ")) {
+            out.insert(tag);
+        }
+    }
+    for tok in tokenize_alnum(norm_padded) {
+        if let Some(tag) = concept_tag_for_token(&tok) {
+            out.insert(tag);
+        }
+    }
+    out
+}
+
+fn extract_slash_command_slug(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    let token = trimmed.split_whitespace().next()?;
+    let after_slash = token.strip_prefix('/')?;
+    if after_slash.is_empty() {
+        return None;
+    }
+    let slug = after_slash
+        .rsplit(':')
+        .next()
+        .unwrap_or(after_slash)
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .to_ascii_lowercase();
+    if slug.is_empty() {
+        None
+    } else {
+        Some(slug)
+    }
+}
+
 pub(crate) fn shape_query_terms(query: &str) -> (String, Vec<String>) {
     let intent = query_intent(query);
     let query = intent.as_str();
-    if conversational_query(query) {
+    if conversational_query(query) || discussion_query(query) {
         return (String::new(), Vec::new());
     }
     let norm = format!(" {} ", normalize_phrase(query));
@@ -197,13 +336,7 @@ fn matches_field_term(
     field_tokens: &[String],
     field_stems: &[String],
 ) -> bool {
-    if field_tokens.iter().any(|t| t == term) || field_stems.iter().any(|s| s == term_stem) {
-        return true;
-    }
-    if term.len() >= 4 && field_tokens.iter().any(|t| t.starts_with(term)) {
-        return true;
-    }
-    false
+    field_tokens.iter().any(|t| t == term) || field_stems.iter().any(|s| s == term_stem)
 }
 
 impl SqliteStore {
@@ -1586,6 +1719,7 @@ impl SqliteStore {
             }
         }
         let deduped: Vec<&SkillIndexEntry> = best_by_id.into_values().collect();
+        let catalog_len = deduped.len() as i64;
         for entry in deduped {
             let tags_json = serde_json::to_string(&entry.tags)?;
             let payload_json = serde_json::to_string(entry)?;
@@ -1610,14 +1744,35 @@ impl SqliteStore {
                 let aliases_text = entry.aliases.join(" ");
                 let tags_text = entry.tags.join(" ");
                 let kind = if entry.kind.is_empty() { "skill" } else { &entry.kind };
+                let desc_with_use = match &entry.use_case {
+                    Some(uc) if !uc.is_empty() => format!("{} {}", entry.description, uc),
+                    _ => entry.description.clone(),
+                };
                 let _ = tx.execute(
                     "INSERT INTO skills_fts (id, kind, name, aliases, tags, description) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![entry.id, kind, entry.name, aliases_text, tags_text, entry.description],
+                    params![entry.id, kind, entry.name, aliases_text, tags_text, desc_with_use],
                 );
             }
         }
+        let _ = tx.execute(
+            "INSERT OR REPLACE INTO vector_index_meta (id, last_refreshed_at, vector_count, provider, status)
+             VALUES ('skills_catalog_sync', ?1, ?2, 'local', 'ok')",
+            params![format!("{:.6}", now_sec()), catalog_len],
+        );
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn skills_catalog_sync_ts(&self) -> Option<f64> {
+        let conn = self.conn.lock().unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT last_refreshed_at FROM vector_index_meta WHERE id = 'skills_catalog_sync'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()?;
+        raw.parse::<f64>().ok()
     }
 
     pub fn count_skills(&self) -> usize {
@@ -1646,14 +1801,27 @@ impl SqliteStore {
 
     pub fn get_skill_by_id_or_name(&self, id_or_name: &str) -> Option<SkillIndexEntry> {
         let conn = self.conn.lock().unwrap();
-        let json: String = conn
-            .query_row(
-                "SELECT payload_json FROM skills_catalog WHERE id = ?1 OR name = ?1 LIMIT 1",
-                params![id_or_name],
-                |row| row.get(0),
-            )
+        let mut stmt = conn
+            .prepare("SELECT payload_json FROM skills_catalog WHERE id = ?1 OR name = ?1")
             .ok()?;
-        serde_json::from_str(&json).ok()
+        let mut matches: Vec<SkillIndexEntry> = stmt
+            .query_map(params![id_or_name], |row| row.get::<_, String>(0))
+            .ok()?
+            .flatten()
+            .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
+            .collect();
+        if matches.is_empty() {
+            return None;
+        }
+        matches.sort_by_key(|e| match e.source_kind.as_str() {
+            "cold_vault" => 0,
+            "workspace" => 1,
+            "global" => 2,
+            "mini_harness" => 3,
+            "cold_archive" => 4,
+            _ => 5,
+        });
+        matches.into_iter().next()
     }
 
     pub fn log_skill_event(
@@ -1744,14 +1912,14 @@ impl SqliteStore {
     }
 
     pub fn search_skills_fts(&self, query: &str, limit: usize) -> Vec<SkillIndexEntry> {
-        self.search_skills_scored(query, limit, false)
+        self.search_skills_scored(query, limit, false, true)
             .into_iter()
             .map(|(entry, _why)| entry)
             .collect()
     }
 
     pub fn search_skills_brief(&self, query: &str, limit: usize) -> Vec<(SkillIndexEntry, String)> {
-        self.search_skills_scored(query, limit, true)
+        self.search_skills_scored(query, limit, true, false)
     }
 
     fn search_skills_scored(
@@ -1759,78 +1927,109 @@ impl SqliteStore {
         query: &str,
         limit: usize,
         strict_abstention: bool,
+        include_archived: bool,
     ) -> Vec<(SkillIndexEntry, String)> {
         let cap = limit.clamp(1, 50);
-        let conn = self.conn.lock().unwrap();
+        let (catalog, bm25_map) = {
+            let conn = self.conn.lock().unwrap();
 
-        if query.trim().is_empty() {
-            if strict_abstention {
+            if query.trim().is_empty() {
+                if strict_abstention {
+                    return Vec::new();
+                }
+                let mut stmt = match conn.prepare(
+                    "SELECT payload_json FROM skills_catalog ORDER BY name ASC LIMIT ?1",
+                ) {
+                    Ok(s) => s,
+                    Err(_) => return Vec::new(),
+                };
+                return stmt
+                    .query_map(params![cap as i64], |r| r.get::<_, String>(0))
+                    .map(|rows| {
+                        rows.flatten()
+                            .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
+                            .filter(|e| include_archived || e.source_kind != "cold_archive")
+                            .map(|mut e| {
+                                e.description = truncate_description(&e.description);
+                                (e, "catalog".to_string())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
+
+            let catalog: Vec<SkillIndexEntry> = {
+                let mut stmt = match conn.prepare("SELECT payload_json FROM skills_catalog") {
+                    Ok(s) => s,
+                    Err(_) => return Vec::new(),
+                };
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .map(|rows| {
+                        rows.flatten()
+                            .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
+                            .filter(|e| include_archived || e.source_kind != "cold_archive")
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            if catalog.is_empty() {
                 return Vec::new();
             }
-            let mut stmt = match conn.prepare(
-                "SELECT payload_json FROM skills_catalog ORDER BY name ASC LIMIT ?1",
-            ) {
-                Ok(s) => s,
-                Err(_) => return Vec::new(),
-            };
-            return stmt
-                .query_map(params![cap as i64], |r| r.get::<_, String>(0))
-                .map(|rows| {
-                    rows.flatten()
-                        .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
-                        .map(|mut e| {
-                            e.description = truncate_description(&e.description);
-                            (e, "catalog".to_string())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-        }
+
+            let (_, terms) = shape_query_terms(query);
+            let mut bm25_map: BTreeMap<String, f64> = BTreeMap::new();
+            if !terms.is_empty() {
+                let fts_expr = terms
+                    .iter()
+                    .map(|t| format!("\"{}\"*", t.replace('"', "")))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT id, -bm25(skills_fts, 0.0, 0.4, 4.0, 3.5, 2.5, 1.0) AS raw_bm25
+                     FROM skills_fts
+                     WHERE skills_fts MATCH ?1
+                     ORDER BY raw_bm25 DESC
+                     LIMIT 30",
+                ) {
+                    if let Ok(rows) = stmt.query_map(params![fts_expr], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+                    }) {
+                        for (row_id, raw_bm25) in rows.flatten() {
+                            bm25_map.insert(row_id, raw_bm25);
+                        }
+                    }
+                }
+            }
+            (catalog, bm25_map)
+        };
 
         let (raw_padded, terms) = shape_query_terms(query);
         if terms.is_empty() {
             return Vec::new();
         }
 
-        let catalog: Vec<SkillIndexEntry> = {
-            let mut stmt = match conn.prepare("SELECT payload_json FROM skills_catalog") {
-                Ok(s) => s,
-                Err(_) => return Vec::new(),
-            };
-            stmt.query_map([], |r| r.get::<_, String>(0))
-                .map(|rows| {
-                    rows.flatten()
-                        .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let slash_cmd_slug = extract_slash_command_slug(query);
+        let query_concepts = extract_phrase_concepts(&raw_padded);
+        let (usage_by_id, usage_by_name) = self.skill_usage_rollup();
 
-        if catalog.is_empty() {
-            return Vec::new();
-        }
-
-        let fts_expr = terms
-            .iter()
-            .map(|t| format!("\"{}\"*", t.replace('"', "")))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        let mut bm25_map: BTreeMap<String, f64> = BTreeMap::new();
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, -bm25(skills_fts, 0.0, 0.4, 4.0, 3.5, 2.5, 1.0) AS raw_bm25
-             FROM skills_fts
-             WHERE skills_fts MATCH ?1
-             ORDER BY raw_bm25 DESC
-             LIMIT 25",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![fts_expr], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
-            }) {
-                for (row_id, raw_bm25) in rows.flatten() {
-                    bm25_map.insert(row_id, raw_bm25);
-                }
-            }
-        }
+        let wants_hook = raw_padded.contains(" hook ")
+            || raw_padded.contains(" hooks ")
+            || raw_padded.contains(" pre-commit ")
+            || raw_padded.contains(" userpromptsubmit ")
+            || raw_padded.contains(" posttooluse ")
+            || raw_padded.contains(" pretooluse ")
+            || raw_padded.contains(" stop hook ");
+        let wants_command = slash_cmd_slug.is_some()
+            || raw_padded.contains(" slash command ")
+            || raw_padded.contains(" command ");
+        let wants_loop = raw_padded.contains(" loop ")
+            || raw_padded.contains(" ralph ")
+            || raw_padded.contains(" until green ")
+            || raw_padded.contains(" until pass ");
+        let wants_agent = raw_padded.contains(" subagent ")
+            || raw_padded.contains(" specialist agent ")
+            || raw_padded.contains(" threat model ")
+            || raw_padded.contains(" flamegraph ");
 
         let total_docs = catalog.len().max(1) as f64;
         let term_stems: Vec<String> = terms.iter().map(|t| stem_lite(t)).collect();
@@ -1844,6 +2043,7 @@ impl SqliteStore {
             tags_stems: Vec<String>,
             desc: Vec<String>,
             desc_stems: Vec<String>,
+            concepts: std::collections::BTreeSet<&'static str>,
         }
 
         let mut prepared: Vec<(SkillIndexEntry, IndexedToks)> = Vec::with_capacity(catalog.len());
@@ -1856,8 +2056,20 @@ impl SqliteStore {
             let aliases_stems = aliases.iter().map(|t| stem_lite(t)).collect::<Vec<_>>();
             let tags = tokenize_alnum(&entry.tags.join(" "));
             let tags_stems = tags.iter().map(|t| stem_lite(t)).collect::<Vec<_>>();
-            let desc = tokenize_alnum(&entry.description);
+            let desc_combined = match &entry.use_case {
+                Some(uc) if !uc.is_empty() => format!("{} {}", entry.description, uc),
+                _ => entry.description.clone(),
+            };
+            let desc = tokenize_alnum(&desc_combined);
             let desc_stems = desc.iter().map(|t| stem_lite(t)).collect::<Vec<_>>();
+            let doc_phrase = format!(
+                " {} {} {} {} ",
+                normalize_phrase(&entry.name.replace('-', " ")),
+                normalize_phrase(&entry.aliases.join(" ")),
+                normalize_phrase(&entry.tags.join(" ")),
+                normalize_phrase(&desc_combined),
+            );
+            let concepts = extract_phrase_concepts(&doc_phrase);
 
             for (idx, t) in terms.iter().enumerate() {
                 let ts = &term_stems[idx];
@@ -1881,6 +2093,7 @@ impl SqliteStore {
                     tags_stems,
                     desc,
                     desc_stems,
+                    concepts,
                 },
             ));
         }
@@ -1892,12 +2105,31 @@ impl SqliteStore {
             let mut why_parts: Vec<String> = Vec::new();
             let mut strong_hits = 0usize;
             let mut matched_terms = 0usize;
+            let mut max_matched_len = 0usize;
+            let mut min_matched_df = usize::MAX;
+            let mut explicit_named = false;
+
+            if let Some(ref slug) = slash_cmd_slug {
+                let inv_match = entry
+                    .invocation
+                    .as_deref()
+                    .and_then(extract_slash_command_slug)
+                    .map(|s| s == *slug)
+                    .unwrap_or(false);
+                if entry.name.eq_ignore_ascii_case(slug) || inv_match {
+                    score += 5.5;
+                    strong_hits += 3;
+                    explicit_named = true;
+                    why_parts.push(format!("/{slug}"));
+                }
+            }
 
             let name_phrase = entry.name.replace('-', " ").to_ascii_lowercase();
             if matches_query_phrase(&raw_padded, &name_phrase, &terms)
                 || matches_query_phrase(&raw_padded, &entry.name.to_ascii_lowercase(), &terms) {
-                score += 4.0;
+                score += 4.2;
                 strong_hits += 2;
+                explicit_named = true;
                 why_parts.push(format!("name:{}", entry.name));
             }
 
@@ -1906,6 +2138,7 @@ impl SqliteStore {
                 if matches_query_phrase(&raw_padded, &norm_alias, &terms) {
                     score += 4.5;
                     strong_hits += 2;
+                    explicit_named = true;
                     why_parts.push(format!("alias:{alias}"));
                     break;
                 }
@@ -1913,36 +2146,58 @@ impl SqliteStore {
 
             for (idx, t) in terms.iter().enumerate() {
                 let df = term_df[idx];
-                if df == 0 {
-                    continue;
-                }
-                let idf = ((total_docs + 1.0) / (df as f64 + 0.5)).ln().max(0.25);
+                let idf = if df == 0 {
+                    1.25
+                } else {
+                    ((total_docs + 1.0) / (df as f64 + 0.5)).ln().max(0.25)
+                };
                 let ts = &term_stems[idx];
                 let mut term_hit = false;
 
-                if matches_field_term(t, ts, &toks.name, &toks.name_stems) {
-                    score += 2.2 * idf;
+                if df > 0 && matches_field_term(t, ts, &toks.name, &toks.name_stems) {
+                    score += 2.25 * idf;
                     strong_hits += 1;
                     term_hit = true;
                     why_parts.push(t.clone());
-                } else if matches_field_term(t, ts, &toks.aliases, &toks.aliases_stems) {
-                    score += 1.9 * idf;
+                } else if df > 0 && matches_field_term(t, ts, &toks.aliases, &toks.aliases_stems) {
+                    score += 1.95 * idf;
                     strong_hits += 1;
                     term_hit = true;
                     why_parts.push(t.clone());
-                } else if matches_field_term(t, ts, &toks.tags, &toks.tags_stems) {
-                    score += 1.5 * idf;
+                } else if df > 0 && matches_field_term(t, ts, &toks.tags, &toks.tags_stems) {
+                    score += 1.55 * idf;
                     strong_hits += 1;
                     term_hit = true;
                     why_parts.push(t.clone());
-                } else if matches_field_term(t, ts, &toks.desc, &toks.desc_stems) {
-                    score += 0.75 * idf;
+                } else if df > 0 && matches_field_term(t, ts, &toks.desc, &toks.desc_stems) {
+                    score += 0.80 * idf;
                     term_hit = true;
                     why_parts.push(t.clone());
+                } else if let Some(concept) = concept_tag_for_token(t) {
+                    if toks.concepts.contains(concept) {
+                        score += 1.15 * idf.min(1.8);
+                        term_hit = true;
+                        why_parts.push(format!("~{t}"));
+                    }
                 }
                 if term_hit {
                     matched_terms += 1;
+                    max_matched_len = max_matched_len.max(t.len());
+                    if df > 0 {
+                        min_matched_df = min_matched_df.min(df);
+                    }
                 }
+            }
+
+            // Phrase-level concept overlap (e.g., "pull request" <-> "pr", "api key" <-> "secret")
+            let mut concept_bonus_count = 0usize;
+            for c in &query_concepts {
+                if toks.concepts.contains(c) {
+                    concept_bonus_count += 1;
+                }
+            }
+            if concept_bonus_count > 0 && matched_terms > 0 {
+                score += (concept_bonus_count.min(3) as f64) * 0.45;
             }
 
             if matched_terms == 0 && strong_hits == 0 {
@@ -1955,10 +2210,66 @@ impl SqliteStore {
                 }
             }
 
+            // Asset-kind intent boost when query explicitly signals asset type
+            let kind = entry.kind.as_str();
+            if (wants_hook && kind == "hook") || (wants_loop && kind == "loop") {
+                score += 0.85;
+            } else if wants_command && kind == "command" {
+                score += 0.55;
+            } else if wants_agent && kind == "agent" {
+                score += 0.40;
+            }
+
+            // Negative-trigger / contract must_not penalty (unless explicitly named)
+            if !explicit_named && !entry.negative_triggers.is_empty() {
+                let mut neg_penalty = 0.0f64;
+                for neg in &entry.negative_triggers {
+                    let norm_neg = normalize_phrase(neg);
+                    if norm_neg.is_empty() {
+                        continue;
+                    }
+                    if raw_padded.contains(&format!(" {norm_neg} ")) {
+                        neg_penalty += 3.0;
+                        continue;
+                    }
+                    let neg_terms: Vec<String> = tokenize_alnum(neg)
+                        .into_iter()
+                        .filter(|t| !QUERY_STOPWORDS.contains(&t.as_str()))
+                        .collect();
+                    if neg_terms.is_empty() {
+                        continue;
+                    }
+                    let neg_hits = neg_terms
+                        .iter()
+                        .filter(|nt| {
+                            let nts = stem_lite(nt);
+                            terms
+                                .iter()
+                                .enumerate()
+                                .any(|(i, qt)| qt == *nt || term_stems[i] == nts)
+                        })
+                        .count();
+                    let threshold = if neg_terms.len() == 1 { 1 } else { 2 };
+                    if neg_hits >= threshold {
+                        neg_penalty += 2.4;
+                    }
+                }
+                if neg_penalty > 0.0 {
+                    score -= neg_penalty;
+                    why_parts.push("anti-trigger".into());
+                }
+            }
+
+            // Coverage modulation prevents long noisy queries from beating tight matches
+            let coverage = (matched_terms as f64) / (terms.len().max(1) as f64);
+            score *= 0.80 + 0.25 * coverage;
+
             if strict_abstention {
-                // One word that merely appears in a name ("time") is not a match:
-                // require two terms, or an exact name/alias phrase (strong_hits >= 2).
-                if strong_hits < 2 && matched_terms < 2 {
+                let rare_single_tech = matched_terms == 1
+                    && strong_hits >= 1
+                    && max_matched_len >= 5
+                    && min_matched_df <= 2;
+                if strong_hits < 2 && matched_terms < 2 && !rare_single_tech {
                     continue;
                 }
                 if score < BRIEF_SCORE_FLOOR {
@@ -1968,13 +2279,24 @@ impl SqliteStore {
                 continue;
             }
 
+            // Gentle bounded Bayesian acceptance prior from usage telemetry
+            let (suggested_cnt, read_cnt, _) = usage_by_id
+                .get(&entry.id)
+                .or_else(|| usage_by_name.get(&entry.name))
+                .copied()
+                .unwrap_or((0, 0, None));
+            let telemetry_prior =
+                (((read_cnt as f64 + 1.0) / (suggested_cnt as f64 + 4.0)) - 0.25)
+                    .clamp(-0.12, 0.22);
+
             let source_tie = match entry.source_kind.as_str() {
                 "cold_vault" => 0.04,
                 "workspace" => 0.03,
                 "global" => 0.01,
+                "cold_archive" => -0.35,
                 _ => 0.0,
             };
-            entry.score = ((score + source_tie) * 1000.0).round() / 1000.0;
+            entry.score = ((score + telemetry_prior + source_tie) * 1000.0).round() / 1000.0;
             entry.description = truncate_description(&entry.description);
 
             let mut dedup_why = Vec::new();
@@ -1995,8 +2317,24 @@ impl SqliteStore {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.0.name.cmp(&b.0.name))
         });
-        scored.truncate(cap);
-        scored
+
+        // Deduplicate by (kind, normalized_name) so brief never wastes top-3 slots on vault duplicates
+        let mut seen_assets: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut deduped_scored = Vec::with_capacity(scored.len().min(cap));
+        for item in scored {
+            let key = (
+                item.0.kind.to_ascii_lowercase(),
+                item.0.name.to_ascii_lowercase(),
+            );
+            if seen_assets.insert(key) {
+                deduped_scored.push(item);
+                if deduped_scored.len() >= cap {
+                    break;
+                }
+            }
+        }
+        deduped_scored
     }
     pub fn check_and_record_memory_hash(
         &self,
@@ -2497,7 +2835,7 @@ mod tests {
             aliases: vec![name.replace('-', " ")], description: description.into(),
             tags: vec![], vault_path: "x".into(), skill_path: "x".into(),
             est_tokens: 16, sha256: "test".into(), source_kind: "global".into(),
-            invocation: None, gate: None, score: 0.0,
+            invocation: None, gate: None, score: 0.0, negative_triggers: vec![], use_case: None,
         };
         store.replace_skills_catalog(&[
             entry("approve", "Approve the proposed plan"),
@@ -2541,6 +2879,8 @@ mod tests {
             aliases: vec![],
             description: "A test skill used to verify dedup and boosting".into(),
             tags: vec![],
+            negative_triggers: vec![],
+            use_case: None,
             vault_path: "x".into(),
             skill_path: "x".into(),
             est_tokens: 16,
@@ -2550,20 +2890,17 @@ mod tests {
             gate: None,
             score: 1.0,
         };
-        // Same id inserted twice from different roots (the duplicate bug).
+        // Same id inserted twice AND different id for same skill name across vaults.
         let dup_entries = vec![
             entry("dup-skill:abcd", "dup-skill", "global"),
             entry("dup-skill:abcd", "dup-skill", "cold_vault"),
+            entry("dup-skill:ef01", "dup-skill", "workspace"),
         ];
         store.replace_skills_catalog(&dup_entries).unwrap();
 
         let hits = store.search_skills_fts("dup skill", 5);
-        assert_eq!(hits.len(), 1, "duplicate id must collapse to one result");
-        assert_eq!(hits[0].id, "dup-skill:abcd");
-
-        // cold_vault should outrank global for the same query due to source boost.
-        let cold = store.search_skills_fts("dup skill", 1)[0].clone();
-        assert_eq!(cold.source_kind, "cold_vault");
+        assert_eq!(hits.len(), 1, "duplicate name across vaults must collapse to one result");
+        assert_eq!(hits[0].source_kind, "cold_vault");
 
         // Description truncated to <=120 chars.
         assert!(hits[0].description.chars().count() <= 120);
@@ -2571,6 +2908,102 @@ mod tests {
         // Conversational natural-language query with zero matches returns empty in brief mode.
         let brief_none = store.search_skills_brief("what time is it in Tokyo right now?", 3);
         assert!(brief_none.is_empty());
+    }
+
+    #[test]
+    fn brief_excludes_cold_archive_suppresses_negative_triggers_and_routes_commands() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let entries = vec![
+            SkillIndexEntry {
+                id: "flaky-test:111".into(),
+                kind: "skill".into(),
+                name: "flaky-test".into(),
+                aliases: vec!["intermittent sqlite".into(), "database is locked".into()],
+                description: "Diagnose and fix intermittent SQLite concurrency test failures.".into(),
+                tags: vec!["sqlite".into(), "concurrency".into(), "testing".into()],
+                negative_triggers: vec!["postgres".into(), "schema migration".into(), "http mock".into()],
+                use_case: Some("Fix flaky SQLite locking failures in tests".into()),
+                vault_path: "v".into(),
+                skill_path: "skills/flaky-test/SKILL.md".into(),
+                est_tokens: 120,
+                sha256: "111".into(),
+                source_kind: "cold_vault".into(),
+                invocation: None,
+                gate: Some("test".into()),
+                score: 1.0,
+            },
+            SkillIndexEntry {
+                id: "sql-migration-safety:222".into(),
+                kind: "skill".into(),
+                name: "sql-migration-safety".into(),
+                aliases: vec!["schema migration".into(), "alter table".into()],
+                description: "Author idempotent database schema migrations safely.".into(),
+                tags: vec!["sql".into(), "sqlite".into(), "postgres".into(), "migrations".into()],
+                negative_triggers: vec![],
+                use_case: None,
+                vault_path: "v".into(),
+                skill_path: "skills/sql-migration-safety/SKILL.md".into(),
+                est_tokens: 120,
+                sha256: "222".into(),
+                source_kind: "cold_vault".into(),
+                invocation: None,
+                gate: Some("test".into()),
+                score: 1.0,
+            },
+            SkillIndexEntry {
+                id: "audit-report:333".into(),
+                kind: "command".into(),
+                name: "audit-report".into(),
+                aliases: vec!["asset report".into()],
+                description: "Write a read-only asset audit report file.".into(),
+                tags: vec!["audit".into(), "report".into()],
+                negative_triggers: vec![],
+                use_case: None,
+                vault_path: "v".into(),
+                skill_path: "commands/audit-report.md".into(),
+                est_tokens: 80,
+                sha256: "333".into(),
+                source_kind: "workspace".into(),
+                invocation: Some("/audit-report".into()),
+                gate: Some("read-only".into()),
+                score: 1.0,
+            },
+            SkillIndexEntry {
+                id: "stale-legacy:444".into(),
+                kind: "skill".into(),
+                name: "stale-legacy".into(),
+                aliases: vec![],
+                description: "Archived legacy sqlite concurrency helper.".into(),
+                tags: vec!["sqlite".into(), "concurrency".into()],
+                negative_triggers: vec![],
+                use_case: None,
+                vault_path: "v".into(),
+                skill_path: "archive/stale-legacy/SKILL.md".into(),
+                est_tokens: 90,
+                sha256: "444".into(),
+                source_kind: "cold_archive".into(),
+                invocation: None,
+                gate: None,
+                score: 1.0,
+            },
+        ];
+        store.replace_skills_catalog(&entries).unwrap();
+
+        // 1. cold_archive must not appear in live brief suggestions
+        let brief_flaky = store.search_skills_brief("my sqlite concurrency test is randomly failing with lock errors", 3);
+        assert!(!brief_flaky.is_empty());
+        assert_eq!(brief_flaky[0].0.name, "flaky-test");
+        assert!(brief_flaky.iter().all(|(e, _)| e.source_kind != "cold_archive"));
+
+        // 2. Negative trigger suppresses flaky-test on schema migration near-miss
+        let brief_mig = store.search_skills_brief("write a sqlite schema migration to add a column", 3);
+        assert_eq!(brief_mig[0].0.name, "sql-migration-safety");
+        assert!(brief_mig.iter().all(|(e, _)| e.name != "flaky-test"));
+
+        // 3. Explicit slash command routes directly to command asset
+        let brief_cmd = store.search_skills_brief("/lb-lab:audit-report", 3);
+        assert_eq!(brief_cmd[0].0.name, "audit-report");
+        assert_eq!(brief_cmd[0].0.kind, "command");
     }
 
     #[test]
@@ -2647,4 +3080,18 @@ mod tests {
         assert_eq!(got.who.worker, "pi:nim");
         assert_eq!(got.what.task_class, Some("general_synthesis".into()));
     }
+
+    #[test]
+    fn discussion_and_mixed_prompts_get_no_terms() {
+        for prompt in [
+            "pull the changes, suggest project architecture, let me know what you think",
+            "fix the flaky sqlite test, but should we test against another router first?",
+            "make the router a cli instead of an app, not sure",
+        ] {
+            assert!(super::shape_query_terms(prompt).1.is_empty(), "{prompt}");
+        }
+        assert!(!super::shape_query_terms("fix flaky sqlite concurrency test").1.is_empty());
+        assert!(!super::shape_query_terms("/discuss sqlite locking").1.is_empty());
+    }
+
 }
