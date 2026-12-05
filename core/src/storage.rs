@@ -208,7 +208,7 @@ fn discussion_query(query: &str) -> bool {
     let padded = format!(" {} ", tokenize_alnum(query).join(" "));
     [
         "what do you think", "what you think", "your thoughts", "should we", "should i",
-        "not sure", "discuss", "discussion",
+        "not sure", "discuss", "discussion", "why do we", "why are we",
     ]
     .iter()
     .any(|marker| padded.contains(&format!(" {marker} ")))
@@ -3087,10 +3087,12 @@ mod tests {
             "pull the changes, suggest project architecture, let me know what you think",
             "fix the flaky sqlite test, but should we test against another router first?",
             "make the router a cli instead of an app, not sure",
+            "why do we even care about ubuntu for this project",
         ] {
             assert!(super::shape_query_terms(prompt).1.is_empty(), "{prompt}");
         }
         assert!(!super::shape_query_terms("fix flaky sqlite concurrency test").1.is_empty());
+        assert!(!super::shape_query_terms("find why the sqlite test is flaky").1.is_empty());
         assert!(!super::shape_query_terms("/discuss sqlite locking").1.is_empty());
     }
 

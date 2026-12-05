@@ -345,7 +345,8 @@ fn default_aliases_for_name(name: &str) -> &'static [&'static str] {
 }
 
 fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 4 || !root.exists() {
+    // A directory named *.off is how a client user disables assets.
+    if depth > 4 || !root.exists() || root.extension().is_some_and(|e| e == "off") {
         return;
     }
     let Ok(entries) = fs::read_dir(root) else {
@@ -1226,5 +1227,20 @@ mod tests {
         assert!(indexed.iter().any(|e| e.name == "ship-pr" && e.kind == "command"));
         assert!(indexed.iter().any(|e| e.name == "post-edit-lint" && e.kind == "hook"));
         assert!(indexed.iter().any(|e| e.name == "secret-guard" && e.kind == "hook"));
+    }
+
+    #[test]
+    fn disabled_off_directories_are_not_indexed() {
+        let tmp = tempfile::tempdir().unwrap();
+        for dir in ["agents", "agents.off"] {
+            fs::create_dir(tmp.path().join(dir)).unwrap();
+            fs::write(tmp.path().join(dir).join("coach.md"), "# coach").unwrap();
+        }
+        let mut files = Vec::new();
+        super::collect_skill_files(tmp.path(), 0, &mut files);
+        super::collect_skill_files(&tmp.path().join("agents"), 0, &mut files);
+        super::collect_skill_files(&tmp.path().join("agents.off"), 0, &mut files);
+        assert!(!files.is_empty());
+        assert!(files.iter().all(|f| !f.to_string_lossy().contains(".off")), "{files:?}");
     }
 }
