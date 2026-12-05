@@ -142,6 +142,78 @@ fn stem_lite(tok: &str) -> String {
     tok.to_string()
 }
 
+// Pasted examples are evidence, not the request to route. Keep surrounding prose.
+fn query_intent(query: &str) -> String {
+    let mut intent = String::new();
+    let mut fenced = false;
+    let mut pasted = false;
+    for line in query.lines() {
+        let line = line.trim();
+        if line.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.starts_with('>') {
+            continue;
+        }
+        let mut rest = line;
+        if let Some((before, after)) = rest.split_once("<pasted_content") {
+            intent.push_str(before);
+            pasted = true;
+            rest = after;
+        }
+        if pasted {
+            if let Some((_, after)) = rest.split_once("</pasted_content") {
+                pasted = false;
+                rest = after.split_once('>').map(|(_, tail)| tail).unwrap_or("");
+            } else {
+                continue;
+            }
+        }
+        intent.push_str(rest);
+        intent.push(' ');
+    }
+    intent
+}
+
+fn conversational_query(query: &str) -> bool {
+    let tokens = tokenize_alnum(query);
+    let is_action = |t: &str| matches!(t,
+        "fix" | "write" | "build" | "create" | "implement" | "review" | "debug"
+        | "research" | "design" | "test" | "use" | "run" | "add" | "update"
+        | "change" | "compare" | "explain" | "improve" | "remove" | "refactor" | "diagnose");
+    let first = tokens.iter().find(|t| !matches!(t.as_str(), "i" | "we"));
+    if first.is_some_and(|t| matches!(t.as_str(),
+        "hi" | "hello" | "hey" | "thanks" | "thank" | "yes" | "ok" | "okay"
+        | "sure" | "approve" | "approved" | "continue" | "proceed")) {
+        // "I approve the plan to build ..." is still an approval. A fresh
+        // clause ("yes, fix ...") can instead supply a task of its own.
+        return !query.split_once([',', ';', '.', '\n']).is_some_and(|(_, tail)|
+            tokenize_alnum(tail).iter().any(|t| is_action(t)));
+    }
+    let status_pos = tokens.iter().position(|t|
+        matches!(t.as_str(), "context" | "session" | "progress" | "status"));
+    let action_pos = tokens.iter().position(|t| is_action(t));
+    status_pos.is_some_and(|pos| action_pos.is_none_or(|action| pos < action))
+        && tokens.iter().any(|t| matches!(t.as_str(),
+            "what" | "how" | "check" | "show" | "remaining" | "amount" | "summary"))
+}
+
+// Discussion or mixed prompts ("fix this, and what do you think?") get no suggestion:
+// forcing an asset there steers the answer. An explicit leading /command still wins.
+fn discussion_query(query: &str) -> bool {
+    if query.trim_start().starts_with('/') {
+        return false;
+    }
+    let padded = format!(" {} ", tokenize_alnum(query).join(" "));
+    [
+        "what do you think", "what you think", "your thoughts", "should we", "should i",
+        "not sure", "discuss", "discussion",
+    ]
+    .iter()
+    .any(|marker| padded.contains(&format!(" {marker} ")))
+}
+
 fn concept_tag_for_token(tok: &str) -> Option<&'static str> {
     match tok {
         "pr" | "prs" => Some("concept:pr"),
@@ -225,7 +297,12 @@ fn extract_slash_command_slug(query: &str) -> Option<String> {
     }
 }
 
-fn shape_query_terms(query: &str) -> (String, Vec<String>) {
+pub(crate) fn shape_query_terms(query: &str) -> (String, Vec<String>) {
+    let intent = query_intent(query);
+    let query = intent.as_str();
+    if conversational_query(query) || discussion_query(query) {
+        return (String::new(), Vec::new());
+    }
     let norm = format!(" {} ", normalize_phrase(query));
     let mut terms = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -241,6 +318,16 @@ fn shape_query_terms(query: &str) -> (String, Vec<String>) {
         }
     }
     (norm, terms)
+}
+
+// Phrase boosts obey the same term budget as scoring; punctuation fragments
+// and skill names buried beyond the request must not bypass abstention.
+fn matches_query_phrase(raw_padded: &str, phrase: &str, terms: &[String]) -> bool {
+    let phrase_terms: Vec<_> = tokenize_alnum(phrase).into_iter()
+        .filter(|t| !QUERY_STOPWORDS.contains(&t.as_str())).collect();
+    !phrase_terms.is_empty()
+        && phrase_terms.iter().all(|t| terms.contains(t))
+        && raw_padded.contains(&format!(" {phrase} "))
 }
 
 fn matches_field_term(
@@ -1042,10 +1129,15 @@ impl SqliteStore {
     }
 
     pub fn touch_run_activity(&self, id: &str) {
-        if let Some(mut run) = self.get_run(id) {
-            run.last_activity_at = Some(chrono::Utc::now().to_rfc3339());
-            let _ = self.insert_run(&run);
-        }
+        // Stream collectors must not overwrite a concurrent terminal transition
+        // with a stale read/modify/write of the entire Run payload.
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE runs SET last_activity_at = ?1,
+             payload_json = json_set(payload_json, '$.last_activity_at', ?1)
+             WHERE id = ?2 AND state IN ('running', 'leased')",
+            params![chrono::Utc::now().to_rfc3339(), id],
+        );
     }
 
     pub fn set_run_worktree_status(&self, id: &str, status: Option<String>, worktree_path: Option<String>) {
@@ -2033,9 +2125,8 @@ impl SqliteStore {
             }
 
             let name_phrase = entry.name.replace('-', " ").to_ascii_lowercase();
-            let name_needle = format!(" {name_phrase} ");
-            let slug_needle = format!(" {} ", entry.name.to_ascii_lowercase());
-            if raw_padded.contains(&name_needle) || raw_padded.contains(&slug_needle) {
+            if matches_query_phrase(&raw_padded, &name_phrase, &terms)
+                || matches_query_phrase(&raw_padded, &entry.name.to_ascii_lowercase(), &terms) {
                 score += 4.2;
                 strong_hits += 2;
                 explicit_named = true;
@@ -2044,7 +2135,7 @@ impl SqliteStore {
 
             for alias in &entry.aliases {
                 let norm_alias = normalize_phrase(alias);
-                if !norm_alias.is_empty() && raw_padded.contains(&format!(" {norm_alias} ")) {
+                if matches_query_phrase(&raw_padded, &norm_alias, &terms) {
                     score += 4.5;
                     strong_hits += 2;
                     explicit_named = true;
@@ -2606,6 +2697,7 @@ mod tests {
             log_path: None,
             pgid: None,
             last_activity_at: None,
+            execution_timeout_s: None,
             worktree_status: None,
         };
         store.insert_run(&run).unwrap();
@@ -2733,6 +2825,48 @@ mod tests {
         let updated = store.update_patch_proposal_status("prop-1", "applied").unwrap();
         assert_eq!(updated.status, "applied");
         assert_eq!(store.count_pending_proposals(), 0);
+    }
+
+    #[test]
+    fn brief_intent_abstains_and_ignores_pasted_context() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let entry = |name: &str, description: &str| SkillIndexEntry {
+            id: name.into(), kind: "skill".into(), name: name.into(),
+            aliases: vec![name.replace('-', " ")], description: description.into(),
+            tags: vec![], vault_path: "x".into(), skill_path: "x".into(),
+            est_tokens: 16, sha256: "test".into(), source_kind: "global".into(),
+            invocation: None, gate: None, score: 0.0, negative_triggers: vec![], use_case: None,
+        };
+        store.replace_skills_catalog(&[
+            entry("approve", "Approve the proposed plan"),
+            entry("session-context", "Inspect remaining context and session status"),
+            entry("garden-design", "Garden layout planting soil seeds irrigation"),
+            entry("rust-debugging", "Diagnose Rust compiler crashes"),
+            entry("s", "A punctuation fragment must not match"),
+        ]).unwrap();
+        for query in ["I approve the proposed plan", "Thanks, approved", "What is our session context status?", "That's fine",
+            "I approve the plan to build a new service", "Thanks for the review",
+            "How much session context remains after the review?"] {
+            assert!(store.search_skills_brief(query, 3).is_empty(), "{query}");
+        }
+        assert_eq!(store.search_skills_brief("Use approve to review this command", 1)[0].0.name, "approve");
+        assert_eq!(store.search_skills_brief("session-context", 1)[0].0.name, "session-context");
+        assert!(!store.search_skills_brief("Yes, diagnose Rust compiler crashes", 3).is_empty());
+        assert!(store.search_skills_brief(
+            "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa garden-design", 3
+        ).is_empty());
+        for context in [
+            "<pasted_content>garden design planting soil seeds irrigation</pasted_content>",
+            "```text\ngarden design planting soil seeds irrigation\n```",
+            "> garden design planting soil seeds irrigation",
+        ] {
+            let query = format!("Diagnose Rust compiler crashes\n\n{context}");
+            let hits = store.search_skills_brief(&query, 3);
+            assert_eq!(hits[0].0.name, "rust-debugging");
+            assert!(!hits.iter().any(|(s, _)| s.name == "garden-design"));
+            let tail_query = format!("{context}\n\nDiagnose Rust compiler crashes");
+            assert_eq!(store.search_skills_brief(&tail_query, 1)[0].0.name, "rust-debugging");
+        }
     }
 
     #[test]
@@ -2946,4 +3080,18 @@ mod tests {
         assert_eq!(got.who.worker, "pi:nim");
         assert_eq!(got.what.task_class, Some("general_synthesis".into()));
     }
+
+    #[test]
+    fn discussion_and_mixed_prompts_get_no_terms() {
+        for prompt in [
+            "pull the changes, suggest project architecture, let me know what you think",
+            "fix the flaky sqlite test, but should we test against another router first?",
+            "make the router a cli instead of an app, not sure",
+        ] {
+            assert!(super::shape_query_terms(prompt).1.is_empty(), "{prompt}");
+        }
+        assert!(!super::shape_query_terms("fix flaky sqlite concurrency test").1.is_empty());
+        assert!(!super::shape_query_terms("/discuss sqlite locking").1.is_empty());
+    }
+
 }

@@ -311,8 +311,25 @@ fn redact_env_text(out: &mut String, content: &str) {
     }
 }
 
+// Retain rotated tokens too: in-flight workers can still emit an earlier credential.
+static ROUTER_TOKENS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn register_router_token(token: &str) {
+    if token.is_empty() { return; }
+    let mut tokens = ROUTER_TOKENS.lock().unwrap();
+    if !tokens.iter().any(|known| known == token) {
+        tokens.push(token.to_string());
+    }
+}
+
 pub fn redact_secrets(text: &str) -> String {
     let mut out = text.to_string();
+    // Longest first avoids leaking a suffix when tokens share a prefix.
+    let mut tokens = ROUTER_TOKENS.lock().unwrap().clone();
+    tokens.sort_by_key(|token| std::cmp::Reverse(token.len()));
+    for token in tokens {
+        out = out.replace(&token, "[REDACTED:router_token]");
+    }
     for (k, v) in std::env::vars() {
         if v.len() >= 8 && looks_secret(&k) && out.contains(&v) {
             out = out.replace(&v, &format!("[REDACTED:{k}]"));
@@ -790,13 +807,20 @@ pub fn provider_supports_model(provider: &str, model: &str, discovery: &Discover
     }
 }
 
-/// Configures `pi-rust` safely: instead of writing raw provider API keys into `~/.pi/agent/auth.json`
-/// and `models.json`, points `pi-rust` at Lingonberry's authenticated local loopback proxy
-/// (`http://127.0.0.1:{port}/v1`) using the ephemeral `0600` local bearer token, and keeps
-/// provider IDs consistent (`nim`, `groq`, `google`, `openrouter`, etc.).
+/// Custom router homes own their pi config; the default home keeps pi's usual location.
+pub fn pi_agent_dir(home: &Path) -> PathBuf {
+    let router_home = crate::config::lingonberry_home();
+    if router_home == home.join(".lingonberry") {
+        home.join(".pi/agent")
+    } else {
+        router_home.join("pi/agent")
+    }
+}
+
+/// Configure pi with the loopback proxy token, never raw provider keys.
 pub fn configure_pi_rust(home: &Path, disc: &DiscoveryData) -> Result<(), Box<dyn std::error::Error>> {
-    let pi_agent_dir = home.join(".pi").join("agent");
-    std::fs::create_dir_all(&pi_agent_dir)?;
+    let pi_agent_dir = pi_agent_dir(home);
+    std::fs::create_dir_all(pi_agent_dir.join("sessions"))?;
 
     let cfg = load_config().unwrap_or_default();
     let local_token = ensure_proxy_token()?;

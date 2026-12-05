@@ -208,11 +208,15 @@ pub fn detect_stalls_and_loops(
             .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
             .unwrap_or(idle_s);
         let dead_pid = run.os_pid.map(|pid| pid > 0 && !is_os_pid_alive(pid)).unwrap_or(false);
-        let timed_out = idle_s > timeout_s;
+        let hard_expired = run.execution_timeout_s
+            .map(|s| age_s >= s.clamp(5, 3600) as i64).unwrap_or(false);
+        let timed_out = idle_s > timeout_s.max(run.execution_timeout_s.unwrap_or(0).clamp(0, 3600) as i64 + 60);
 
-        if dead_pid || timed_out {
-            let failure_cls = if dead_pid { "stall_dead_pid" } else { "stall_timeout" };
-            let reason = if dead_pid {
+        if hard_expired || dead_pid || timed_out {
+            let failure_cls = if hard_expired { "execution_timeout" } else if dead_pid { "stall_dead_pid" } else { "stall_timeout" };
+            let reason = if hard_expired {
+                format!("execution_timeout: hard deadline exceeded {}s", run.execution_timeout_s.unwrap())
+            } else if dead_pid {
                 format!(
                     "stall_dead_pid: worker OS pid {:?} exited without completion callback",
                     run.os_pid
@@ -223,14 +227,14 @@ pub fn detect_stalls_and_loops(
                     timeout_s
                 )
             };
-            store.increment_run_stall_count(&run.id);
+            if !hard_expired { store.increment_run_stall_count(&run.id); }
             store.set_run_failure_class(&run.id, Some(failure_cls.into()));
             store.append_step(
                 &run.id,
                 SessionStep {
                     ts: now_sec(),
-                    stage: "stall_breaker".into(),
-                    title: "Anti-stall watchdog intervened".into(),
+                    stage: if hard_expired { "execution_deadline" } else { "stall_breaker" }.into(),
+                    title: if hard_expired { "Hard execution deadline expired" } else { "Anti-stall watchdog intervened" }.into(),
                     detail: reason.clone(),
                     tone: "warn".into(),
                 },
@@ -435,6 +439,7 @@ mod tests {
             log_path: None,
             pgid: None,
             last_activity_at: None,
+            execution_timeout_s: None,
             worktree_status: None,
         };
         store.insert_run(&r).unwrap();
@@ -507,6 +512,7 @@ mod tests {
                 log_path: None,
                 pgid: None,
                 last_activity_at: None,
+                execution_timeout_s: None,
                 worktree_status: None,
             };
             store.insert_run(&r).unwrap();

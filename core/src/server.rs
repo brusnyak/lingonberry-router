@@ -74,7 +74,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use sysinfo::{Disks, System};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::process::Command as TokioCommand;
 use tokio::sync::oneshot;
@@ -148,6 +148,7 @@ fn caller_from_name(raw: &str) -> Option<String> {
 
 #[derive(Clone, Debug, Default)]
 pub struct DispatchOptions {
+    pub execution_timeout_s: Option<u64>,
     pub prompt: String,
     pub caller: Option<String>,
     pub worker_id: Option<String>,
@@ -627,6 +628,7 @@ pub struct RouteBody {
 
 #[derive(Debug, Deserialize)]
 pub struct RunBody {
+    pub execution_timeout_s: Option<u64>,
     pub prompt: String,
     pub caller: Option<String>,
     pub worker: Option<String>,
@@ -842,7 +844,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         opts.phase == "overnight",
         opts.spec_id.is_some(),
         &sandbox_health,
-    );
+    ).and_then(|tier| validate_worker_sandbox(tier, effective_worktree, sandbox_health.docker_available));
     let selected_sandbox_label = match &selected_sandbox_res {
         Ok(t) => Some(t.as_str().to_string()),
         Err(_) => opts.sandbox_tier.clone(),
@@ -943,6 +945,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             log_path: None,
             pgid: None,
             last_activity_at: None,
+            execution_timeout_s: None,
             worktree_status: None,
         };
         let _ = state.store.insert_run(&failed);
@@ -1290,6 +1293,8 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         tone: "active".into(),
     });
 
+    let cli_timeout_s = opts.execution_timeout_s.unwrap_or(cfg.cli_timeout_s).clamp(5, 3600);
+    let execution_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(cli_timeout_s);
     let run_id = Uuid::new_v4().to_string()[..8].to_string();
     let pid = state.next_pid.fetch_add(1, Ordering::Relaxed);
     // Persist the execution pid on the routing receipt for who-traceability.
@@ -1345,6 +1350,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         log_path: None,
         pgid: None,
         last_activity_at: Some(Utc::now().to_rfc3339()),
+        execution_timeout_s: Some(cli_timeout_s),
         worktree_status: None,
     };
     let _ = state.store.insert_run(&run);
@@ -1385,7 +1391,6 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     state.active_cancels.lock().unwrap().insert(pid, cancel_tx);
 
     let run_clone = run.clone();
-    let cli_timeout_s = cfg.cli_timeout_s.clamp(5, 3600);
     let server_port = cfg.port;
     let simulate_fault = opts.simulate_fault.clone();
     let read_only = opts.read_only;
@@ -1396,8 +1401,20 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     let node_id_for_task = opts.node_id.clone();
 
     tokio::spawn(async move {
-        let _slot_permit = state.swarm.acquire_worker_slot().await;
         let run_started = std::time::Instant::now();
+        let _slot_permit = match tokio::time::timeout_at(
+            execution_deadline, state.swarm.acquire_worker_slot(),
+        ).await {
+            Ok(permit) => permit,
+            Err(_) => {
+                state.active_cancels.lock().unwrap().remove(&pid);
+                state.store.set_run_failure_class(&run_id, Some("execution_timeout".into()));
+                state.store.finish_run_with_gate(&run_id, RunState::Failed,
+                    Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
+                    Some("execution deadline exceeded while queued".into()), None, None, None);
+                return;
+            }
+        };
         let base_cwd = opts_cwd_for_task
             .as_deref()
             .map(PathBuf::from)
@@ -1557,6 +1574,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             spec_allowed_globs: &spec_allowed_globs,
             effective_gate: effective_gate.as_deref(),
             run_started,
+            execution_deadline,
             simulate_fault: simulate_fault.as_deref(),
             read_only,
             explicit_worker: explicit_worker_requested,
@@ -1571,7 +1589,40 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         let log_file_path = crate::config::lingonberry_home()
             .join("logs")
             .join(format!("run-{run_id}.log"));
+        if let Some(log_dir) = log_file_path.parent() {
+            let _ = std::fs::create_dir_all(log_dir);
+        }
+        let shared_log_file = Arc::new(std::sync::Mutex::new(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_file_path)
+                .ok(),
+        ));
+
         let active_pgid = Arc::new(std::sync::Mutex::new(None::<u32>));
+
+        let initial_files = if effective_worktree { worktree_fingerprint(&work_dir).await } else { None };
+        let progress = async {
+            let mut previous = initial_files;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if !effective_worktree { continue; }
+                if let Some(current) = worktree_fingerprint(&work_dir).await {
+                    if previous.as_ref().is_some_and(|p| p != &current) {
+                        if let Ok(mut guard) = shared_log_file.lock() {
+                            if let Some(f) = guard.as_mut() {
+                                use std::io::Write;
+                                let _ = writeln!(f, "[worktree] file content delta");
+                            }
+                        }
+                        state.store.touch_run_activity(&run_id);
+                    }
+                    previous = Some(current);
+                }
+            }
+        };
 
         let work = async {
             let fault = simulate_fault.as_deref().unwrap_or("none");
@@ -1662,7 +1713,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             g.cancel();
                         }
                         state.store.clear_run_key(&run_id);
-                        // Always refresh ~/.pi/agent auth/models before pi CLI execution (including read-only)
+                        // Refresh this router home's pi auth/models before CLI execution (including read-only)
                         // so rotated proxy tokens never trigger 401 missing bearer token.
                         if let Some(home) = dirs::home_dir() {
                             let d = state.discovery.lock().unwrap().clone();
@@ -1717,10 +1768,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             c.args(&args);
                             c
                         }
-                    } else if selected_sandbox == SandboxTier::Docker
-                        && effective_worktree
-                        && which::which("docker").is_ok()
-                    {
+                    } else if selected_sandbox == SandboxTier::Docker {
                         let mut full_worker_cmd = vec![bin_path.to_string()];
                         full_worker_cmd.extend(args.clone());
                         let d_args = build_docker_sandbox_args(
@@ -1775,31 +1823,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         use std::os::unix::process::CommandExt;
                         cmd.as_std_mut().process_group(0);
                     }
-                    cmd.env("PATH", sanitize_child_path());
-                    cmd.env("SHELL", "/bin/sh");
-                    for (k, v) in safe_worker_env_limits() {
-                        cmd.env(k, v);
-                    }
-                    // Strip the privileged owner token and provider secrets from child worker processes:
-                    cmd.env_remove("LINGONBERRY_API_TOKEN");
-                    for key in [
-                        "OPENAI_API_KEY",
-                        "ANTHROPIC_API_KEY",
-                        "GEMINI_API_KEY",
-                        "GOOGLE_API_KEY",
-                        "NVIDIA_API_KEY",
-                        "NIM_API_KEY",
-                        "DEEPSEEK_API_KEY",
-                        "GROQ_API_KEY",
-                        "OPENROUTER_API_KEY",
-                        "MISTRAL_API_KEY",
-                        "COHERE_API_KEY",
-                        "GITHUB_TOKEN",
-                        "GH_TOKEN",
-                        "AWS_ACCESS_KEY_ID",
-                        "AWS_SECRET_ACCESS_KEY",
-                    ] {
-                        cmd.env_remove(key);
+                    configure_worker_runtime_env(&mut cmd);
+                    if use_pi_cli {
+                        if let Some(home) = dirs::home_dir() {
+                            cmd.env("PI_CODING_AGENT_DIR", crate::discovery::pi_agent_dir(&home));
+                        }
                     }
                     // Inject strictly scoped worker proxy credentials pointing at Lingonberry's local loopback proxy:
                     cmd.env("LINGONBERRY_PROXY_TOKEN", &state.proxy_token);
@@ -1816,18 +1844,6 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     if let Some(ref nid) = node_id_for_task {
                         cmd.env("LINGONBERRY_NODE_ID", nid);
                     }
-
-                    if let Some(log_dir) = log_file_path.parent() {
-                        let _ = std::fs::create_dir_all(log_dir);
-                    }
-                    let shared_log_file = Arc::new(std::sync::Mutex::new(
-                        std::fs::OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .truncate(true)
-                            .open(&log_file_path)
-                            .ok(),
-                    ));
 
                     match cmd.spawn() {
                         Ok(mut child) => {
@@ -1854,7 +1870,6 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
 
                             let stdout_pipe = child.stdout.take();
                             let stderr_pipe = child.stderr.take();
-                            let last_hb_sec = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
                             let out_reader = spawn_stream_collector(
                                 stdout_pipe,
@@ -1862,7 +1877,6 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                 Arc::clone(&shared_log_file),
                                 state.store.clone(),
                                 run_id.clone(),
-                                Arc::clone(&last_hb_sec),
                             );
                             let err_reader = spawn_stream_collector(
                                 stderr_pipe,
@@ -1870,11 +1884,10 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                 Arc::clone(&shared_log_file),
                                 state.store.clone(),
                                 run_id.clone(),
-                                Arc::clone(&last_hb_sec),
                             );
 
-                            let wait_res = tokio::time::timeout(
-                                std::time::Duration::from_secs(cli_timeout_s),
+                            let wait_res = tokio::time::timeout_at(
+                                execution_deadline,
                                 child.wait(),
                             )
                             .await;
@@ -1981,7 +1994,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                     }
                                     let elapsed_ms = run_started.elapsed().as_millis() as u64;
                                     let partial = read_log_tail(&log_file_path, 8192);
-                                    state.store.set_run_failure_class(&run_id, Some("stall_timeout".into()));
+                                    state.store.set_run_failure_class(&run_id, Some("execution_timeout".into()));
                                     state.store.finish_run_with_gate(
                                         &run_id,
                                         RunState::Failed,
@@ -2023,6 +2036,17 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 }
             }
 
+            // The direct API path has no tools. Never narrate a pi write as execution.
+            if worker.agent == "pi" && !read_only {
+                if let Some(g) = guard.take() { g.cancel(); }
+                state.store.set_run_failure_class(&run_id, Some("proxy_unavailable".into()));
+                state.store.finish_run_with_gate(&run_id, RunState::Blocked,
+                    Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
+                    Some(format!("proxy_unavailable: pi write tasks require the pi CLI and authenticated loopback proxy on port {server_port}; start lingonberry-core serve; nothing was run")),
+                    None, None, None);
+                return;
+            }
+
             if !reference_data.is_empty() {
                 state.store.set_run_failure_class(&run_id, Some("sandbox_denied".into()));
                 state.store.finish_run_with_gate(&run_id, RunState::Blocked,
@@ -2032,8 +2056,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 return;
             }
 
-            // 2. Direct provider-API path (used when live_api is on and pi-rust CLI is absent
-            //    or standalone CLI runs without a local proxy server). Never falls back to simulated!
+            // 2. Direct provider-API path for read-only pi requests. No tools are available.
             if live_api {
                 if let (Some(base_url), Some(slot), Some(model)) = (
                     worker.base_url.as_deref(),
@@ -2249,20 +2272,17 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         };
 
         tokio::select! {
-            _ = work => {
-                state.active_cancels.lock().unwrap().remove(&pid);
-                state.active_os_pids.lock().unwrap().remove(&pid);
-            }
-            _ = tokio::time::sleep(std::time::Duration::from_secs(cli_timeout_s + 30)) => {
+            biased;
+            _ = tokio::time::sleep_until(execution_deadline) => {
                 let os_pid = state.active_os_pids.lock().unwrap().remove(&pid);
                 let pgid_val = *active_pgid.lock().unwrap();
                 kill_process_group_or_pid(pgid_val.or(os_pid), os_pid).await;
                 state.active_cancels.lock().unwrap().remove(&pid);
                 let partial = read_log_tail(&log_file_path, 8192);
-                state.store.set_run_failure_class(&run_id, Some("stall_timeout".into()));
+                state.store.set_run_failure_class(&run_id, Some("execution_timeout".into()));
                 state.store.finish_run_with_gate(&run_id, RunState::Failed,
                     Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
-                    Some(format!("one-shot deadline exceeded {}s", cli_timeout_s + 30)), partial, None, None);
+                    Some(format!("one-shot deadline exceeded {}s", cli_timeout_s)), partial, None, None);
             }
             _ = &mut cancel_rx => {
                 let os_pid = state.active_os_pids.lock().unwrap().remove(&pid);
@@ -2283,49 +2303,28 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     None,
                 );
             }
+            _ = work => {
+                state.active_cancels.lock().unwrap().remove(&pid);
+                state.active_os_pids.lock().unwrap().remove(&pid);
+            }
+            _ = progress => unreachable!(),
         }
         if let Some(ref wt) = worktree_handle {
-            let final_state = state.store.get_run(&run_id).map(|r| r.state);
-            match wt.preview_merge() {
-                Ok("clean_noop") => {
-                    wt.cleanup();
-                    state.store.set_run_worktree_status(&run_id, Some("clean_noop".into()), Some(String::new()));
-                }
-                Ok("ready_to_apply") if final_state == Some(RunState::Done) => {
-                    match wt.apply_to_base() {
-                        Ok(()) => {
-                            state.store.set_run_worktree_status(&run_id, Some("applied".into()), Some(String::new()));
-                            state.store.append_step(
-                                &run_id,
-                                SessionStep {
-                                    ts: now_sec(),
-                                    stage: "worktree".into(),
-                                    title: "Applied worktree changes cleanly".into(),
-                                    detail: "Gate passed and worktree merged cleanly into base repository".into(),
-                                    tone: "done".into(),
-                                },
-                            );
-                        }
-                        Err(err) => {
-                            state.store.set_run_worktree_status(&run_id, Some("conflict".into()), None);
-                            state.store.append_step(
-                                &run_id,
-                                SessionStep {
-                                    ts: now_sec(),
-                                    stage: "worktree".into(),
-                                    title: "Worktree kept for review".into(),
-                                    detail: err,
-                                    tone: "warn".into(),
-                                },
-                            );
-                        }
+            // Successful finalization already applied/cleaned the worktree. Preserve
+            // conflicts; only preview remaining failed or unverified work for review.
+            let status = state.store.get_run(&run_id).and_then(|r| r.worktree_status);
+            if !matches!(status.as_deref(), Some("applied" | "clean_noop" | "conflict")) {
+                match wt.preview_merge() {
+                    Ok("clean_noop") => {
+                        wt.cleanup();
+                        state.store.set_run_worktree_status(&run_id, Some("clean_noop".into()), Some(String::new()));
                     }
-                }
-                Ok(status) => {
-                    state.store.set_run_worktree_status(&run_id, Some(status.to_string()), None);
-                }
-                Err(_) => {
-                    state.store.set_run_worktree_status(&run_id, Some("conflict".into()), None);
+                    Ok(status) => {
+                        state.store.set_run_worktree_status(&run_id, Some(status.to_string()), None);
+                    }
+                    Err(_) => {
+                        state.store.set_run_worktree_status(&run_id, Some("conflict".into()), None);
+                    }
                 }
             }
         }
@@ -2334,6 +2333,41 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     });
 
     run_clone
+}
+
+// Keep worker runtime setup separate from scoped run/proxy injections.
+fn configure_worker_runtime_env(cmd: &mut TokioCommand) {
+    cmd.env_clear();
+    // Runtime paths, locale and terminal settings only; credentials are scoped per run.
+    for key in [
+        "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES",
+        "LC_TIME", "LC_NUMERIC", "LC_COLLATE", "LC_MONETARY", "TZ",
+        "TMPDIR", "TMP", "TEMP", "TERM", "COLORTERM", "NO_COLOR",
+        "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR", "CODEX_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd.env("PATH", sanitize_child_path());
+    cmd.env("SHELL", "/bin/sh");
+    for (k, v) in safe_worker_env_limits() {
+        cmd.env(k, v);
+    }
+}
+
+fn validate_worker_sandbox(tier: SandboxTier, worktree: bool, docker: bool) -> Result<SandboxTier, String> {
+    if tier == SandboxTier::Docker && (!worktree || !docker) {
+        return Err("Docker sandbox requires a worktree and an available Docker daemon; nothing was run".into());
+    }
+    Ok(tier)
+}
+
+fn loopback_listen_addr(addr: &str) -> anyhow::Result<std::net::SocketAddr> {
+    let addr: std::net::SocketAddr = addr.parse()?;
+    anyhow::ensure!(addr.ip().is_loopback(), "listener address must be loopback");
+    Ok(addr)
 }
 
 fn sanitize_child_path() -> String {
@@ -2425,29 +2459,80 @@ fn build_worker_cli_args(
     }
 }
 
+async fn worktree_fingerprint(root: &std::path::Path) -> Option<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
+    use sha2::{Digest, Sha256};
+    let output = TokioCommand::new("git")
+        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+        .current_dir(root).output().await.ok()?;
+    if !output.status.success() { return None; }
+    let mut files = std::collections::BTreeMap::new();
+    for name in output.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(name))
+        };
+        #[cfg(not(unix))]
+        let path = PathBuf::from(std::str::from_utf8(name).ok()?);
+        let full = root.join(&path);
+        if full.is_dir() && !full.is_symlink() { continue; } // git submodule
+        let digest = if full.is_symlink() {
+            Sha256::digest(std::fs::read_link(&full).ok()?.as_os_str().as_encoded_bytes()).to_vec()
+        } else {
+            match std::fs::File::open(&full) {
+                Ok(mut file) => {
+                    let mut hash = Sha256::new();
+                    std::io::copy(&mut file, &mut hash).ok()?;
+                    hash.finalize().to_vec()
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        };
+        files.insert(path, digest);
+    }
+    Some(files)
+}
+
 fn spawn_stream_collector<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     pipe: Option<R>,
     tag: &'static str,
     log_file: Arc<std::sync::Mutex<Option<std::fs::File>>>,
     store: SqliteStore,
     run_id: String,
-    last_hb_sec: Arc<std::sync::atomic::AtomicU64>,
 ) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
         let Some(reader_src) = pipe else {
             return String::new();
         };
-        let mut reader = BufReader::new(reader_src);
-        let mut line = String::new();
-        let mut acc = String::new();
+        let mut reader = reader_src;
+        let mut chunk = [0u8; 4096];
+        let mut acc = Vec::new();
+        let mut pending = Vec::new();
+        let mut discard_token = false;
         loop {
-            line.clear();
-            match reader.read_line(&mut line).await {
+            match reader.read(&mut chunk).await {
                 Ok(0) => break,
-                Ok(_) => {
-                    let clean = redact_secrets(&line);
+                Ok(n) => {
+                    let start = if discard_token {
+                        match chunk[..n].iter().position(|b| b.is_ascii_whitespace()) {
+                            Some(i) => { discard_token = false; i }
+                            None => { store.touch_run_activity(&run_id); continue; }
+                        }
+                    } else { 0 };
+                    pending.extend_from_slice(&chunk[start..n]);
+                    // Hold an unfinished token until its delimiter/EOF: a read boundary
+                    // must not expose a partial API key before redaction sees the whole key.
+                    let end = pending.iter().rposition(|b| b.is_ascii_whitespace())
+                        .map(|i| i + 1).unwrap_or(0);
+                    let clean = redact_secrets(&String::from_utf8_lossy(&pending[..end]));
+                    pending.drain(..end);
+                    if pending.len() > 256 * 1024 {
+                        pending.clear();
+                        discard_token = true;
+                    }
                     if acc.len() < 256 * 1024 {
-                        acc.push_str(&clean);
+                        acc.extend_from_slice(&chunk[..n.min(256 * 1024 - acc.len())]);
                     }
                     if let Ok(mut guard) = log_file.lock() {
                         if let Some(ref mut f) = *guard {
@@ -2455,20 +2540,21 @@ fn spawn_stream_collector<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                             let _ = write!(f, "[{tag}] {clean}");
                         }
                     }
-                    let sec = now_sec() as u64;
-                    let prev = last_hb_sec.load(Ordering::Relaxed);
-                    if sec >= prev.saturating_add(5)
-                        && last_hb_sec
-                            .compare_exchange(prev, sec, Ordering::Relaxed, Ordering::Relaxed)
-                            .is_ok()
-                    {
-                        store.touch_run_activity(&run_id);
-                    }
+                    store.touch_run_activity(&run_id);
                 }
                 Err(_) => break,
             }
         }
-        acc
+        if !pending.is_empty() {
+            let clean = redact_secrets(&String::from_utf8_lossy(&pending));
+            if let Ok(mut guard) = log_file.lock() {
+                if let Some(f) = guard.as_mut() {
+                    use std::io::Write;
+                    let _ = write!(f, "[{tag}] {clean}");
+                }
+            }
+        }
+        redact_secrets(&String::from_utf8_lossy(&acc))
     })
 }
 
@@ -2586,6 +2672,7 @@ struct FinalizeGateCtx<'a> {
     spec_allowed_globs: &'a [String],
     effective_gate: Option<&'a str>,
     run_started: std::time::Instant,
+    execution_deadline: tokio::time::Instant,
     simulate_fault: Option<&'a str>,
     read_only: bool,
     explicit_worker: bool,
@@ -2696,9 +2783,8 @@ async fn finalize_run_with_gate(
         }
     }
 
-    let elapsed_ms = ctx.run_started.elapsed().as_millis() as u64;
-    let final_state = state_after_gate(ctx.effective_gate, gate_outcome.status);
-    let err = if final_state == RunState::Failed {
+    let mut final_state = state_after_gate(ctx.effective_gate, gate_outcome.status);
+    let mut err = if final_state == RunState::Failed {
         escalation_err.or_else(|| Some(gate_outcome.detail.clone()))
     } else {
         None
@@ -2722,15 +2808,6 @@ async fn finalize_run_with_gate(
             detail: post_hook_detail,
             tone: "info".into(),
         },
-    );
-    append_shared_memory_note(
-        ctx.session_key,
-        &format!(
-            "run {} ({}) finished {:?}",
-            ctx.run_id,
-            ctx.worker.id,
-            final_state.as_str()
-        ),
     );
 
     ctx.state.store.append_step(
@@ -2756,10 +2833,58 @@ async fn finalize_run_with_gate(
     if final_state == RunState::Failed {
         ctx.state.store.set_run_failure_class(ctx.run_id, Some("gate_failed".into()));
     }
+    // Keep the run nonterminal until the gated changes reach the base repository.
+    // apply_to_base preserves the isolated worktree on every error.
+    if final_state == RunState::Done {
+        if let Some(wt) = ctx.worktree_handle {
+            let wt = WorktreeHandle {
+                repo_root: wt.repo_root.clone(), worktree_path: wt.worktree_path.clone(),
+            };
+            // Finish apply before the enclosing execution deadline can publish a failure.
+            let remaining = ctx.execution_deadline.saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(std::time::Duration::from_millis(250));
+            let budget = std::time::Duration::from_secs(ctx.cfg.cli_timeout_s.clamp(1, 30)).min(remaining);
+            let applied = tokio::task::spawn_blocking(move || wt.apply_to_base_bounded(budget))
+                .await.unwrap_or_else(|e| Err(format!("apply task panicked: {e}")));
+            match applied {
+                Ok(()) => {
+                    ctx.state.store.set_run_worktree_status(
+                        ctx.run_id, Some("applied".into()), Some(String::new()),
+                    );
+                    ctx.state.store.append_step(ctx.run_id, SessionStep {
+                        ts: now_sec(), stage: "worktree".into(),
+                        title: "Applied worktree changes cleanly".into(),
+                        detail: "Gate passed and worktree applied to base repository".into(),
+                        tone: "done".into(),
+                    });
+                }
+                Err(error) => {
+                    final_state = RunState::Failed;
+                    err = Some(format!("Worktree apply failed; worktree preserved for review: {error}"));
+                    ctx.state.store.set_run_failure_class(ctx.run_id, Some("apply_failed".into()));
+                    ctx.state.store.set_run_worktree_status(ctx.run_id, Some("conflict".into()), None);
+                    ctx.state.store.append_step(ctx.run_id, SessionStep {
+                        ts: now_sec(), stage: "worktree".into(),
+                        title: "Worktree kept for review".into(),
+                        detail: err.clone().unwrap(), tone: "error".into(),
+                    });
+                }
+            }
+        }
+    }
+    append_shared_memory_note(
+        ctx.session_key,
+        &format!(
+            "run {} ({}) finished {:?}",
+            ctx.run_id,
+            ctx.worker.id,
+            final_state.as_str()
+        ),
+    );
     ctx.state.store.finish_run_with_gate(
         ctx.run_id,
         final_state,
-        Some(elapsed_ms),
+        Some(ctx.run_started.elapsed().as_millis() as u64),
         gate_outcome.passed,
         Some(gate_outcome.status),
         err,
@@ -3712,6 +3837,7 @@ async fn post_run(
                         log_path: None,
                         pgid: None,
                         last_activity_at: Some(Utc::now().to_rfc3339()),
+                        execution_timeout_s: None,
                         worktree_status: None,
                     };
                     let _ = state.store.insert_run(&parent_run);
@@ -3729,6 +3855,7 @@ async fn post_run(
     let run = dispatch_run_async(
         state.clone(),
         DispatchOptions {
+            execution_timeout_s: body.execution_timeout_s,
             prompt: body.prompt,
             caller: body.caller,
             worker_id: body.worker,
@@ -5987,7 +6114,43 @@ async fn post_v1_chat_completions(
         .into_response()
 }
 
+/// Reparented to init and started with the run: the second test guards against a reused pid.
+fn is_orphaned_child(os_pid: u32, run_created_at: &str) -> bool {
+    use sysinfo::{Pid, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(os_pid);
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    let Ok(created) = chrono::DateTime::parse_from_rfc3339(run_created_at) else {
+        return false;
+    };
+    sys.process(pid).is_some_and(|p| {
+        let after = p.start_time() as i64 - created.timestamp();
+        p.parent().is_some_and(|pp| pp.as_u32() == 1) && (-5..=600).contains(&after)
+    })
+}
+
+/// Ends runs left over from a dead core. A worker that outlived it has lost its output pipe
+/// and can never report, so it is terminated; a worker whose parent is still alive is left alone.
+async fn reconcile_orphaned_runs(store: &SqliteStore) {
+    for run in store.list_runs() {
+        if run.state != RunState::Running && run.state != RunState::Leased {
+            continue;
+        }
+        let reason = match run.os_pid.filter(|&p| is_os_pid_alive(p)) {
+            None => "orphaned: previous core exited and no live worker process remains",
+            Some(pid) if is_orphaned_child(pid, &run.created_at) => {
+                kill_process_group_or_pid(run.pgid, Some(pid)).await;
+                "orphaned: previous core exited; its worker could no longer report and was terminated"
+            }
+            Some(_) => continue,
+        };
+        store.finish_run_with_gate(&run.id, RunState::Failed, None, Some(false), Some("not_run"),
+            Some(reason.to_string()), None, None, None);
+    }
+}
+
 pub async fn serve(addr: &str) -> anyhow::Result<()> {
+    let addr = loopback_listen_addr(addr)?;
     let cfg = load_config()?;
     let _ = ensure_mini_harness();
     let disc = scan_discovery();
@@ -5997,28 +6160,7 @@ pub async fn serve(addr: &str) -> anyhow::Result<()> {
     let store = SqliteStore::open_default()?;
     let state = AppState::new(cfg, disc, store);
 
-    // Reconcile orphaned runs ONLY when no recorded child OS PID is still alive.
-    for run in state.store.list_runs() {
-        if run.state == RunState::Running || run.state == RunState::Leased {
-            let alive = run.os_pid.map(is_os_pid_alive).unwrap_or(false);
-            if !alive {
-                state.store.finish_run_with_gate(
-                    &run.id,
-                    RunState::Failed,
-                    None,
-                    Some(false),
-                    Some("not_run"),
-                    Some(
-                        "orphaned: previous core exited and no live worker process remains"
-                            .to_string(),
-                    ),
-                    None,
-                    None,
-                    None,
-                );
-            }
-        }
-    }
+    reconcile_orphaned_runs(&state.store).await;
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     *state.shutdown_tx.lock().unwrap() = Some(shutdown_tx);
@@ -6132,6 +6274,91 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[test]
+    fn security_worker_environment_is_allowlisted() {
+        if std::env::var_os("LB_ENV_FIXTURE").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::tests::security_worker_environment_is_allowlisted"])
+                .env("LB_ENV_FIXTURE", "1")
+                .env("NIM_1", "dummy-nim-fixture")
+                .env("UNRELATED_APP_SECRET", "dummy-unrelated-fixture")
+                .env("LANG", "C").env("TMPDIR", "/tmp")
+                .env("CODEX_HOME", "/tmp/codex-fixture")
+                .status().unwrap();
+            assert!(status.success(), "isolated environment regression failed");
+            return;
+        }
+        for agent in ["pi", "codex"] {
+            let mut cmd = TokioCommand::new("/bin/sh");
+            configure_worker_runtime_env(&mut cmd);
+            cmd.env("OPENAI_API_KEY", "scoped-fixture");
+            if agent == "pi" { cmd.env("PI_CODING_AGENT_DIR", "/tmp/pi-fixture"); }
+            // Return booleans via exit status; never dump the environment.
+            cmd.args(["-c", "test -z \"${NIM_1+x}\" && test -z \"${UNRELATED_APP_SECRET+x}\" && test -n \"$HOME\" && test -n \"$PATH\" && test \"$LANG\" = C && test \"$TMPDIR\" = /tmp && test \"$OPENAI_API_KEY\" = scoped-fixture"]);
+            let status = cmd.as_std_mut().status().unwrap();
+            assert!(status.success(), "worker runtime must exclude parent secrets");
+            if agent == "codex" {
+                let envs: std::collections::BTreeMap<_, _> = cmd.as_std().get_envs().collect();
+                assert_eq!(envs.get(std::ffi::OsStr::new("CODEX_HOME")).copied().flatten(), Some(std::ffi::OsStr::new("/tmp/codex-fixture")));
+            }
+        }
+    }
+
+    #[test]
+    fn security_docker_rejects_missing_prerequisites() {
+        assert!(validate_worker_sandbox(SandboxTier::Docker, false, true).is_err());
+        assert!(validate_worker_sandbox(SandboxTier::Docker, true, false).is_err());
+        assert_eq!(validate_worker_sandbox(SandboxTier::Docker, true, true).unwrap(), SandboxTier::Docker);
+        assert!(validate_worker_sandbox(SandboxTier::Seatbelt, false, false).is_ok());
+    }
+
+    #[test]
+    fn security_listener_rejects_non_loopback() {
+        for addr in ["0.0.0.0:8799", "[::]:8799", "192.0.2.1:8799", "[::ffff:192.0.2.1]:8799"] {
+            assert!(loopback_listen_addr(addr).is_err(), "non-loopback must be rejected");
+        }
+        for addr in ["127.0.0.1:8799", "127.0.0.2:0", "[::1]:8799"] {
+            assert!(loopback_listen_addr(addr).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn security_file_tokens_redacted_from_stream_and_log() {
+        if std::env::var_os("LB_TOKEN_FIXTURE").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            for (file, value) in [("api.token", "owner-file-fixture-123456"), ("proxy.token", "px_file_fixture_123456")] {
+                std::fs::write(home.path().join(file), value).unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::tests::security_file_tokens_redacted_from_stream_and_log"])
+                .env("LB_TOKEN_FIXTURE", "1").env("LINGONBERRY_HOME", home.path())
+                .env_remove("LINGONBERRY_API_TOKEN").env_remove("LINGONBERRY_PROXY_TOKEN")
+                .status().unwrap();
+            assert!(status.success(), "isolated token regression failed");
+            return;
+        }
+        let owner = ensure_api_token().unwrap();
+        let proxy = ensure_proxy_token().unwrap();
+        // Reload after rotation; both in-flight and replacement credentials must be hidden.
+        std::fs::write(crate::config::proxy_token_path(), "px_rotated_fixture_123456").unwrap();
+        let rotated = ensure_proxy_token().unwrap();
+        let log = tempfile::tempfile().unwrap();
+        let log_reader = log.try_clone().unwrap();
+        let output = spawn_stream_collector(Some(std::io::Cursor::new(format!("{owner} {proxy} {rotated}\n").into_bytes())), "stdout",
+            Arc::new(Mutex::new(Some(log))), SqliteStore::open_in_memory().unwrap(), "fixture".into()).await.unwrap();
+        use std::io::{Read, Seek};
+        let mut reader = log_reader;
+        reader.rewind().unwrap();
+        let mut logged = String::new();
+        reader.read_to_string(&mut logged).unwrap();
+        for text in [&output, &logged] {
+            for token in [&owner, &proxy, &rotated] {
+                assert!(!text.contains(token), "file-backed token leaked");
+            }
+            assert!(text.contains("[REDACTED:"));
+        }
+    }
 
     fn test_state() -> AppState {
         let store = SqliteStore::open_in_memory().unwrap();
@@ -6361,6 +6588,37 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "path {path}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_reaps_orphaned_worker_but_leaves_supervised_one() {
+        let st = test_state();
+        // The shell exits at once, so its sleep is reparented to init: an orphan of a dead core.
+        let out = std::process::Command::new("sh")
+            .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"])
+            .output()
+            .unwrap();
+        let orphan: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let mut supervised = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        for (id, pid) in [("orph", orphan), ("kept", supervised.id())] {
+            let run: Run = serde_json::from_value(serde_json::json!({
+                "id": id, "os_pid": pid, "pgid": pid, "worker": "pi:nim", "prompt": "p",
+                "state": "running", "created_at": chrono::Utc::now().to_rfc3339(), "steps": []
+            }))
+            .unwrap();
+            st.store.insert_run(&run).unwrap();
+        }
+        reconcile_orphaned_runs(&st.store).await;
+        let state_of = |id: &str| st.store.get_run(id).unwrap().state;
+        let (orph, kept) = (state_of("orph"), state_of("kept"));
+        let orphan_alive = is_os_pid_alive(orphan);
+        let _ = supervised.kill();
+        let _ = supervised.wait();
+        let _ = kill_os_pid(orphan);
+        assert_eq!(orph, RunState::Failed, "orphan run must reach a terminal state");
+        assert!(!orphan_alive, "orphan worker must be terminated");
+        assert_eq!(kept, RunState::Running, "a run with a live parent is not ours to end");
     }
 
     #[cfg(unix)]

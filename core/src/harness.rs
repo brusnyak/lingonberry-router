@@ -241,6 +241,71 @@ pub fn git_repo_root(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+// A single deadline covers all Git commands in an apply, including hooks/filters.
+thread_local! {
+    static APPLY_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+trait WorktreeCommand {
+    fn worktree_output(&mut self) -> std::io::Result<std::process::Output>;
+}
+
+impl WorktreeCommand for Command {
+    fn worktree_output(&mut self) -> std::io::Result<std::process::Output> {
+        worktree_output(self, None)
+    }
+}
+
+fn worktree_output(cmd: &mut Command, input: Option<&[u8]>) -> std::io::Result<std::process::Output> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let deadline = APPLY_DEADLINE.with(|d| d.get());
+    if deadline.is_none() && input.is_none() { return cmd.output(); }
+    let deadline = deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(30));
+    if std::time::Instant::now() >= deadline {
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "apply deadline exceeded"));
+    }
+    #[cfg(unix)]
+    { use std::os::unix::process::CommandExt; cmd.process_group(0); }
+    let mut child = cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    // Drain both pipes and write input concurrently: neither a full pipe nor a
+    // hook that never reads stdin may prevent deadline enforcement.
+    std::thread::scope(|scope| {
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let out = scope.spawn(move || { let mut b = Vec::new(); stdout.read_to_end(&mut b).map(|_| b) });
+        let err = scope.spawn(move || { let mut b = Vec::new(); stderr.read_to_end(&mut b).map(|_| b) });
+        let stdin = child.stdin.take();
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            if let (Some(mut pipe), Some(bytes)) = (stdin, input) { pipe.write_all(bytes)?; }
+            Ok(())
+        });
+        let status = loop {
+            // Even if Git exited, descendants can still hold its pipes open.
+            if std::time::Instant::now() >= deadline {
+                #[cfg(unix)]
+                { let _ = Command::new("/bin/kill").args(["-KILL", &format!("-{}", child.id())]).status(); }
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "apply deadline exceeded"));
+            }
+            match child.try_wait() {
+                Ok(Some(status)) if out.is_finished() && err.is_finished() && writer.is_finished() => break Ok(status),
+                Ok(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(e) => { let _ = child.kill(); let _ = child.wait(); break Err(e); }
+            }
+        };
+        let status = status?;
+        let join_error = || std::io::Error::other("apply pipe thread panicked");
+        writer.join().map_err(|_| join_error())??;
+        Ok(std::process::Output {
+            status, stdout: out.join().map_err(|_| join_error())??,
+            stderr: err.join().map_err(|_| join_error())??,
+        })
+    })
+}
+
 pub struct WorktreeHandle {
     pub repo_root: PathBuf,
     pub worktree_path: PathBuf,
@@ -363,7 +428,7 @@ impl WorktreeHandle {
         let add = Command::new("git")
             .args(["add", "-A"])
             .current_dir(&self.worktree_path)
-            .output()
+            .worktree_output()
             .map_err(|e| format!("git add failed: {e}"))?;
         if !add.status.success() {
             return Err(String::from_utf8_lossy(&add.stderr).trim().to_string());
@@ -371,19 +436,19 @@ impl WorktreeHandle {
         let status = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&self.worktree_path)
-            .output()
+            .worktree_output()
             .map_err(|e| format!("git status failed: {e}"))?;
         let base_head = Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(&self.repo_root)
-            .output()
+            .worktree_output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
         let wt_head = Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(&self.worktree_path)
-            .output()
+            .worktree_output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
@@ -397,7 +462,7 @@ impl WorktreeHandle {
                     "commit", "--no-gpg-sign", "-q", "-m", "lingonberry-worktree-snapshot",
                 ])
                 .current_dir(&self.worktree_path)
-                .output()
+                .worktree_output()
                 .map_err(|e| format!("git commit snapshot failed: {e}"))?;
             if !commit.status.success() {
                 return Err(String::from_utf8_lossy(&commit.stderr).trim().to_string());
@@ -405,7 +470,7 @@ impl WorktreeHandle {
             let rev = Command::new("git")
                 .args(["rev-parse", "HEAD"])
                 .current_dir(&self.worktree_path)
-                .output()
+                .worktree_output()
                 .map_err(|e| format!("git rev-parse failed: {e}"))?;
             return Ok(Some(String::from_utf8_lossy(&rev.stdout).trim().to_string()));
         }
@@ -424,7 +489,7 @@ impl WorktreeHandle {
         let mt = Command::new("git")
             .args(["merge-tree", "--write-tree", "HEAD", &wt_rev])
             .current_dir(&self.repo_root)
-            .output()
+            .worktree_output()
             .map_err(|e| format!("git merge-tree failed: {e}"))?;
         if mt.status.success() {
             Ok("ready_to_apply")
@@ -438,6 +503,23 @@ impl WorktreeHandle {
         }
     }
 
+    /// Bound hooks, filters and every Git subprocess; retain the worktree on failure.
+    pub fn apply_to_base_bounded(&self, budget: std::time::Duration) -> Result<(), String> {
+        let previous = APPLY_DEADLINE.with(|d| d.get());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let deadline = std::time::Instant::now() + budget;
+            APPLY_DEADLINE.with(|d| d.set(Some(deadline)));
+            let result = self.apply_to_base();
+            // Legacy cleanup is best-effort; its timeout still fails a bounded apply.
+            if std::time::Instant::now() >= deadline {
+                return Err("apply deadline exceeded; worktree preserved".into());
+            }
+            result
+        }));
+        APPLY_DEADLINE.with(|d| d.set(previous));
+        result.unwrap_or_else(|_| Err("apply_to_base panicked; worktree preserved".into()))
+    }
+
     pub fn apply_to_base(&self) -> Result<(), String> {
         match self.preview_merge()? {
             "clean_noop" => {
@@ -449,7 +531,7 @@ impl WorktreeHandle {
         let base_dirty = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(&self.repo_root)
-            .output()
+            .worktree_output()
             .map_err(|e| format!("git status failed: {e}"))?;
         if !String::from_utf8_lossy(&base_dirty.stdout).trim().is_empty() {
             return Err("base repository has uncommitted changes; commit or stash before applying worktree".into());
@@ -460,44 +542,33 @@ impl WorktreeHandle {
         let base_head = Command::new("git")
             .args(["rev-parse", "HEAD"])
             .current_dir(&self.repo_root)
-            .output()
+            .worktree_output()
             .map_err(|e| format!("git rev-parse failed: {e}"))?;
         let base_rev = String::from_utf8_lossy(&base_head.stdout).trim().to_string();
         let diff = Command::new("git")
             .args(["diff", "--binary", &base_rev, &wt_rev])
             .current_dir(&self.repo_root)
-            .output()
+            .worktree_output()
             .map_err(|e| format!("git diff failed: {e}"))?;
         if !diff.status.success() {
             return Err(String::from_utf8_lossy(&diff.stderr).trim().to_string());
         }
-        use std::io::Write;
-        let mut apply_cmd = Command::new("git")
-            .args(["apply", "--3way", "--index"])
-            .current_dir(&self.repo_root)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("git apply spawn failed: {e}"))?;
-        if let Some(mut stdin) = apply_cmd.stdin.take() {
-            stdin
-                .write_all(&diff.stdout)
-                .map_err(|e| format!("git apply stdin failed: {e}"))?;
-        }
-        let apply_out = apply_cmd
-            .wait_with_output()
-            .map_err(|e| format!("git apply wait failed: {e}"))?;
+        let apply_out = worktree_output(
+            Command::new("git")
+                .args(["apply", "--3way", "--index"])
+                .current_dir(&self.repo_root),
+            Some(&diff.stdout),
+        ).map_err(|e| format!("git apply failed: {e}"))?;
         if !apply_out.status.success() {
             return Err(format!(
                 "apply conflict: {}",
                 String::from_utf8_lossy(&apply_out.stderr).trim()
             ));
         }
-        let _ = Command::new("git")
+        Command::new("git")
             .args(["reset", "-q", "HEAD"])
             .current_dir(&self.repo_root)
-            .output();
+            .worktree_output().map_err(|e| format!("git reset failed: {e}"))?;
         self.cleanup();
         Ok(())
     }
@@ -511,7 +582,7 @@ impl WorktreeHandle {
                 &self.worktree_path.to_string_lossy(),
             ])
             .current_dir(&self.repo_root)
-            .output();
+            .worktree_output();
     }
 }
 

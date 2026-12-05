@@ -350,7 +350,7 @@ async fn mcp_end_to_end_fanout_and_graph_human_checkpoint_resume() {
     let fan_json: Value =
         serde_json::from_str(fanout_resp["result"]["content"][0]["text"].as_str().unwrap())
             .unwrap();
-    assert_eq!(fan_json["ok"], true);
+    assert_eq!(fan_json["ok"], false);
     assert_eq!(fan_json["runs"].as_array().unwrap().len(), 3);
 
     // 3. Create GraphBuilder DAG with a human_checkpoint -> gate
@@ -642,13 +642,13 @@ async fn mcp_fanout_honors_explicit_worker_model_and_rejects_incompatible_model(
     .await;
     let ok_json: Value =
         serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["ok"], false);
     let runs = ok_json["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 2);
     for r in runs {
         assert_eq!(r["worker"], "pi:nim");
         assert_eq!(r["model"], "nvidia/nemotron-3-ultra-550b-a55b");
-        assert_eq!(r["state"], "unverified");
+        assert_eq!(r["state"], "unverified", "error: {}", r["error"]);
     }
 
     // 2. Incompatible explicit worker + model is rejected loudly (ok=false, failure_class=model_unsupported)

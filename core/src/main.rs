@@ -166,6 +166,12 @@ enum Commands {
     },
     /// Dispatch one task through the router
     Run {
+        /// Submit to the configured loopback daemon, print run ID, and return immediately
+        #[arg(long)]
+        submit: bool,
+        /// Hard per-run wall-clock budget in seconds (clamped to 5..=3600)
+        #[arg(long)]
+        execution_timeout_s: Option<u64>,
         prompt: String,
         #[arg(long)]
         worker: Option<String>,
@@ -184,6 +190,9 @@ enum Commands {
         /// Approve metered/paid keys or open-ended execution
         #[arg(long)]
         approve: bool,
+        /// Accept an unverified result as exit 0 (failed gates still fail)
+        #[arg(long)]
+        accept_unverified: bool,
         /// Enforce read-only / non-mutating intent
         #[arg(long)]
         read_only: bool,
@@ -222,6 +231,9 @@ enum Commands {
         read_only: bool,
         #[arg(long)]
         approve: bool,
+        /// Accept an unverified result as exit 0 (failed gates still fail)
+        #[arg(long)]
+        accept_unverified: bool,
         #[arg(long)]
         cwd: Option<String>,
         #[arg(long = "profile")]
@@ -564,6 +576,8 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&receipt)?);
         }
         Commands::Run {
+            submit,
+            execution_timeout_s,
             prompt,
             worker,
             caller,
@@ -571,6 +585,7 @@ async fn main() -> Result<()> {
             live_api,
             gate,
             approve,
+            accept_unverified,
             read_only,
             reference_files,
             spec,
@@ -580,6 +595,29 @@ async fn main() -> Result<()> {
             profiles,
         } => {
             let cfg = load_config()?;
+            if submit {
+                // The daemon owns the runtime/process. Never spawn locally as a fallback.
+                anyhow::ensure!(reference_files.is_empty(), "--submit does not support --reference-file");
+                let cwd = std::fs::canonicalize(cwd.as_deref().unwrap_or("."))?;
+                let token = std::fs::read_to_string(api_token_path())?;
+                let response = shared_http_client()
+                    .post(format!("http://127.0.0.1:{}/api/run", cfg.port))
+                    .bearer_auth(token.trim())
+                    .timeout(std::time::Duration::from_secs(10))
+                    .json(&serde_json::json!({
+                        "prompt": prompt, "caller": caller, "worker": worker, "model": model,
+                        "worktree": worktree && !read_only, "live_api": live_api, "gate": gate,
+                        "approve": approve, "read_only": read_only, "spec_id": spec,
+                        "sandbox_tier": sandbox, "cwd": cwd, "fnox_profiles": profiles,
+                        "execution_timeout_s": execution_timeout_s, "auto_promote": false,
+                    })).send().await?.error_for_status()?;
+                let result: serde_json::Value = response.json().await?;
+                let run: lingonberry_core::types::Run = serde_json::from_value(result["run"].clone())?;
+                anyhow::ensure!(matches!(run.state, RunState::Running | RunState::Leased),
+                    "submission rejected: {}", run.error.as_deref().unwrap_or(run.state.as_str()));
+                println!("{}", run.id);
+                return Ok(());
+            }
             let store = SqliteStore::open_default()?;
             let cwd_path = cwd.as_deref().map(PathBuf::from);
             let scope = resolve_env_scope(cwd_path.as_deref(), &profiles, None, &[], &cfg, &store);
@@ -588,12 +626,13 @@ async fn main() -> Result<()> {
             } else {
                 scan_discovery()
             };
-            let wait_s = cfg.cli_timeout_s.clamp(5, 3600) + 60;
+            let wait_s = execution_timeout_s.unwrap_or(cfg.cli_timeout_s).clamp(5, 3600) + 5;
             let state = AppState::new(cfg, disc, store);
             let _ = build_router(state.clone());
             let run = dispatch_run_async(
                 state.clone(),
                 DispatchOptions {
+                    execution_timeout_s,
                     prompt,
                     caller,
                     worker_id: worker,
@@ -643,6 +682,9 @@ async fn main() -> Result<()> {
                         println!("{}", serde_json::to_string_pretty(&final_run)?);
                     }
                     eprintln!("[unverified] no verification gate passed");
+                    if !accept_unverified {
+                        std::process::exit(1);
+                    }
                 }
                 RunState::Killed => {
                     eprintln!(
@@ -673,6 +715,7 @@ async fn main() -> Result<()> {
             worktree,
             read_only,
             approve,
+            accept_unverified,
             cwd,
             profiles,
         } => {
@@ -685,6 +728,7 @@ async fn main() -> Result<()> {
             } else {
                 scan_discovery()
             };
+            let wait_s = cfg.cli_timeout_s.clamp(5, 3600) + 5;
             let state = AppState::new(cfg, disc, store);
             let (_group, dispatched) = dispatch_fanout_batch(
                 state.clone(),
@@ -705,7 +749,8 @@ async fn main() -> Result<()> {
                 },
             );
             let ids: Vec<String> = dispatched.into_iter().map(|r| r.id).collect();
-            while ids.iter().any(|id| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_s);
+            while std::time::Instant::now() < deadline && ids.iter().any(|id| {
                 state
                     .store
                     .get_run(id)
@@ -714,8 +759,23 @@ async fn main() -> Result<()> {
             }) {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             }
+            for id in &ids {
+                if let Some(run) = state.store.get_run(id).filter(|r| matches!(r.state, RunState::Running | RunState::Leased)) {
+                    if let Some(tx) = run.pid.and_then(|pid| state.active_cancels.lock().unwrap().remove(&pid)) {
+                        let _ = tx.send(());
+                    }
+                    state.store.set_run_failure_class(id, Some("fanout_wait_timeout".into()));
+                    state.store.finish_run_with_gate(id, RunState::Failed, None, Some(false), Some("not_run"),
+                        Some("fanout wait deadline exceeded; worktree preserved for review".into()), None, None, None);
+                }
+            }
             let final_runs: Vec<_> = ids.iter().filter_map(|id| state.store.get_run(id)).collect();
             println!("{}", serde_json::to_string_pretty(&final_runs)?);
+            if final_runs.len() != ids.len() || final_runs.is_empty() || final_runs.iter().any(|r| {
+                r.state != RunState::Done && !(accept_unverified && r.state == RunState::Unverified)
+            }) {
+                std::process::exit(1);
+            }
         }
         Commands::Kill { target } => {
             let cfg = load_config()?;

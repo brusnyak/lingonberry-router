@@ -30,7 +30,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: core
-      - run: cargo test --locked
+      # bwrap mounts a private /tmp, which would hide test stub workers created there.
+      - run: |
+          if [ "$RUNNER_OS" = Linux ]; then export TMPDIR="$RUNNER_TEMP"; fi
+          cargo test --locked
       - run: cargo build --locked
 
   macos-app:
