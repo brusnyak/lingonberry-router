@@ -129,6 +129,7 @@ pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only
   (literal "{home_s}/.lingonberry/secrets.env")
   (subpath "{home_s}/.lingonberry/secrets"))
 (deny file-write* (subpath "{home_s}/.pi/agent") (subpath "{pi_s}"))
+(allow file-write* (subpath "{home_s}/.pi/agent/settings.json.lock") (subpath "{pi_s}/settings.json.lock"))
 (allow file-write* (subpath "{pi_s}/sessions"))
 "#
     );

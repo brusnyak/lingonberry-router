@@ -224,43 +224,6 @@ struct HeaderView: View {
 
             Spacer()
 
-            if showPopOut || store.menuBarLayout != .compact {
-                HStack(spacing: 2) {
-                    ForEach(MenuBarLayoutMode.allCases) { mode in
-                        Button(action: { store.menuBarLayout = mode }) {
-                            Text(mode.rawValue)
-                                .font(mono(9.5, store.menuBarLayout == mode ? .semibold : .regular))
-                                .foregroundStyle(store.menuBarLayout == mode ? theme.text : theme.textMuted)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(store.menuBarLayout == mode ? theme.card2 : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                    }
-                }
-                .padding(2)
-                .background(theme.bg)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
-
-            if showPopOut {
-                Button(action: {
-                    NSApp.activate(ignoringOtherApps: true)
-                    openWindow(id: "dashboard")
-                }) {
-                    Image(systemName: "macwindow")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(theme.textMuted)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .help("Open full Dashboard window")
-            }
-
             Button(action: {
                 store.showSetup.toggle()
             }) {
@@ -377,13 +340,11 @@ struct StatStripView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            cell("Running", "\(store.runningCount)/\(store.watchdog?.max_concurrent_workers ?? 6)", store.runningCount > 0 ? theme.ok : theme.text)
+            cell("Running", "\(store.runningCount)", store.runningCount > 0 ? theme.ok : theme.text)
             divider
             cell("RAM · Disk", store.watchdogSummary, store.watchdog?.paused_reason != nil ? theme.err : theme.text)
             divider
             cell("Sandbox", store.sandbox?.default_local_tier ?? "seatbelt", theme.ok)
-            divider
-            cell("5h Burst", store.burstSummary, theme.text)
             divider
             cell("Success", store.successPct, theme.ok)
         }
@@ -844,7 +805,7 @@ struct ProvidersCard: View {
                                             .lineLimit(1)
                                             .truncationMode(.middle)
                                         if key.cost_tier == "metered_paid" {
-                                            Text("paid")
+                                            Text(key.provider == "openrouter" ? "free models only" : "paid")
                                                 .font(mono(8.5, .medium))
                                                 .foregroundStyle(theme.warn)
                                         }
@@ -1385,7 +1346,7 @@ struct SessionRowView: View {
 
     private var detail: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
+            ChipFlow(spacing: 6) {
                 if let cooked = session.cooked {
                     tag("skill", cooked.selected_skill)
                     tag("gate", session.gate_status ?? cooked.gate_policy)
@@ -1631,6 +1592,7 @@ struct SessionRowView: View {
                 .truncationMode(.tail)
         }
         .font(mono(9.5))
+        .fixedSize()
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(theme.card)
@@ -2075,3 +2037,32 @@ struct CompactPopoverBody: View {
     }
 }
 
+
+/// Lays chips left to right and moves a whole chip to the next line instead of squeezing its label.
+private struct ChipFlow: Layout {
+    var spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(proposal.width ?? .infinity, subviews).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, point) in zip(subviews, arrange(bounds.width, subviews).points) {
+            view.place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .unspecified)
+        }
+    }
+
+    private func arrange(_ width: CGFloat, _ subviews: Subviews) -> (size: CGSize, points: [CGPoint]) {
+        var x: CGFloat = 0, y: CGFloat = 0, row: CGFloat = 0, widest: CGFloat = 0
+        var points: [CGPoint] = []
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > width { x = 0; y += row + spacing; row = 0 }
+            points.append(CGPoint(x: x, y: y))
+            x += size.width + spacing
+            row = max(row, size.height)
+            widest = max(widest, x - spacing)
+        }
+        return (CGSize(width: widest, height: y + row), points)
+    }
+}

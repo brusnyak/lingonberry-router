@@ -66,7 +66,7 @@ pub fn known_provider(id: &str) -> Option<(&'static str, Option<&'static str>, O
         "openrouter" => Some((
             "https://openrouter.ai/api/v1",
             Some("openai-completions"),
-            Some("nvidia/nemotron-3-ultra-550b-a55b:free"),
+            Some("nvidia/nemotron-3.5-super-vl:free"),
         )),
         "groq" => Some((
             "https://api.groq.com/openai/v1",
@@ -755,7 +755,7 @@ pub fn provider_models(provider: &str, default_model: &str) -> Vec<String> {
             "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
         ],
         "openrouter" => &[
-            "nvidia/nemotron-3.5-super-vl:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
             "google/gemma-4-31b-it:free",
         ],
         "google" => &[
