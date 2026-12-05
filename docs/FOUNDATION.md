@@ -16,7 +16,9 @@ Replaces the slice table in DELIVERY.md once the owner approves. Roles and rules
 | Per call data | tool name, skill name, file path, outcome fields in `tool_calls` |
 | Possible secrets in transcripts | `secret_leak_count` totals 140; not reviewed |
 | Skills Manager 1.44.0 | temp HOME: install, preset, dry run, deploy (symlink), undeploy left the folder empty |
-| Not tested | Skills Manager on the real library; AgentsView API from the app |
+| Skills Manager first run | moves `~/.agent-skills` into its own folder unless the library is set first |
+| Safe setup (tested on a copy, applied 5 Dec) | `repo set-path ~/.agent-skills` as the very first command; 2333 files unchanged |
+| Not tested | the Skills Manager window; importing the real skills; AgentsView API from the app |
 
 Codex showing 0 may be missing tagging rather than no use (unverified).
 Telemetry is off by default in AgentsView. It still checks for updates and fetches pricing.
@@ -32,7 +34,11 @@ Telemetry is off by default in AgentsView. It still checks for updates and fetch
 - App: `ui/macos-swift`, unchanged as a shell. It references 39 API paths.
 - New core: `core2/` in this repo, beside `core/`. Own port and own database while both exist.
 - Sessions, steps, timings, tools, skills: read from AgentsView. Do not parse transcripts again.
-- Core sets: Skills Manager presets, previewed with `--dry-run`, removed with `undeploy`.
+- Core sets: Skills Manager presets on our library `~/.agent-skills`, previewed with `--dry-run`.
+  - Library entries live in `~/.agent-skills/skills/`. Import copies, so replace the old folder
+    with a link to the entry; otherwise there are two copies.
+  - `undeploy` also removes a link that existed before the deploy. Record prior links to restore.
+  - `core2` must check `repo status` before any other Skills Manager call.
 - Learning: ECC observations and instincts as ranking evidence.
 - Execution: `pi`, `omp`, Codex, Claude CLIs.
 - Ours: selection, bundles, task runner (worktree, gate, receipt), keys and provider view.

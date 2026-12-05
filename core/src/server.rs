@@ -1614,7 +1614,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         if let Ok(mut guard) = shared_log_file.lock() {
                             if let Some(f) = guard.as_mut() {
                                 use std::io::Write;
-                                let _ = writeln!(f, "[worktree] file content delta");
+                                let _ = writeln!(f, "[worktree] file content delta: {}", changed_paths(previous.as_ref(), &current));
                             }
                         }
                         state.store.touch_run_activity(&run_id);
@@ -2457,6 +2457,22 @@ fn build_worker_cli_args(
         }
         _ => vec![worker_prompt.to_string()],
     }
+}
+
+/// Names the first few paths that differ between two fingerprints, with how they differ.
+fn changed_paths(
+    previous: Option<&std::collections::BTreeMap<PathBuf, Vec<u8>>>,
+    current: &std::collections::BTreeMap<PathBuf, Vec<u8>>,
+) -> String {
+    let Some(previous) = previous else { return String::new() };
+    let edited = current.iter().filter_map(|(path, digest)| match previous.get(path) {
+        None => Some(format!("added {}", path.display())),
+        Some(old) if old != digest => Some(format!("modified {}", path.display())),
+        _ => None,
+    });
+    let removed = previous.keys().filter(|path| !current.contains_key(*path))
+        .map(|path| format!("removed {}", path.display()));
+    edited.chain(removed).take(5).collect::<Vec<_>>().join(", ")
 }
 
 async fn worktree_fingerprint(root: &std::path::Path) -> Option<std::collections::BTreeMap<PathBuf, Vec<u8>>> {
