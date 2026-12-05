@@ -44,22 +44,59 @@ pub fn normalize_error_signature(err: Option<&str>) -> String {
     }
 }
 
+/// Filters out common chit-chat / boilerplate phrases from worker output summaries.
+/// Returns None if the text is entirely chit-chat (should be replaced with a generic summary).
+fn filter_chit_chat(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Common chit-chat patterns to filter out
+    const CHIT_CHAT_PATTERNS: &[&str] = &[
+        "i'm ready to help",
+        "i am ready to help",
+        "ready to help",
+        "there's no specific task",
+        "there is no specific task",
+        "no specific task yet",
+        "how can i help",
+        "what can i do for you",
+        "awaiting your",
+        "waiting for your",
+        "please provide",
+        "let me know what you",
+        "i'm here to help",
+        "i am here to help",
+        "happy to help",
+        "at your service",
+    ];
+    for pattern in CHIT_CHAT_PATTERNS {
+        if lower.contains(pattern) {
+            return None;
+        }
+    }
+    Some(trimmed.to_string())
+}
+
 /// Queries SQLite FTS5 `runs_fts` for compact historical recall hints relevant to the incoming prompt.
 pub fn recall_similar_runs(store: &SqliteStore, prompt: &str, limit: usize) -> Vec<String> {
     store
         .search_runs_fts(prompt, limit)
         .into_iter()
-        .map(|(run_id, mode, worker, err_sig, summary)| {
-            let trimmed_summary = if summary.chars().count() > 140 {
-                let prefix: String = summary.chars().take(140).collect();
+        .filter_map(|(run_id, mode, worker, err_sig, summary)| {
+            // Filter out chit-chat from stored summaries
+            let clean = filter_chit_chat(&summary)?;
+            let trimmed_summary = if clean.chars().count() > 140 {
+                let prefix: String = clean.chars().take(140).collect();
                 format!("{prefix}…")
             } else {
-                summary
+                clean
             };
             if err_sig.is_empty() {
-                format!("[recall {run_id} | {mode} | {worker}] {trimmed_summary}")
+                Some(format!("[recall {run_id} | {mode} | {worker}] {trimmed_summary}"))
             } else {
-                format!("[recall {run_id} | {mode} | {worker} | prev_err={err_sig}] {trimmed_summary}")
+                Some(format!("[recall {run_id} | {mode} | {worker} | prev_err={err_sig}] {trimmed_summary}"))
             }
         })
         .collect()
@@ -77,7 +114,7 @@ pub fn record_run_learning(store: &SqliteStore, cfg: &Config, run: &Run) -> Vec<
     let succeeded = matches!(run.state, RunState::Done) && run.gate_passed != Some(false);
     let stalled = run.stall_count > 0;
     let err_sig = normalize_error_signature(run.error.as_deref());
-    let summary = if succeeded {
+    let raw_summary = if succeeded {
         run.output
             .as_deref()
             .unwrap_or("completed cleanly")
@@ -95,6 +132,8 @@ pub fn record_run_learning(store: &SqliteStore, cfg: &Config, run: &Run) -> Vec<
             .unwrap_or("failed")
             .to_string()
     };
+    // Filter chit-chat from summary before storing
+    let summary = filter_chit_chat(&raw_summary).unwrap_or_else(|| "completed cleanly".to_string());
 
     let _ = store.index_run_fts(
         &run.id,
@@ -528,5 +567,50 @@ mod tests {
 
         let recall = recall_similar_runs(&store, "storage cargo wal lock", 3);
         assert!(!recall.is_empty());
+    }
+
+    #[test]
+    fn filter_chit_chat_removes_boilerplate() {
+        // Test various chit-chat patterns
+        assert_eq!(filter_chit_chat("I'm ready to help"), None);
+        assert_eq!(filter_chit_chat("I am ready to help"), None);
+        assert_eq!(filter_chit_chat("There's no specific task yet"), None);
+        assert_eq!(filter_chit_chat("There is no specific task"), None);
+        assert_eq!(filter_chit_chat("How can I help you?"), None);
+        assert_eq!(filter_chit_chat("What can I do for you?"), None);
+        assert_eq!(filter_chit_chat("Awaiting your instructions"), None);
+        assert_eq!(filter_chit_chat("Please provide more details"), None);
+        assert_eq!(filter_chit_chat("Let me know what you need"), None);
+        assert_eq!(filter_chit_chat("I'm here to help"), None);
+        assert_eq!(filter_chit_chat("Happy to help!"), None);
+        assert_eq!(filter_chit_chat("At your service"), None);
+        assert_eq!(filter_chit_chat(""), None);
+        assert_eq!(filter_chit_chat("   "), None);
+        
+        // Test that useful content passes through
+        assert_eq!(filter_chit_chat("Fixed the bug by adding validation"), Some("Fixed the bug by adding validation".to_string()));
+        assert_eq!(filter_chit_chat("Error: connection timeout"), Some("Error: connection timeout".to_string()));
+        assert_eq!(filter_chit_chat("Build succeeded in 2.3s"), Some("Build succeeded in 2.3s".to_string()));
+        assert_eq!(filter_chit_chat("  Test output with whitespace  "), Some("Test output with whitespace".to_string()));
+    }
+
+    #[test]
+    fn recall_similar_runs_filters_chit_chat_from_stored() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        
+        // Insert runs with chit-chat summaries
+        store.index_run_fts("run-1", "fix login bug", "debug_fix", "debug_fix", "pi:nim", "", "I'm ready to help").unwrap();
+        store.index_run_fts("run-2", "fix login bug", "debug_fix", "debug_fix", "pi:nim", "", "There's no specific task yet").unwrap();
+        store.index_run_fts("run-3", "fix login bug", "debug_fix", "debug_fix", "pi:nim", "", "Fixed login by adding OAuth").unwrap();
+        store.index_run_fts("run-4", "fix login bug", "debug_fix", "debug_fix", "pi:nim", "auth_error", "Auth failed: token expired").unwrap();
+        
+        let hits = recall_similar_runs(&store, "fix login bug", 10);
+        
+        // Should only get runs 3 and 4 (useful content)
+        assert_eq!(hits.len(), 2, "Expected 2 useful hits, got {}: {:?}", hits.len(), hits);
+        assert!(hits.iter().any(|h| h.contains("run-3") && h.contains("Fixed login")));
+        assert!(hits.iter().any(|h| h.contains("run-4") && h.contains("Auth failed")));
+        assert!(!hits.iter().any(|h| h.contains("ready to help")));
+        assert!(!hits.iter().any(|h| h.contains("no specific task")));
     }
 }

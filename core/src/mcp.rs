@@ -121,6 +121,7 @@ pub fn mcp_tools_catalog() -> Value {
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["snapshot", "discover", "check", "archive", "restore", "trust", "hermes", "self_config", "eval_chop"], "default": "snapshot" },
+                        "detail": { "type": "string", "enum": ["compact", "full"], "default": "compact", "description": "Snapshot verbosity: compact (counts + short recent runs, <10KB) or full (complete sessions with outputs)" },
                         "cwd": { "type": "string" },
                         "task": { "type": "string" },
                         "targets": { "type": "array", "items": { "type": "string" } },
@@ -793,7 +794,14 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                     let report = run_chop_eval(live_api);
                     serde_json::to_value(report).unwrap_or_default()
                 }
-                _ => serde_json::to_value(state.build_snapshot()).unwrap_or_default(),
+                _ => {
+                    let detail = args["detail"].as_str().unwrap_or("compact");
+                    if detail == "full" {
+                        serde_json::to_value(state.build_snapshot()).unwrap_or_default()
+                    } else {
+                        serde_json::to_value(state.build_compact_snapshot()).unwrap_or_default()
+                    }
+                },
             }
         }
         other => json!({ "ok": false, "error": format!("unknown tool: {other}") }),
@@ -1145,5 +1153,280 @@ mod tests {
             serde_json::from_str(bad_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(bad_payload["ok"], false);
         assert_eq!(bad_payload["failed_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_lb_status_snapshot_compact_by_default() {
+        let st = test_mcp_state();
+        
+        // Insert a test run with large output
+        let run = crate::types::Run {
+            id: "test-run-large".into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            worker: "pi:nim".into(),
+            caller: Some("test".into()),
+            key_name: Some("NIM_1".into()),
+            model: Some("nemotron".into()),
+            provider: Some("nim".into()),
+            prompt: "Test prompt with very long output that would make snapshot huge".into(),
+            gate: None,
+            state: crate::types::RunState::Done,
+            pid: Some(12345),
+            os_pid: None,
+            elapsed_ms: Some(5000),
+            gate_passed: Some(true),
+            gate_status: Some("passed".into()),
+            worktree_path: None,
+            cost_tier: Some("free_tier".into()),
+            budget_approved: Some(false),
+            error: None,
+            output: Some("x".repeat(50000)), // 50KB output
+            task_class: Some("test".into()),
+            receipt_id: None,
+            parent_run_id: None,
+            cooked: None,
+            steps: vec![],
+            fanout_group: None,
+            failover_from: None,
+            escalation_from: None,
+            sandbox_tier: None,
+            complexity_tier: None,
+            spec_id: None,
+            tokens_in: Some(100),
+            tokens_out: Some(200),
+            cognitive_mode: Some(crate::types::CognitiveMode::Execute),
+            recall_hits: vec![],
+            patch_proposal_ids: vec![],
+            stall_count: 0,
+            failure_class: None,
+            log_path: None,
+            pgid: None,
+            last_activity_at: None,
+            execution_timeout_s: None,
+            worktree_status: None,
+            host: None,
+            target: None,
+            artifact_files: vec![],
+        };
+        st.store.insert_run(&run).unwrap();
+
+        // Default (compact) snapshot should be under 10KB
+        let resp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "lb_status",
+                    "arguments": { "action": "snapshot" }
+                }
+            }),
+            &st,
+        )
+        .await;
+        let payload: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let snapshot_json = serde_json::to_string(&payload).unwrap();
+        assert!(snapshot_json.len() < 10000, "Compact snapshot should be < 10KB, got {} bytes", snapshot_json.len());
+        
+        // Verify output is omitted in compact mode
+        let sessions = payload["sessions"].as_array().unwrap();
+        assert!(!sessions.is_empty());
+        for session in sessions {
+            assert!(session["output"].is_null() || session["output"].as_str().unwrap_or("").is_empty(), 
+                   "Output should be omitted in compact mode");
+            assert_eq!(session["steps"].as_array().unwrap().len(), 0, "Steps should be empty in compact mode");
+            assert!(session["cooked"].is_null(), "Cooked should be null in compact mode");
+            assert_eq!(session["recall_hits"].as_array().unwrap().len(), 0, "Recall hits should be empty in compact mode");
+        }
+        
+        // Verify heavy fields are empty in compact mode
+        assert_eq!(payload["telemetry"].as_array().unwrap().len(), 0);
+        assert_eq!(payload["specs"].as_array().unwrap().len(), 0);
+        assert_eq!(payload["graphs"].as_array().unwrap().len(), 0);
+        assert_eq!(payload["graph_executions"].as_array().unwrap().len(), 0);
+        assert_eq!(payload["dispatch_events"].as_array().unwrap().len(), 0);
+        assert_eq!(payload["trusted_workspaces"].as_array().unwrap().len(), 0);
+        assert!(payload["hermes"].is_null());
+        assert!(payload["watchdog"].is_null());
+        assert!(payload["sandbox"].is_null());
+        assert!(payload["swarm"].is_null());
+        assert!(payload["gateway"].is_null());
+    }
+
+    #[tokio::test]
+    async fn mcp_lb_status_snapshot_full_on_request() {
+        let st = test_mcp_state();
+        
+        let resp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "lb_status",
+                    "arguments": { "action": "snapshot", "detail": "full" }
+                }
+            }),
+            &st,
+        )
+        .await;
+        let payload: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        
+        // Full snapshot should have all fields populated (not empty)
+        // At minimum, the structure should be complete
+        assert!(payload["overview"].is_object());
+        assert!(payload["workers"].is_array());
+        assert!(payload["sessions"].is_array());
+        assert!(payload["telemetry"].is_array());
+        assert!(payload["specs"].is_array());
+        assert!(payload["graphs"].is_array());
+        assert!(payload["graph_executions"].is_array());
+        assert!(payload["dispatch_events"].is_array());
+        assert!(payload["trusted_workspaces"].is_array());
+        // hermes, watchdog, sandbox, swarm, gateway should be objects (not null)
+        assert!(payload["hermes"].is_object() || payload["hermes"].is_null());
+    }
+
+    #[tokio::test]
+    async fn mcp_lb_status_snapshot_stays_compact_under_load() {
+        let st = test_mcp_state();
+
+        let long_prompt: String = "Investigate flaky sqlite concurrency test in CI with full stack traces, logs, and reproduction steps. ".repeat(8);
+        for i in 0..200 {
+            let run = crate::types::Run {
+                id: format!("load-run-{i}"),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                worker: "pi:nim".into(),
+                caller: Some("test".into()),
+                key_name: Some("NIM_1".into()),
+                model: Some("nemotron".into()),
+                provider: Some("nim".into()),
+                prompt: format!("{long_prompt} run {i}"),
+                gate: None,
+                state: crate::types::RunState::Done,
+                pid: Some(12345 + i as u32),
+                os_pid: None,
+                elapsed_ms: Some(5000),
+                gate_passed: Some(true),
+                gate_status: Some("passed".into()),
+                worktree_path: None,
+                cost_tier: Some("free_tier".into()),
+                budget_approved: Some(false),
+                error: None,
+                output: Some("x".repeat(50000)), // 50KB output per run, must be omitted
+                task_class: Some("test".into()),
+                receipt_id: None,
+                parent_run_id: None,
+                cooked: None,
+                steps: vec![],
+                fanout_group: None,
+                failover_from: None,
+                escalation_from: None,
+                sandbox_tier: None,
+                complexity_tier: None,
+                spec_id: None,
+                tokens_in: Some(100),
+                tokens_out: Some(200),
+                cognitive_mode: Some(crate::types::CognitiveMode::Execute),
+                recall_hits: vec![],
+                patch_proposal_ids: vec![],
+                stall_count: 0,
+                failure_class: None,
+                log_path: None,
+                pgid: None,
+                last_activity_at: None,
+                execution_timeout_s: None,
+                worktree_status: None,
+                host: None,
+                target: None,
+                artifact_files: vec![],
+            };
+            st.store.insert_run(&run).unwrap();
+        }
+
+        let resp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "lb_status",
+                    "arguments": { "action": "snapshot" }
+                }
+            }),
+            &st,
+        )
+        .await;
+        let payload: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let snapshot_json = serde_json::to_string(&payload).unwrap();
+        assert!(
+            snapshot_json.len() < 10000,
+            "Compact snapshot should stay < 10KB under load, got {} bytes",
+            snapshot_json.len()
+        );
+        assert_eq!(payload["overview"]["completed_24h"], 200);
+
+        let sessions = payload["sessions"].as_array().unwrap();
+        assert!(sessions.len() <= 10, "Compact sessions should be capped at 10, got {}", sessions.len());
+        for session in sessions {
+            assert!(
+                session["output"].is_null() || session["output"].as_str().unwrap_or("").is_empty(),
+                "Output should be omitted in compact mode"
+            );
+            assert_eq!(session["steps"].as_array().unwrap().len(), 0, "Steps should be empty in compact mode");
+            assert!(session["cooked"].is_null(), "Cooked should be null in compact mode");
+            assert_eq!(
+                session["recall_hits"].as_array().unwrap().len(),
+                0,
+                "Recall hits should be empty in compact mode"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn recall_filters_chit_chat() {
+        let store = crate::storage::SqliteStore::open_in_memory().unwrap();
+        
+        // Insert a run with chit-chat output
+        store.index_run_fts(
+            "run-chit-chat",
+            "fix bug in login",
+            "debug_fix",
+            "debug_fix",
+            "pi:nim",
+            "",
+            "I'm ready to help with your task",
+        ).unwrap();
+        
+        // Insert a run with useful output
+        store.index_run_fts(
+            "run-useful",
+            "fix bug in login",
+            "debug_fix",
+            "debug_fix",
+            "pi:nim",
+            "",
+            "Fixed login bug by adding proper validation",
+        ).unwrap();
+        
+        // Insert a run with another chit-chat pattern
+        store.index_run_fts(
+            "run-chit-chat-2",
+            "fix bug in login",
+            "debug_fix",
+            "debug_fix",
+            "pi:nim",
+            "",
+            "There's no specific task yet, let me know what you need",
+        ).unwrap();
+
+        let hits = crate::hermes::recall_similar_runs(&store, "fix bug in login", 10);
+        
+        // Should only get the useful run, not the chit-chat ones
+        assert_eq!(hits.len(), 1, "Expected 1 useful hit, got {}: {:?}", hits.len(), hits);
+        assert!(hits[0].contains("run-useful"));
+        assert!(hits[0].contains("Fixed login bug"));
+        assert!(!hits.iter().any(|h| h.contains("ready to help")));
+        assert!(!hits.iter().any(|h| h.contains("no specific task")));
     }
 }
