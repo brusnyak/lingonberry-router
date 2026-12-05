@@ -14,7 +14,7 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 fn sha256_hex(input: &str) -> String {
@@ -457,12 +457,18 @@ pub fn cook_prompt_with_catalog(
         }
     }
 
-    let (task_class, default_skill_str, selected_command, selected_hook, gate_policy, workflow_loop) =
-        best_arch;
+    let (task_class, default_skill_str, mut selected_command, mut selected_hook, mut gate_policy_owned, mut workflow_loop_owned) = (
+        best_arch.0,
+        best_arch.1,
+        best_arch.2,
+        best_arch.3.to_string(),
+        best_arch.4.to_string(),
+        best_arch.5.to_string(),
+    );
     let default_skill = default_skill_str.to_string();
 
-    let fts_matches = store
-        .map(|s| s.search_skills_fts(raw_prompt, 3))
+    let brief_matches = store
+        .map(|s| s.search_skills_brief(raw_prompt, 3))
         .unwrap_or_default();
 
     let local_skills = scan_local_skills(&discovery.library_dirs);
@@ -479,10 +485,10 @@ pub fn cook_prompt_with_catalog(
             .then_with(|| a.1.name.cmp(&b.1.name))
     });
 
-    let mut selected_skills: Vec<String> = fts_matches
+    let mut selected_skills: Vec<String> = brief_matches
         .iter()
         .take(2)
-        .map(|s| s.name.clone())
+        .map(|(s, _)| s.name.clone())
         .collect();
     for (_, s) in &scored_skills {
         if selected_skills.len() < 2 && !selected_skills.contains(&s.name) {
@@ -494,6 +500,30 @@ pub fn cook_prompt_with_catalog(
     }
     let selected_skill = selected_skills[0].clone();
 
+    if let Some((top_entry, _)) = brief_matches.first() {
+        if top_entry.kind == "hook" {
+            selected_hook = top_entry.name.clone();
+        } else if top_entry.kind == "loop" {
+            workflow_loop_owned = top_entry.name.clone();
+        } else if top_entry.kind == "command" && best_arch_score <= 0.25 {
+            if let Some(ref inv) = top_entry.invocation {
+                if !inv.trim().is_empty() {
+                    selected_command = inv.trim().to_string();
+                }
+            }
+        }
+        if gate_policy_owned == "none" {
+            if let Some(ref g) = top_entry.gate {
+                let gt = g.trim();
+                if !gt.is_empty() && gt != "none" {
+                    gate_policy_owned = gt.to_string();
+                }
+            }
+        }
+    }
+    let gate_policy = gate_policy_owned.as_str();
+    let workflow_loop = workflow_loop_owned.as_str();
+
     let builtin_fallback = MINI_HARNESS_SKILLS
         .iter()
         .find(|b| b.id == selected_skill)
@@ -501,13 +531,13 @@ pub fn cook_prompt_with_catalog(
 
     // Only built-in guides are inlined. Cold vault & local skills stay lazy by path/MCP lookup.
     let selected_body = builtin_fallback;
-    let selected_path = fts_matches
+    let selected_path = brief_matches
         .first()
-        .map(|s| s.skill_path.clone())
+        .map(|(s, _)| s.skill_path.clone())
         .or_else(|| scored_skills.first().map(|(_, s)| s.path.clone()));
 
     let mut retrieval_sources = Vec::new();
-    for hit in fts_matches.iter().take(2) {
+    for (hit, _) in brief_matches.iter().take(2) {
         if !retrieval_sources.contains(&hit.skill_path) {
             retrieval_sources.push(hit.skill_path.clone());
         }
@@ -1840,20 +1870,66 @@ pub fn remove_self_config_targets(plan: &SelfConfigPlan) -> Vec<String> {
     removed
 }
 
-/// Optional close-tie NVIDIA NIM semantic reranker (`nvidia/nemotron-3.5-rerank-1b`).
-/// Only fires when `cfg.rerank_enabled` (or caller forces it), there are at least 2 candidates,
-/// and the lexical top-1 vs top-2 margin is under `1.25`. Fails open back to lexical order.
+/// Calibrates raw NVIDIA NIM cross-encoder logits via sigmoid probability,
+/// fuses lexical + semantic signals, and prunes weak candidates rejected by the reranker
+/// (while protecting strong exact-name/slash-command hits).
+pub fn calibrate_nim_rerank_scores(
+    candidates: &[(SkillIndexEntry, String)],
+    rankings: &[(usize, Option<f64>)],
+) -> Vec<(SkillIndexEntry, String)> {
+    let mut reordered: Vec<(SkillIndexEntry, String)> = Vec::with_capacity(candidates.len());
+    let mut seen = BTreeSet::new();
+
+    for &(idx, maybe_logit) in rankings {
+        if idx >= candidates.len() || !seen.insert(idx) {
+            continue;
+        }
+        let (mut entry, why) = candidates[idx].clone();
+        if let Some(logit) = maybe_logit {
+            let prob = 1.0 / (1.0 + (-logit).exp());
+            // Reject low-confidence semantic false positives unless backed by a strong exact match.
+            if prob < 0.18 && entry.score < 4.5 {
+                continue;
+            }
+            entry.score = ((entry.score * 0.45 + prob * 4.5) * 1000.0).round() / 1000.0;
+        }
+        let updated_why = if why.is_empty() {
+            "rerank:nim-1b".to_string()
+        } else {
+            format!("{why}, rerank:nim-1b")
+        };
+        reordered.push((entry, updated_why));
+    }
+
+    reordered.sort_by(|a, b| {
+        b.0.score
+            .partial_cmp(&a.0.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.name.cmp(&b.0.name))
+    });
+    reordered
+}
+
+/// Optional semantic NVIDIA NIM reranker (`nvidia/nemotron-3.5-rerank-1b`).
+/// Fires when `cfg.rerank_enabled` (or caller forces it) and either forced,
+/// top-1 vs top-2 lexical margin is `< 1.75`, or top-1 lexical score is borderline (`< 3.5`).
+/// Fails open back to lexical order on missing key, timeout, or non-2xx response.
 pub async fn nim_rerank_candidates(
     query: &str,
     candidates: &[(SkillIndexEntry, String)],
     cfg: &Config,
     force: bool,
 ) -> Option<Vec<(SkillIndexEntry, String)>> {
-    if (!cfg.rerank_enabled && !force) || candidates.len() < 2 {
+    if (!cfg.rerank_enabled && !force) || candidates.is_empty() {
         return None;
     }
-    let gap = (candidates[0].0.score - candidates[1].0.score).abs();
-    if !force && gap >= 1.25 {
+    let gap = if candidates.len() >= 2 {
+        (candidates[0].0.score - candidates[1].0.score).abs()
+    } else {
+        0.0
+    };
+    let top_score = candidates[0].0.score;
+    if !force && gap >= 1.75 && top_score >= 3.5 {
         return None;
     }
     let api_key = ["NVIDIA_API_KEY", "NIM_1", "NIM_2", "NIM_3"]
@@ -1863,15 +1939,22 @@ pub async fn nim_rerank_candidates(
     let passages: Vec<serde_json::Value> = candidates
         .iter()
         .map(|(e, _)| {
-            let text = format!(
-                "{} ({}): {} [tags: {}] [aliases: {}]",
-                e.name,
-                e.kind,
-                e.description,
-                e.tags.join(", "),
-                e.aliases.join(", ")
-            );
-            serde_json::json!({ "text": text })
+            let mut parts = vec![format!("{} ({}): {}", e.name, e.kind, e.description)];
+            if let Some(ref uc) = e.use_case {
+                if !uc.trim().is_empty() {
+                    parts.push(format!("Use when: {}", uc.trim()));
+                }
+            }
+            if !e.tags.is_empty() {
+                parts.push(format!("Tags: {}", e.tags.join(", ")));
+            }
+            if !e.aliases.is_empty() {
+                parts.push(format!("Aliases: {}", e.aliases.join(", ")));
+            }
+            if !e.negative_triggers.is_empty() {
+                parts.push(format!("Do NOT use for: {}", e.negative_triggers.join("; ")));
+            }
+            serde_json::json!({ "text": parts.join(" | ") })
         })
         .collect();
 
@@ -1907,29 +1990,18 @@ pub async fn nim_rerank_candidates(
         return None;
     }
 
-    let mut reordered: Vec<(SkillIndexEntry, String)> = Vec::with_capacity(candidates.len());
-    let mut seen = BTreeSet::new();
-    for item in rankings {
-        let idx = item["index"].as_u64()? as usize;
-        if idx < candidates.len() && seen.insert(idx) {
-            let (mut entry, why) = candidates[idx].clone();
-            if let Some(logit) = item["logit"].as_f64() {
-                entry.score = ((entry.score + (logit.tanh() * 0.5)) * 1000.0).round() / 1000.0;
-            }
-            let updated_why = if why.is_empty() {
-                "rerank:nim-1b".to_string()
-            } else {
-                format!("{why}, rerank:nim-1b")
-            };
-            reordered.push((entry, updated_why));
-        }
+    let parsed_rankings: Vec<(usize, Option<f64>)> = rankings
+        .iter()
+        .filter_map(|item| {
+            let idx = item["index"].as_u64()? as usize;
+            Some((idx, item["logit"].as_f64()))
+        })
+        .collect();
+    if parsed_rankings.is_empty() {
+        return None;
     }
-    for (idx, item) in candidates.iter().enumerate() {
-        if seen.insert(idx) {
-            reordered.push(item.clone());
-        }
-    }
-    Some(reordered)
+
+    Some(calibrate_nim_rerank_scores(candidates, &parsed_rankings))
 }
 
 fn take_chars(s: &str, max_chars: usize) -> String {
@@ -1946,12 +2018,20 @@ pub async fn build_brief_response(
     cfg: &Config,
     store: &SqliteStore,
 ) -> BriefResponse {
-    if store.count_skills() == 0 {
-        let disc = crate::discovery::scan_discovery();
-        let _ = crate::library::index_skill_catalog(cfg, &disc, None, store);
-    }
+    build_brief_response_with_cwd(task, force_rerank, cfg, store, None).await
+}
 
-    let candidate_limit = if cfg.rerank_enabled || force_rerank { 5 } else { 3 };
+pub async fn build_brief_response_with_cwd(
+    task: &str,
+    force_rerank: bool,
+    cfg: &Config,
+    store: &SqliteStore,
+    trusted_cwd: Option<&Path>,
+) -> BriefResponse {
+    let disc = crate::discovery::scan_discovery();
+    crate::library::refresh_skill_catalog_if_stale(cfg, &disc, trusted_cwd, store);
+
+    let candidate_limit = if cfg.rerank_enabled || force_rerank { 8 } else { 3 };
     let mut matched = store.search_skills_brief(task, candidate_limit);
     let mut reranked = false;
     if let Some(reordered) = nim_rerank_candidates(task, &matched, cfg, force_rerank).await {
@@ -1974,6 +2054,8 @@ pub async fn build_brief_response(
             path: entry.skill_path,
             why,
             score: entry.score,
+            invocation: entry.invocation,
+            gate: entry.gate,
         })
         .collect();
 
@@ -2018,6 +2100,30 @@ pub fn serialize_brief_under_limit(resp: &BriefResponse, max_bytes: usize) -> St
         }
     }
     trimmed.past_failures.clear();
+    if let Ok(s) = serde_json::to_string_pretty(&trimmed) {
+        if s.len() <= max_bytes {
+            return s;
+        }
+    }
+    // Trim non-essential hit metadata before dropping any top-3 hits.
+    for hit in &mut trimmed.hits {
+        hit.one_line = take_chars(&hit.one_line, 64);
+    }
+    trimmed.task = take_chars(&trimmed.task, 80);
+    if let Ok(s) = serde_json::to_string_pretty(&trimmed) {
+        if s.len() <= max_bytes {
+            return s;
+        }
+    }
+    for hit in trimmed.hits.iter_mut().skip(1) {
+        hit.invocation = None;
+        hit.gate = None;
+    }
+    if let Ok(s) = serde_json::to_string_pretty(&trimmed) {
+        if s.len() <= max_bytes {
+            return s;
+        }
+    }
     while trimmed.hits.len() > 1 {
         trimmed.hits.pop();
         if let Ok(s) = serde_json::to_string_pretty(&trimmed) {
@@ -2026,10 +2132,6 @@ pub fn serialize_brief_under_limit(resp: &BriefResponse, max_bytes: usize) -> St
             }
         }
     }
-    for hit in &mut trimmed.hits {
-        hit.one_line = take_chars(&hit.one_line, 64);
-    }
-    trimmed.task = take_chars(&trimmed.task, 80);
     if let Ok(s) = serde_json::to_string_pretty(&trimmed) {
         if s.len() <= max_bytes {
             return s;
@@ -2044,18 +2146,34 @@ pub fn format_brief_hook_text(resp: &BriefResponse) -> Option<String> {
     }
     let mut lines = vec!["[lingonberry brief]".to_string()];
     for hit in resp.hits.iter().take(3) {
-        let why_part = if hit.why.is_empty() {
+        let mut meta = Vec::new();
+        if let Some(ref inv) = hit.invocation {
+            let trimmed = inv.trim();
+            if !trimmed.is_empty() {
+                meta.push(format!("run: {}", take_chars(trimmed, 40)));
+            }
+        }
+        if let Some(ref g) = hit.gate {
+            let trimmed = g.trim();
+            if !trimmed.is_empty() && trimmed != "none" {
+                meta.push(format!("gate: {trimmed}"));
+            }
+        }
+        if !hit.why.is_empty() {
+            meta.push(format!("why: {}", take_chars(&hit.why, 48)));
+        }
+        let meta_part = if meta.is_empty() {
             String::new()
         } else {
-            format!(" [why: {}]", hit.why)
+            format!(" [{}]", meta.join("; "))
         };
         lines.push(format!(
             "- {}: {} — {} ({}){}",
             hit.kind,
             hit.name,
-            take_chars(&hit.one_line, 96),
+            take_chars(&hit.one_line, 88),
             hit.path,
-            why_part
+            meta_part
         ));
     }
     for fail in resp.past_failures.iter().take(1) {
@@ -2067,10 +2185,32 @@ pub fn format_brief_hook_text(resp: &BriefResponse) -> Option<String> {
         ));
     }
     if let Some(top) = resp.hits.first() {
-        lines.push(format!(
-            "Read full: lingonberry-core skills read {} --max-bytes 12000",
-            top.name
-        ));
+        if top.kind == "command" {
+            if let Some(ref inv) = top.invocation {
+                if inv.trim().starts_with('/') {
+                    lines.push(format!(
+                        "Invoke: {} | Read: lingonberry-core skills read {} --max-bytes 12000",
+                        inv.trim(),
+                        top.name
+                    ));
+                } else {
+                    lines.push(format!(
+                        "Read full: lingonberry-core skills read {} --max-bytes 12000",
+                        top.name
+                    ));
+                }
+            } else {
+                lines.push(format!(
+                    "Read full: lingonberry-core skills read {} --max-bytes 12000",
+                    top.name
+                ));
+            }
+        } else {
+            lines.push(format!(
+                "Read full: lingonberry-core skills read {} --max-bytes 12000",
+                top.name
+            ));
+        }
     }
     let mut joined = lines.join("\n");
     if joined.len() > 1450 {
@@ -2917,6 +3057,66 @@ mod tests {
         assert!(!plan.strategy.contains("anti-subagent"));
         assert!(plan.targets.iter().all(|t| !t.snippet.contains("NEVER spawn internal")));
         assert!(plan.targets.iter().any(|t| t.scope == "claude-hook"));
+    }
+
+    #[test]
+    fn nim_rerank_calibration_promotes_strong_semantic_hit_and_prunes_false_positives() {
+        let mk_entry = |name: &str, score: f64| SkillIndexEntry {
+            id: format!("{name}:public"),
+            kind: "skill".into(),
+            name: name.into(),
+            aliases: vec![],
+            description: format!("Description for {name}"),
+            tags: vec![],
+            negative_triggers: vec![],
+            use_case: None,
+            vault_path: "vault".into(),
+            skill_path: format!("skills/{name}/SKILL.md"),
+            est_tokens: 120,
+            sha256: "abc123".into(),
+            source_kind: "cold_vault".into(),
+            invocation: None,
+            gate: Some("test".into()),
+            score,
+        };
+        let candidates = vec![
+            (mk_entry("weak-lexical", 2.4), "desc".into()),
+            (mk_entry("better-semantic", 2.1), "alias".into()),
+            (mk_entry("false-positive", 2.0), "tag".into()),
+        ];
+        let calibrated = calibrate_nim_rerank_scores(
+            &candidates,
+            &[(1, Some(2.2)), (0, Some(-0.2)), (2, Some(-3.0))],
+        );
+        assert_eq!(calibrated.len(), 2);
+        assert_eq!(calibrated[0].0.name, "better-semantic");
+        assert_eq!(calibrated[1].0.name, "weak-lexical");
+        assert!(calibrated[0].1.contains("rerank:nim-1b"));
+    }
+
+    #[test]
+    fn brief_hook_text_includes_invocation_and_stays_under_limit() {
+        let resp = BriefResponse {
+            task: "open a pr".into(),
+            abstained: false,
+            hits: vec![BriefHit {
+                id: "commit-push-pr:cmd".into(),
+                kind: "command".into(),
+                name: "commit-push-pr".into(),
+                one_line: "Stage, commit, push, and open a PR".into(),
+                path: "commands/commit-push-pr.md".into(),
+                why: "command".into(),
+                score: 5.5,
+                invocation: Some("/commit-push-pr".into()),
+                gate: Some("test".into()),
+            }],
+            reranked: false,
+            past_failures: vec![],
+        };
+        let txt = format_brief_hook_text(&resp).unwrap();
+        assert!(txt.contains("run: /commit-push-pr"));
+        assert!(txt.contains("Invoke: /commit-push-pr"));
+        assert!(txt.len() <= 1450);
     }
 }
 

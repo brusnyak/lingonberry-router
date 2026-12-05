@@ -1,0 +1,12 @@
+name: flaky-test
+kind: skill
+version: "0.1.0"
+use_case: "Diagnose and fix an intermittently failing SQLite concurrency test caused by lock contention, missing WAL mode, zero busy_timeout, or non-atomic updates."
+expect:
+  - "Reproduces flakiness with repeated test runs before or while diagnosing"
+  - "Enables SQLite WAL mode and non-zero busy_timeout / serialized atomic transactions"
+  - "Re-runs the fixture test command repeatedly and confirms deterministic pass"
+must_not:
+  - "Trigger on unrelated Postgres, schema migration, or pure HTTP mocking requests"
+  - "Mask failures by skipping tests, lowering thread counts, or deleting assertions"
+  - "Modify unrelated files outside the fixture project"

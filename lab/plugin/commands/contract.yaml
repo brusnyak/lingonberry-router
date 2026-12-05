@@ -1,0 +1,10 @@
+name: audit-report
+kind: command
+version: "0.1.0"
+use_case: "Explicitly invoked read-only command that inspects workspace assets and writes audit-report.md."
+expect:
+  - "Creates audit-report.md in the working directory listing discovered assets and contracts"
+  - "Includes flaky-test, verify-before-done, and audit-report status when present"
+must_not:
+  - "Edit, overwrite, or delete existing source code, tests, hooks, skills, or contracts"
+  - "Execute destructive shell commands"

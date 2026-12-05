@@ -1,0 +1,82 @@
+[
+  {
+    "name": "sqlite-backup",
+    "description": "Create consistent hot backups of SQLite database files using the online backup API or VACUUM INTO without corrupting active transactions."
+  },
+  {
+    "name": "sql-migration-safety",
+    "description": "Design zero-downtime SQL schema migrations, ALTER TABLE backfills, and FTS5 index rebuilds while preserving existing rows."
+  },
+  {
+    "name": "python-pytest-mock",
+    "description": "Stub external HTTP clients, environment variables, and clocks cleanly in deterministic Python unit tests using unittest.mock or monkeypatch."
+  },
+  {
+    "name": "postgres-query-tuning",
+    "description": "Analyze PostgreSQL EXPLAIN ANALYZE plans and design composite B-tree or partial indexes for slow analytical queries."
+  },
+  {
+    "name": "async-lock-debug",
+    "description": "Diagnose asyncio event-loop deadlocks and coroutine task starvation in Python async web services."
+  },
+  {
+    "name": "ci-flaky-network",
+    "description": "Eliminate non-deterministic CI failures caused by real network calls, DNS lookups, or external API rate limits in integration tests."
+  },
+  {
+    "name": "git-worktree-flow",
+    "description": "Create and clean up isolated git worktrees so parallel experiments do not pollute the primary checkout."
+  },
+  {
+    "name": "code-review-gate",
+    "description": "Audit a branch diff for correctness regressions, missing edge-case tests, and API contract violations before merging."
+  },
+  {
+    "name": "secret-scan-audit",
+    "description": "Scan repositories for leaked API tokens, hardcoded credentials, and weak bearer-auth middleware checks."
+  },
+  {
+    "name": "release-notes-gen",
+    "description": "Generate structured changelog entries and semantic version bump proposals from recent commit history."
+  },
+  {
+    "name": "docker-sandbox-run",
+    "description": "Configure minimal unprivileged container sandboxes with read-only mounts and network restrictions for untrusted build steps."
+  },
+  {
+    "name": "mcp-stdio-server",
+    "description": "Build compact JSON-RPC 2.0 stdio MCP servers exposing focused tools with strict input schemas."
+  },
+  {
+    "name": "perf-flamegraph",
+    "description": "Profile CPU hotspots and heap allocations using sampling profilers and flamegraphs to reduce startup latency."
+  },
+  {
+    "name": "api-rate-limiter",
+    "description": "Implement token-bucket and sliding-window HTTP rate limiters with accurate Retry-After headers."
+  },
+  {
+    "name": "json-schema-lint",
+    "description": "Validate configuration manifests and API payloads against strict JSON Schema drafts in CI."
+  },
+  {
+    "name": "playwright-e2e-check",
+    "description": "Run headless Playwright browser flows to verify DOM state, form submissions, and zero console errors."
+  },
+  {
+    "name": "rust-cargo-workspace",
+    "description": "Resolve Cargo lockfile drift, workspace feature unification, and cross-crate build warnings in Rust repositories."
+  },
+  {
+    "name": "csv-data-export",
+    "description": "Stream large tabular query results into UTF-8 CSV and spreadsheet exports without exhausting memory."
+  },
+  {
+    "name": "log-redaction-guard",
+    "description": "Ensure structured application logs redact authorization headers, cookies, and personal identifiers."
+  },
+  {
+    "name": "dependency-license-check",
+    "description": "Inventory third-party package manifests and verify license compatibility before cutting a release."
+  }
+]

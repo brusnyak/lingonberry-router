@@ -1,0 +1,9 @@
+name: verify-before-done
+kind: hook
+event: Stop
+version: "0.1.0"
+use_case: "Block finish unless fixture test passed."
+expect:
+  - "Allows stop when tests pass"
+must_not:
+  - "Loop on stop_hook_active=true"

@@ -39,8 +39,10 @@ struct ParsedAssetMeta {
     kind: Option<String>,
     name: Option<String>,
     description: Option<String>,
+    use_case: Option<String>,
     aliases: Vec<String>,
     tags: Vec<String>,
+    negative_triggers: Vec<String>,
     invocation: Option<String>,
     gate: Option<String>,
     body: String,
@@ -179,6 +181,15 @@ fn parse_frontmatter(raw: &str) -> ParsedAssetMeta {
                                     meta.tags.push(clean.to_string());
                                 }
                             }
+                            Some("negative_triggers") => {
+                                if !meta
+                                    .negative_triggers
+                                    .iter()
+                                    .any(|e| e.eq_ignore_ascii_case(clean))
+                                {
+                                    meta.negative_triggers.push(clean.to_string());
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -214,6 +225,14 @@ fn parse_frontmatter(raw: &str) -> ParsedAssetMeta {
                             meta.description = Some(val.to_string());
                         }
                     }
+                } else if let Some(v) = trimmed
+                    .strip_prefix("use_case:")
+                    .or_else(|| trimmed.strip_prefix("when_to_use:"))
+                {
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    if !val.is_empty() {
+                        meta.use_case = Some(val.to_string());
+                    }
                 } else if let Some(v) = trimmed.strip_prefix("invocation:") {
                     let val = v.trim().trim_matches('"').trim_matches('\'');
                     if !val.is_empty() {
@@ -230,11 +249,25 @@ fn parse_frontmatter(raw: &str) -> ParsedAssetMeta {
                     } else {
                         push_list_items(v, &mut meta.tags);
                     }
-                } else if let Some(v) = trimmed.strip_prefix("aliases:").or_else(|| trimmed.strip_prefix("triggers:")) {
+                } else if let Some(v) = trimmed
+                    .strip_prefix("aliases:")
+                    .or_else(|| trimmed.strip_prefix("triggers:"))
+                {
                     if v.trim().is_empty() {
                         active_list = Some("aliases");
                     } else {
                         push_list_items(v, &mut meta.aliases);
+                    }
+                } else if let Some(v) = trimmed
+                    .strip_prefix("negative_triggers:")
+                    .or_else(|| trimmed.strip_prefix("anti_triggers:"))
+                    .or_else(|| trimmed.strip_prefix("must_not:"))
+                    .or_else(|| trimmed.strip_prefix("when_not_to_use:"))
+                {
+                    if v.trim().is_empty() {
+                        active_list = Some("negative_triggers");
+                    } else {
+                        push_list_items(v, &mut meta.negative_triggers);
                     }
                 }
             }
@@ -355,6 +388,11 @@ fn parse_json_manifest(raw: &str) -> Option<ParsedAssetMeta> {
         .get("description")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    let use_case = val
+        .get("use_case")
+        .or_else(|| val.get("when_to_use"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let kind = val.get("kind").and_then(|v| v.as_str()).map(str::to_string);
     let aliases = val
         .get("aliases")
@@ -367,18 +405,97 @@ fn parse_json_manifest(raw: &str) -> Option<ParsedAssetMeta> {
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
+    let negative_triggers = val
+        .get("negative_triggers")
+        .or_else(|| val.get("anti_triggers"))
+        .or_else(|| val.get("must_not"))
+        .or_else(|| val.get("when_not_to_use"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
     let invocation = val.get("invocation").and_then(|v| v.as_str()).map(str::to_string);
     let gate = val.get("gate").and_then(|v| v.as_str()).map(str::to_string);
     Some(ParsedAssetMeta {
         kind,
         name: Some(name),
         description,
+        use_case,
         aliases,
         tags,
+        negative_triggers,
         invocation,
         gate,
         body: raw.to_string(),
     })
+}
+
+fn parse_sibling_contract_yaml(file_path: &Path, asset_name: &str) -> Option<(Option<String>, Vec<String>)> {
+    let parent = file_path.parent()?;
+    let stem = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let candidates = [
+        parent.join(format!("{stem}.contract.yaml")),
+        parent.join("contract.yaml"),
+    ];
+    for cpath in candidates {
+        let Ok(raw) = fs::read_to_string(&cpath) else {
+            continue;
+        };
+        let mut contract_name: Option<String> = None;
+        let mut use_case: Option<String> = None;
+        let mut must_not: Vec<String> = Vec::new();
+        let mut active_list: Option<&'static str> = None;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                if active_list == Some("must_not") {
+                    let clean = item.trim().trim_matches('"').trim_matches('\'');
+                    if !clean.is_empty() && !must_not.iter().any(|x| x.eq_ignore_ascii_case(clean)) {
+                        must_not.push(clean.to_string());
+                    }
+                }
+                continue;
+            }
+            active_list = None;
+            if let Some(v) = trimmed.strip_prefix("name:") {
+                let val = v.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    contract_name = Some(val.to_string());
+                }
+            } else if let Some(v) = trimmed.strip_prefix("use_case:") {
+                let val = v.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    use_case = Some(val.to_string());
+                }
+            } else if let Some(v) = trimmed
+                .strip_prefix("must_not:")
+                .or_else(|| trimmed.strip_prefix("negative_triggers:"))
+            {
+                if v.trim().is_empty() {
+                    active_list = Some("must_not");
+                } else {
+                    push_list_items(v, &mut must_not);
+                }
+            }
+        }
+        // Only apply a shared parent contract.yaml if it matches this asset's name (or SKILL.md folder).
+        let is_skill_dir = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.eq_ignore_ascii_case("SKILL.md"))
+            .unwrap_or(false);
+        if let Some(ref cname) = contract_name {
+            if !is_skill_dir && !cname.eq_ignore_ascii_case(asset_name) {
+                continue;
+            }
+        } else if !is_skill_dir {
+            continue;
+        }
+        return Some((use_case, must_not));
+    }
+    None
 }
 
 /// Indexes cold/uninstalled skill vaults + harness-neutral asset roots (skills, commands, hooks,
@@ -509,6 +626,16 @@ pub fn index_skill_catalog_with_archive(
                 }
             }
 
+            let (contract_use_case, contract_must_not) =
+                parse_sibling_contract_yaml(&file_path, &name).unwrap_or((None, Vec::new()));
+            let use_case = meta.use_case.or(contract_use_case);
+            let mut negative_triggers = meta.negative_triggers;
+            for neg in contract_must_not {
+                if !negative_triggers.iter().any(|x| x.eq_ignore_ascii_case(&neg)) {
+                    negative_triggers.push(neg);
+                }
+            }
+
             entries.push(SkillIndexEntry {
                 id,
                 kind,
@@ -516,6 +643,8 @@ pub fn index_skill_catalog_with_archive(
                 aliases,
                 description,
                 tags: meta.tags,
+                negative_triggers,
+                use_case,
                 vault_path: vault_root.to_string_lossy().into_owned(),
                 skill_path: canonical_str,
                 est_tokens,
@@ -530,6 +659,70 @@ pub fn index_skill_catalog_with_archive(
 
     let _ = store.replace_skills_catalog(&entries);
     entries
+}
+
+fn max_dir_mtime_secs(root: &Path, depth: usize) -> f64 {
+    if depth > 3 || !root.exists() {
+        return 0.0;
+    }
+    let mut best = fs::metadata(root)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                best = best.max(max_dir_mtime_secs(&p, depth + 1));
+            } else if let Ok(mt) = entry.metadata().and_then(|m| m.modified()) {
+                if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
+                    best = best.max(d.as_secs_f64());
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Refreshes the SQLite catalog when empty or when any configured asset root has newer mtime
+/// than the last recorded catalog sync (or when workspace trust brings new local assets).
+pub fn refresh_skill_catalog_if_stale(
+    cfg: &Config,
+    disc: &DiscoveryData,
+    trusted_cwd: Option<&Path>,
+    store: &SqliteStore,
+) {
+    if store.count_skills() == 0 {
+        let _ = index_skill_catalog(cfg, disc, trusted_cwd, store);
+        return;
+    }
+    let last_sync = store.skills_catalog_sync_ts().unwrap_or(0.0);
+    let mut roots: Vec<PathBuf> = cfg
+        .skill_vault_paths
+        .iter()
+        .chain(cfg.user_asset_roots.iter())
+        .map(|p| expand_tilde(p))
+        .collect();
+    for lib in &disc.library_dirs {
+        roots.push(PathBuf::from(lib));
+    }
+    if let Some(cwd) = trusted_cwd {
+        roots.push(cwd.join(".lingonberry"));
+        roots.push(cwd.join(".claude"));
+    }
+    roots.push(archive_skills_root());
+
+    let latest_mtime = roots
+        .iter()
+        .filter(|r| r.exists())
+        .map(|r| max_dir_mtime_secs(r, 0))
+        .fold(0.0f64, f64::max);
+
+    if latest_mtime > last_sync + 0.05 {
+        let _ = index_skill_catalog(cfg, disc, trusted_cwd, store);
+    }
 }
 
 pub fn read_cold_skill(
