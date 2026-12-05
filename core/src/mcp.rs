@@ -799,7 +799,7 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                     if detail == "full" {
                         serde_json::to_value(state.build_snapshot()).unwrap_or_default()
                     } else {
-                        serde_json::to_value(state.build_compact_snapshot()).unwrap_or_default()
+                        compact_jobs(serde_json::to_value(state.build_compact_snapshot()).unwrap_or_default())
                     }
                 },
             }
@@ -888,6 +888,29 @@ pub async fn proxy_mcp_stdio_to_daemon(cfg: &Config) -> anyhow::Result<()> {
         stdout.flush().await?;
     }
     Ok(())
+}
+
+/// Job rows carry whole prompts and log tails; the compact view keeps only what flags a problem.
+fn compact_jobs(mut snapshot: Value) -> Value {
+    if let Some(jobs) = snapshot.get_mut("jobs").and_then(Value::as_array_mut) {
+        for job in jobs.iter_mut() {
+            let Some(fields) = job.as_object_mut() else { continue };
+            fields.retain(|k, v| matches!(k.as_str(), "name" | "health" | "paused" | "last_error" | "running_pid") && !v.is_null());
+            if let Some(Value::String(e)) = fields.get_mut("last_error") {
+                *e = e.chars().take(80).collect();
+            }
+        }
+    }
+    snapshot
+}
+
+#[cfg(test)]
+mod compact_jobs_tests {
+    #[test]
+    fn drops_prompts_and_logs() {
+        let out = super::compact_jobs(serde_json::json!({"jobs":[{"name":"a","prompt":"x".repeat(5000),"log_tail":"y","last_error":"e".repeat(500)}]}));
+        assert!(out.to_string().len() < 200);
+    }
 }
 
 #[cfg(test)]
