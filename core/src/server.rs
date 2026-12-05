@@ -2660,8 +2660,8 @@ fn classify_api_failure(err: &str) -> String {
 /// Apply lean context flags across ALL `pi` providers so `~/.claude/skills` with broken YAML
 /// frontmatter never crash `pi` and starter context stays under budget.
 fn lean_pi_args(_provider: &str, read_only: bool) -> Vec<String> {
-    let tools = if read_only { "read,grep" } else { "read,grep,edit,write,bash" };
-    ["--no-skills", "--no-mcp", "--no-context-files", "--no-prompt-templates", "--tools", tools]
+    let tools = if read_only { "read,grep,find,ls" } else { "read,grep,find,ls,edit,write,bash" };
+    ["--no-skills", "--no-mcp", "--no-prompt-templates", "--thinking", "high", "--tools", tools]
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -5956,6 +5956,16 @@ async fn post_v1_chat_completions(
         .get(&provider)
         .map(|s| KeyCostTier::from_str(s))
         .unwrap_or_else(|| infer_cost_tier(&provider, None));
+    // OpenRouter is decided per model: only ":free" ids skip the paid gate.
+    let tier = if provider == "openrouter" {
+        if stripped_model.as_deref().unwrap_or(&requested_model).ends_with(":free") {
+            KeyCostTier::FreeTier
+        } else {
+            KeyCostTier::MeteredPaid
+        }
+    } else {
+        tier
+    };
     if cfg.paid_keys_require_approval && !allow_paid_header && tier == KeyCostTier::MeteredPaid {
         return (
             StatusCode::PAYMENT_REQUIRED,
@@ -7083,7 +7093,8 @@ mod tests {
         );
         assert!(pi_nim.contains(&"--no-skills".to_string()));
         assert!(pi_nim.contains(&"--no-mcp".to_string()));
-        assert!(pi_nim.contains(&"--no-context-files".to_string()));
+        assert!(!pi_nim.contains(&"--no-context-files".to_string()));
+        assert!(pi_nim.windows(2).any(|w| w == ["--thinking", "high"]));
 
         let codex_args = build_worker_cli_args(
             "codex",
