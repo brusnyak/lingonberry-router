@@ -147,6 +147,10 @@ pub struct Config {
     /// Reranker model id (defaults to nvidia/nemotron-3.5-rerank-1b).
     #[serde(default = "default_rerank_model")]
     pub rerank_model: String,
+    /// Inject earlier run outputs ("recall") into new worker prompts. Off by default: those
+    /// outputs may be private and the prompt goes to an external provider.
+    #[serde(default)]
+    pub recall_injection: bool,
 }
 
 fn default_hygiene_retention_days() -> u64 {
@@ -219,6 +223,7 @@ impl Default for Config {
             skill_aliases: BTreeMap::new(),
             rerank_enabled: false,
             rerank_model: default_rerank_model(),
+            recall_injection: false,
         }
     }
 }
@@ -413,6 +418,7 @@ mod tests {
         let cfg = Config::default();
         assert!(validate_config(&cfg).is_ok());
         assert_eq!(cfg.port, 8799);
+        assert!(!cfg.recall_injection);
         assert_eq!(cfg.max_inflight_per_key, 3);
         assert_eq!(cfg.execution, ExecutionMode::Live);
         assert!(cfg.paid_keys_require_approval);

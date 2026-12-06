@@ -849,7 +849,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         opts.spec_id.is_some(),
         &complexity_tier,
     );
-    let recall_hits = if packet_mode { Vec::new() } else {
+    let recall_hits = if packet_mode || !cfg.recall_injection { Vec::new() } else {
         recall_similar_runs(&state.store, &opts.prompt, 3)
     };
     let sandbox_health = probe_sandbox_health();
