@@ -18,7 +18,7 @@ import {
   type RouterRuntimeState,
 } from '../lib/routerClient';
 import type { CheckReport } from '../../types';
-import { MacDmgInstallerCard } from './MacDmgInstallerCard';
+import { MacDmgInstallerCard, DMG_DOWNLOAD_URL } from './MacDmgInstallerCard';
 import { MenuBarGiga } from './MenuBarGiga';
 import idleMockupImg from '../../assets/images/menubar_idle_preview_1795822249074.jpg';
 import activeMockupImg from '../../assets/images/menubar_active_preview_1795822249329.jpg';
@@ -33,7 +33,6 @@ interface WebsiteLandingProps {
   onShowToast: (msg: string) => void;
   onOpenTelemetryModal: () => void;
   onOpenArchModal: () => void;
-  onOpenDownloadModal: () => void;
   onNavigateTab: (tab: 'overview' | 'setup' | 'menubar' | 'swarm' | 'specs' | 'docs') => void;
   onRefresh: () => Promise<void> | void;
   onRoute: (params: { prompt: string; caller: string; worktree: boolean }) => Promise<void> | void;
@@ -65,12 +64,6 @@ interface WebsiteLandingProps {
 
 const QUICK_CHECK_CMD = 'lingonberry check . "fix auth middleware"';
 
-const STEP1_SAFE_BUILD =
-  'cd core && cargo test --locked && cargo build --release --locked && cd ../ui/macos-swift && swift test && swift build -c release && cd .. && ./scripts/build_mac_app.sh --dmg && bash evals/run_promptfoo.sh';
-
-const STEP2_CLEAN_WIPE =
-  'pkill -f lingonberry-core || true; pkill -f lingonberry-tray || true; lingonberry-core self-config --remove 2>/dev/null || true; rm -rf ~/.lingonberry ~/.cargo/bin/lingonberry-core /usr/local/bin/lingonberry-core /usr/local/bin/lingonberry "/Applications/Lingonberry Router.app"; open dist/Lingonberry-Router.dmg';
-
 function buildHandoffArtifacts(agent: TargetAgent, preset: HandoffPreset) {
   const agentFlag =
     agent === 'Claude Code'
@@ -91,11 +84,11 @@ function buildHandoffArtifacts(agent: TargetAgent, preset: HandoffPreset) {
   }
 
   if (preset === 'bootstrap') {
-    const command = 'bash "/Volumes/Lingonberry Router/Lingonberry Router.app/Contents/Resources/install_app.sh"';
+    const command = 'Download the DMG, copy Lingonberry Router.app to Applications, then open it.';
     const prompt = `Install or update Lingonberry Router on this Mac for ${agentFlag}:
-1. Download a CI-passing release DMG and verify its SHA256 checksum. Mount it and run \`${command}\`.
-2. Preserve ~/.lingonberry and Keychain. The installer replaces the app and CLI together, then verifies daemon health. Restart agent MCP sessions.
-3. Run \`lingonberry check . "<task>"\` to review the context audit; ask before archiving any skills.`;
+1. Download the release DMG from GitHub Releases. Open it, drag Lingonberry Router.app into Applications, then open the app. No terminal setup is needed.
+2. For an update, quit the existing app first and choose Replace in Finder. Preserve ~/.lingonberry and Keychain; back up data and the previous app because Finder replacement has no automatic rollback.
+3. Follow any macOS Privacy & Security approval prompt. Configure optional agent integration in the app; do not claim readiness until the app reports it.`;
     return { command, prompt };
   }
 
@@ -169,7 +162,6 @@ export const WebsiteLanding: React.FC<WebsiteLandingProps> = ({
   onShowToast,
   onOpenTelemetryModal,
   onOpenArchModal,
-  onOpenDownloadModal,
   onNavigateTab,
   onRefresh,
   onRoute,
@@ -221,7 +213,9 @@ export const WebsiteLanding: React.FC<WebsiteLandingProps> = ({
     try {
       await navigator.clipboard.writeText(text);
     } catch {
-      // Clipboard fallback still surfaces confirmation toast.
+      setCopiedId(null);
+      onShowToast('Copy failed. Select and copy the text manually.');
+      return;
     }
     setCopiedId(key);
     onShowToast(label);
@@ -358,14 +352,13 @@ export const WebsiteLanding: React.FC<WebsiteLandingProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
-              <button
-                type="button"
-                onClick={onOpenDownloadModal}
+              <a
+                href={DMG_DOWNLOAD_URL}
                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 font-semibold text-[13px] transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-4 h-4" />
                 <span>Install macOS .dmg</span>
-              </button>
+              </a>
 
               <a
                 href="#agent-handoff"
@@ -800,7 +793,7 @@ export const WebsiteLanding: React.FC<WebsiteLandingProps> = ({
         </div>
       </section>
 
-      {/* 3. STYLED MACOS DMG INSTALLER & SAFE CLEAN-SLATE REPLACEMENT */}
+      {/* 3. MACOS DMG INSTALLATION */}
       <section className="space-y-5" id="install-dmg">
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div className="space-y-1">
@@ -812,48 +805,12 @@ export const WebsiteLanding: React.FC<WebsiteLandingProps> = ({
             </h2>
           </div>
           <span className="text-xs font-mono text-zinc-500 dark:text-zinc-400">
-            Zero PATH exports · Ad-hoc signed + --no-quarantine · Auto-inits ~/.lingonberry
+            Download · Copy to Applications · Open the app
           </span>
         </div>
 
         <MacDmgInstallerCard onShowToast={onShowToast} />
 
-        {/* Safe 2-Step Clean-Slate Upgrade Order */}
-        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] p-5 grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="space-y-2">
-            <div className="text-xs font-semibold text-zinc-950 dark:text-white">
-              Step 1 · Build &amp; test new .dmg first (non-destructive)
-            </div>
-            <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 font-mono text-[11px]">
-              <code className="text-zinc-700 dark:text-zinc-300 truncate">{STEP1_SAFE_BUILD}</code>
-              <button
-                type="button"
-                onClick={() => void copyText('step1', STEP1_SAFE_BUILD, 'Step 1 build command copied')}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 shrink-0"
-              >
-                {copiedId === 'step1' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                <span>Copy</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="space-y-2">
-            <div className="text-xs font-semibold text-zinc-950 dark:text-white">
-              Step 2 · Green-light wipe old local ~/.lingonberry &amp; open .dmg
-            </div>
-            <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 font-mono text-[11px]">
-              <code className="text-zinc-700 dark:text-zinc-300 truncate">{STEP2_CLEAN_WIPE}</code>
-              <button
-                type="button"
-                onClick={() => void copyText('step2', STEP2_CLEAN_WIPE, 'Step 2 clean wipe copied')}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 shrink-0"
-              >
-                {copiedId === 'step2' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                <span>Copy</span>
-              </button>
-            </div>
-          </div>
-        </div>
       </section>
 
       {/* 4. NATIVE SWIFTUI MENU BAR PREVIEW */}

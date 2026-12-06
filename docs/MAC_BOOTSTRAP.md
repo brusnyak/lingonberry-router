@@ -8,7 +8,25 @@ or Keychain. Do not remove `~/.lingonberry` or agent MCP configuration to upgrad
 Use a commit with passing CI. Release publication checks main CI for the exact
 commit; CI tests the installer transaction and builds the app and DMG.
 
-## 2. Install or replace
+## 2. Install or replace from a downloaded DMG
+
+Download the DMG for your architecture from the website or GitHub Releases,
+open it, drag Lingonberry Router.app into Applications, then open the app there.
+No shell setup or developer tools are part of this normal journey. Ad-hoc signing
+is not notarization; macOS may require approval in Privacy & Security.
+
+For an update, quit the app first and choose Replace in Finder. Preserve the
+existing `~/.lingonberry` and Keychain entries. Back up data and the previous app:
+Finder replacement does not provide automatic rollback. Restart existing agent
+MCP sessions after the update. A previous independently running daemon may need
+to be closed before the new app can start; do not terminate an unknown listener.
+
+UNVERIFIED acceptance: clean-account installation from the exact downloaded DMG,
+first-launch readiness without shell setup, settings/history/credential retention,
+and a failed-update recovery that restores a usable prior version. Script tests
+alone do not satisfy these checks.
+
+## Optional developer transactional installer
 
 From source, run `./scripts/install_mac.sh`. It tests Rust and Swift, builds a
 matching bundle, then installs it. From a release, verify the downloaded DMG's

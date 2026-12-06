@@ -196,7 +196,7 @@ enum Commands {
         /// Enforce read-only / non-mutating intent
         #[arg(long)]
         read_only: bool,
-        /// Attach UTF-8 reference data (repeatable; max 8 files / 64 KiB encoded total). Requires enforced sandbox.
+        /// Data-only API packet: canonical UTF-8 files (max 8 / 64 KiB encoded); requires explicit worker/model. No CLI, tools, recall, hooks, gate or retry.
         #[arg(long = "reference-file", requires = "read_only")]
         reference_files: Vec<PathBuf>,
         /// Optional approved Kiro Spec ID locking overnight / scoped execution
@@ -285,6 +285,7 @@ enum Commands {
     Brief {
         #[arg(default_value = "")]
         task: String,
+        /// Approve sending this task and matched asset metadata to NVIDIA NIM (local-only by default)
         #[arg(long)]
         rerank: bool,
         #[arg(long)]

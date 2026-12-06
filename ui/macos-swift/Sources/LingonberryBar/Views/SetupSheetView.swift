@@ -980,7 +980,8 @@ struct SetupPanelView: View {
                     TextField("Test compact brief (<1.5 KB) for a task…", text: $briefTaskInput)
                         .textFieldStyle(.roundedBorder)
                         .font(mono(10))
-                    Toggle("NIM rerank", isOn: $briefUseRerank)
+                    Toggle("Send task + matches to NIM", isOn: $briefUseRerank)
+                        .help("Approves sending this task and matched asset metadata to NVIDIA NIM. Leave off for local-only selection.")
                         .toggleStyle(.checkbox)
                         .font(mono(9.5))
                     Button("Test Brief") {

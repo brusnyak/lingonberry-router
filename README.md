@@ -5,7 +5,7 @@
 **A lightweight, standalone macOS pre-flight context auditor, `< 1.5 KB` skill selector, and reasoning router for coding agents.**  
 Run `lingonberry check .` before starting a task to spot bloated always-loaded prompt files, detect stale or duplicate skills, archive unused skills reversibly to a cold FTS5 vault, and deliver `< 1.5 KB` task briefs from a native SwiftUI menu bar app.
 
-[Install (macOS)](#install-macos) · [Pre-Flight Check (`lingonberry check`)](#pre-flight-check) · [Lean Selection](#lean-context--reliable-selection) · [Workers & Reranker](#workers--reranker) · [CLI & HTTP API](#cli--http-api) · [Evals](#evals)
+[Website](https://lingonberry-router.vercel.app) · [Install (macOS)](#install-macos) · [Pre-Flight Check (`lingonberry check`)](#pre-flight-check) · [Lean Selection](#lean-context--reliable-selection) · [Workers & Reranker](#workers--reranker) · [CLI & HTTP API](#cli--http-api) · [Evals](#evals)
 
 ![Rust](https://img.shields.io/badge/core-Rust-orange)
 ![macOS](https://img.shields.io/badge/UI-SwiftUI%20MenuBar-blue)
@@ -30,42 +30,29 @@ Run `lingonberry check .` before starting a task to spot bloated always-loaded p
 
 ## Install (macOS)
 
-Lingonberry Router is distributed cleanly as an ad-hoc signed standalone macOS app (no Apple Developer ID required).
+Website and download: **<https://lingonberry-router.vercel.app>**
 
-### One command (install or upgrade)
+Download the macOS app from the website or [GitHub Releases](https://github.com/brusnyak/lingonberry-router/releases/latest).
+
+1. Download and open `Lingonberry-Router.dmg` for your Mac's architecture.
+2. Drag `Lingonberry Router.app` into **Applications**.
+3. Open the app from **Applications**. The app starts its bundled core; terminal setup and developer tools are not required.
+
+The app is ad-hoc signed, not notarized. macOS may require approval in **System Settings → Privacy & Security**. The website preview is a demonstration; it cannot install the app or verify your local state. Release checksums are available alongside the DMG.
+
+### Update the app
+
+Quit Lingonberry Router, open the new DMG, drag the app into Applications and choose **Replace**, then open it again. Keep `~/.lingonberry` and Keychain entries. Back up your data and the previous app before updating: Finder replacement does not provide automatic rollback. Restart existing agent MCP sessions after updating.
+
+### Optional developer CLI installer
+
+For developers who need CLI links or existing agent wiring, the release also includes a shell installer. This is separate from the app-only installation above:
 
 ```sh
 curl -fsSL https://github.com/brusnyak/lingonberry-router/releases/latest/download/get.sh | bash -s -- --wire
 ```
 
-It verifies the DMG checksum and bundle signature, installs the app, and with
-`--wire` adds the MCP tools and brief hook to Claude, Codex and OpenCode
-(undo with `lingonberry-core self-config --remove`). Leave out `--wire` to skip that.
-
-### Install or update from a verified DMG
-
-Download `Lingonberry-Router.dmg` and `SHA256SUMS.txt` from
-[GitHub Releases](https://github.com/brusnyak/lingonberry-router/releases/latest).
-Verify the checksum before opening the image:
-
-```sh
-shasum -a 256 -c SHA256SUMS.txt
-open Lingonberry-Router.dmg
-bash "/Volumes/Lingonberry Router/Lingonberry Router.app/Contents/Resources/install_app.sh"
-```
-
-Use the same command for the next version. No uninstall or state reset is needed.
-The bundled installer validates the signature, stops the identified old daemon,
-replaces the app, and migrates legacy CLI executables to stable links into the
-bundle. Existing agent configurations using `~/.cargo/bin/lingonberry-core` keep
-working. Restart existing MCP sessions to load the updated tools.
-
-Previous executables are retained under
-`~/Library/Application Support/Lingonberry Router/backups/`. A failed replacement
-restores them. `~/.lingonberry` and Keychain are preserved. The app records its
-source revision and CPU architecture in `Contents/Resources/build-info.json`.
-Ad-hoc signing is not notarization; approve a downloaded app in macOS Privacy &
-Security if requested. The DMG targets the architecture recorded in its metadata.
+This path verifies the DMG checksum and bundle signature, installs the app, and with `--wire` adds MCP tools and a brief hook to supported clients. Leave out `--wire` to skip wiring. The script keeps executable backups and attempts rollback on replacement failure; those safeguards apply to this installer, not a Finder copy. It preserves `~/.lingonberry` and Keychain.
 
 ### Build and update from source
 
@@ -134,7 +121,7 @@ To minimize initial session context before testing locally on your Mac:
 1. **Unified Asset Index (`~/.lingonberry/router.db`)**: Indexes skills, commands, hooks, loops, subagents, and cold-archived entries (`kind`, `aliases`, `invocation`, `gate`) across `~/.lingonberry/harness/skills`, `~/.lingonberry/archive/skills`, `~/.agent-skills`, and tool-specific directories.
 2. **Ultra-Compact Brief (`< 1.5 KB`)**: `lingonberry brief "<task>"` (HTTP `GET /api/brief`, MCP `lb_brief`) returns at most 3 high-confidence matches plus up to 2 concise post-mortem failure hints—never dumping full `SKILL.md` bodies upfront.
 3. **Abstention Floor**: Casual greetings, math, or off-topic chat fall below the relevance floor and return zero hits (`hits: []`), keeping trivial turns fast and noise-free.
-4. **Optional Close-Tie Reranker**: Pass `--rerank` (or toggle in **Setup → Vaults**) when a NIM key is configured to call `nvidia/nemotron-3.5-rerank-1b` (`<= 800 ms` timeout) exclusively on close-scoring candidates.
+4. **Optional Outbound Reranker**: Selection is local-only by default, including existing configurations with `rerank_enabled=true`. Pass `--rerank` (MCP/HTTP: `rerank=true`) only after approving this task and candidate metadata for NVIDIA NIM. The explicit request sends them to `nvidia/nemotron-3.5-rerank-1b` with a 2-second timeout; failures retain lexical order. The legacy Setup toggle alone does not authorize outbound calls.
 
 ---
 

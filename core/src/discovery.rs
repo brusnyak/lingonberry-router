@@ -808,13 +808,10 @@ pub fn provider_supports_model(provider: &str, model: &str, discovery: &Discover
 }
 
 /// Custom router homes own their pi config; the default home keeps pi's usual location.
-pub fn pi_agent_dir(home: &Path) -> PathBuf {
-    let router_home = crate::config::lingonberry_home();
-    if router_home == home.join(".lingonberry") {
-        home.join(".pi/agent")
-    } else {
-        router_home.join("pi/agent")
-    }
+pub fn pi_agent_dir(_home: &Path) -> PathBuf {
+    // Router workers must never share writable auth/models with standalone Pi,
+    // including the default ~/.lingonberry layout. Existing owner state stays put.
+    crate::config::lingonberry_home().join("pi/agent")
 }
 
 /// Configure pi with the loopback proxy token, never raw provider keys.
@@ -1004,8 +1001,8 @@ mod tests {
             keychain_slots: vec![],
         };
         configure_pi_rust(&dir, &disc).unwrap();
-        let auth_text = fs::read_to_string(dir.join(".pi/agent/auth.json")).unwrap();
-        let models_text = fs::read_to_string(dir.join(".pi/agent/models.json")).unwrap();
+        let auth_text = fs::read_to_string(lb_dir.join("pi/agent/auth.json")).unwrap();
+        let models_text = fs::read_to_string(lb_dir.join("pi/agent/models.json")).unwrap();
         assert!(!auth_text.contains("nvapi-SUPER-SECRET"));
         assert!(!models_text.contains("nvapi-SUPER-SECRET"));
         assert!(models_text.contains("127.0.0.1:8799/v1"));

@@ -140,8 +140,9 @@ pub struct Config {
     /// Owner natural-language phrase aliases per skill/command/hook/loop/agent id or name.
     #[serde(default)]
     pub skill_aliases: BTreeMap<String, Vec<String>>,
-    /// Enable fast optional NVIDIA NIM rerank tie-breaker when top-1 and top-2 lexical scores are close.
-    #[serde(default = "default_true")]
+    /// Legacy UI preference, retained for config compatibility. Selection still requires
+    /// explicit per-request egress approval; this flag alone cannot enable NIM calls.
+    #[serde(default)]
     pub rerank_enabled: bool,
     /// Reranker model id (defaults to nvidia/nemotron-3.5-rerank-1b).
     #[serde(default = "default_rerank_model")]
@@ -216,7 +217,7 @@ impl Default for Config {
             auto_promote_dag: false,
             user_asset_roots: default_user_asset_roots(),
             skill_aliases: BTreeMap::new(),
-            rerank_enabled: true,
+            rerank_enabled: false,
             rerank_model: default_rerank_model(),
         }
     }
@@ -417,6 +418,7 @@ mod tests {
         assert!(cfg.paid_keys_require_approval);
         assert_eq!(cfg.cli_timeout_s, 300);
         assert!(!cfg.overnight_enabled);
+        assert!(!cfg.rerank_enabled);
     }
 
     #[test]
@@ -425,6 +427,7 @@ mod tests {
             "rpm_per_key":30,"cooldown_s":60,"lease_wait_s":30,"excluded_agents":[]}"#;
         let cfg: Config = serde_json::from_str(json).expect("missing execution must default");
         assert_eq!(cfg.execution, ExecutionMode::Live);
+        assert!(!cfg.rerank_enabled);
         let sim: Config = serde_json::from_str(&json.replace(
             "\"excluded_agents\":[]",
             "\"excluded_agents\":[],\"execution\":\"simulate\"",

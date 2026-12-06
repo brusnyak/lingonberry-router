@@ -8,7 +8,7 @@ use crate::types::{
     ReceiptSelection, RoutingPrior, Run, RunState, SessionStep, SkillIndexEntry,
     SkillPatchProposal, TrustedWorkspace,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -622,9 +622,15 @@ impl SqliteStore {
     }
 
     pub fn insert_run(&self, run: &Run) -> Result<()> {
+        self.insert_run_unless_cancelled(run).map(|_| ())
+    }
+
+    // The condition belongs in the write statement: CLI and daemon use separate
+    // connections, so checking get_run before writing cannot protect cancellation.
+    fn insert_run_unless_cancelled(&self, run: &Run) -> Result<bool> {
         let json = serde_json::to_string(run)?;
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let changed = conn.execute(
             "INSERT OR REPLACE INTO runs (
                 id, created_at, worker, caller, key_name, model, provider,
                 prompt, gate, state, pid, os_pid, elapsed_ms, gate_passed, gate_status,
@@ -633,9 +639,12 @@ impl SqliteStore {
                 failover_from, escalation_from, spec_id, fanout_group, artifact_files,
                 tokens_in, tokens_out, failure_class, log_path, pgid, last_activity_at,
                 worktree_status, payload_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+            ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30,
-                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)",
+                ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40
+            WHERE ?10 = 'killed' OR NOT EXISTS (
+                SELECT 1 FROM runs WHERE id = ?1 AND state = 'killed'
+            )",
             params![
                 run.id,
                 run.created_at,
@@ -679,7 +688,7 @@ impl SqliteStore {
                 json
             ],
         )?;
-        Ok(())
+        Ok(changed != 0)
     }
 
     pub fn get_run(&self, id: &str) -> Option<Run> {
@@ -737,7 +746,7 @@ impl SqliteStore {
     pub fn list_active_runs(&self) -> Vec<Run> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = match conn.prepare(
-            "SELECT payload_json FROM runs WHERE state IN ('running', 'leased', 'queued') ORDER BY created_at DESC LIMIT 100",
+            "SELECT payload_json FROM runs WHERE state IN ('running', 'leased', 'queued') ORDER BY created_at DESC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -1152,6 +1161,9 @@ impl SqliteStore {
 
     pub fn set_run_failure_class(&self, id: &str, failure_class: Option<String>) {
         if let Some(mut run) = self.get_run(id) {
+            if run.state == RunState::Killed {
+                return;
+            }
             run.failure_class = failure_class;
             let _ = self.insert_run(&run);
         }
@@ -1250,6 +1262,10 @@ impl SqliteStore {
         tokens_out: Option<u64>,
     ) {
         if let Some(mut run) = self.get_run(id) {
+            if run.state == RunState::Killed {
+                return;
+            }
+            let cancelled = state == RunState::Killed;
             run.state = state;
             run.elapsed_ms = elapsed_ms;
             run.gate_passed = gate_passed;
@@ -1268,7 +1284,14 @@ impl SqliteStore {
             if tokens_out.is_some() {
                 run.tokens_out = tokens_out;
             }
-            let _ = self.insert_run(&run);
+            if cancelled {
+                run.failure_class = Some("killed_by_user".into());
+                run.gate_passed = None;
+                run.gate_status = Some("not_run".into());
+            }
+            if !matches!(self.insert_run_unless_cancelled(&run), Ok(true)) {
+                return;
+            }
             // Backfill execution outcomes onto the routing receipt so the audit trail
             // records who/what/why plus what actually happened (gate result, tokens, output).
             if let Some(receipt_id) = &run.receipt_id {
@@ -1341,23 +1364,47 @@ impl SqliteStore {
         tokens_in: Option<u64>,
         tokens_out: Option<u64>,
     ) -> Result<()> {
-        self.update_receipt(receipt_id, |r| {
-            r.artifacts.gate_results.push(GateResultArtifact {
-                gate: gate_status.unwrap_or("not_run").to_string(),
-                status: if gate_passed == Some(true) {
-                    "passed".to_string()
-                } else if gate_passed == Some(false) {
-                    "failed".to_string()
-                } else {
-                    "not_run".to_string()
-                },
-                passed: gate_passed,
-                detail: detail.to_string(),
-                elapsed_ms: None,
-            });
-            r.artifacts.tokens_in = r.artifacts.tokens_in.or(tokens_in);
-            r.artifacts.tokens_out = r.artifacts.tokens_out.or(tokens_out);
-        })
+        // Serialize the cancellation check and receipt write against other SQLite
+        // connections; a late completion must not append a passed/failed outcome
+        // after another process has accepted cancellation.
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let json: String = tx.query_row(
+            "SELECT payload_json FROM receipts WHERE receipt_id = ?1",
+            params![receipt_id], |r| r.get(0),
+        )?;
+        let mut receipt: Receipt = serde_json::from_str(&json)?;
+        let cancelled: Option<String> = tx.query_row(
+            "SELECT payload_json FROM runs WHERE receipt_id = ?1 AND state = 'killed' LIMIT 1",
+            params![receipt_id], |r| r.get(0),
+        ).optional()?;
+        let cancelled: Option<Run> = cancelled
+            .map(|json| serde_json::from_str(&json)).transpose()?;
+        let (gate_status, gate_passed, detail) = match &cancelled {
+            Some(run) => (Some("not_run"), None, run.error.as_deref().unwrap_or("killed by user")),
+            None => (gate_status, gate_passed, detail),
+        };
+        receipt.artifacts.gate_results.push(GateResultArtifact {
+            gate: gate_status.unwrap_or("not_run").to_string(),
+            status: if gate_passed == Some(true) {
+                "passed".to_string()
+            } else if gate_passed == Some(false) {
+                "failed".to_string()
+            } else {
+                "not_run".to_string()
+            },
+            passed: gate_passed,
+            detail: detail.to_string(),
+            elapsed_ms: None,
+        });
+        receipt.artifacts.tokens_in = receipt.artifacts.tokens_in.or(tokens_in);
+        receipt.artifacts.tokens_out = receipt.artifacts.tokens_out.or(tokens_out);
+        tx.execute(
+            "UPDATE receipts SET payload_json = ?2 WHERE receipt_id = ?1",
+            params![receipt_id, serde_json::to_string(&receipt)?],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_receipt(&self, id: &str) -> Option<Receipt> {
@@ -2636,6 +2683,119 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_survives_stale_worker_writes_and_receipt_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("router.db");
+        let owner = SqliteStore::open_path(&path).unwrap();
+        let worker = SqliteStore::open_path(&path).unwrap();
+        let receipt = Receipt {
+            receipt_id: "cancel-receipt".into(),
+            context_hash: "ctx".into(),
+            catalog_hash: "cat".into(),
+            policy_hash: "pol".into(),
+            pool_hash: "pool".into(),
+            registry_hash: "reg".into(),
+            phase: "execute".into(),
+            selected: None,
+            alternatives: vec![],
+            exclusions: vec![],
+            abstention: None,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            caller: Some("omp".into()),
+            cooked: None,
+            who: ReceiptIdentity {
+                worker: "pi:nim".into(),
+                worker_agent: Some("pi".into()),
+                key_name: Some("NIM_1".into()),
+                key_tier: Some("paid".into()),
+                caller: Some("omp".into()),
+                caller_role: Some("omp".into()),
+                pid: None,
+                os_pid: None,
+            },
+            what: ReceiptContent {
+                prompt: "test prompt".into(),
+                prompt_hash: "ph".into(),
+                task_class: Some("general_synthesis".into()),
+                capability_required: Some("synthesis".into()),
+                capabilities_offered: vec!["fast".into()],
+                missing_capabilities: vec![],
+                cooked_prompt_hash: None,
+            },
+            location: ReceiptLocation::default(),
+            why: ReceiptDecision {
+                routing_decision: "selected".into(),
+                selection_score: Some(0.9),
+                policy_hash: "pol".into(),
+                alternatives_scores: vec![],
+                exclusions_summary: vec![],
+            },
+            dependencies: ReceiptDependencies::default(),
+            artifacts: ReceiptArtifacts::default(),
+            cognitive_mode: None,
+            steering_rules: vec![],
+        };
+        owner.insert_receipt(&receipt).unwrap();
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "cancel-run", "created_at": "2026-12-05T00:00:00Z",
+            "worker": "codex", "prompt": "test", "state": "running",
+            "steps": [], "receipt_id": "cancel-receipt"
+        })).unwrap();
+        owner.insert_run(&run).unwrap();
+        // Independent connections model CLI kill racing with the daemon/worker.
+        let stale = worker.get_run(&run.id).unwrap();
+        owner.set_run_failure_class(&run.id, Some("killed_by_user".into()));
+        owner.finish_run_with_gate(&run.id, RunState::Killed, None, None,
+            Some("not_run"), Some("killed by user".into()), None, None, None);
+        for state in [RunState::Failed, RunState::Done, RunState::Running] {
+            let mut late = stale.clone();
+            late.state = state;
+            late.error = Some("late worker result".into());
+            late.failure_class = Some("cli_exit_143".into());
+            worker.insert_run(&late).unwrap();
+            assert_eq!(owner.get_run(&run.id).unwrap().state, RunState::Killed);
+        }
+        worker.set_run_failure_class(&run.id, Some("cli_exit_143".into()));
+        worker.finish_run_with_gate(&run.id, RunState::Failed, Some(99), Some(false),
+            Some("failed"), Some("late exit 143".into()), None, None, None);
+        // Even a receipt completion already in flight cannot publish success.
+        worker.finish_receipt_with_gate("cancel-receipt", Some("passed"),
+            Some(true), "late success", Some(10), Some(20)).unwrap();
+        owner.set_run_worktree_status(&run.id, Some("preserved".into()), None);
+        let saved = owner.get_run(&run.id).unwrap();
+        assert_eq!(saved.state, RunState::Killed);
+        assert_eq!(saved.failure_class.as_deref(), Some("killed_by_user"));
+        assert_eq!(saved.error.as_deref(), Some("killed by user"));
+        assert_eq!(saved.gate_status.as_deref(), Some("not_run"));
+        assert_eq!(saved.worktree_status.as_deref(), Some("preserved"));
+        let state: String = owner.conn.lock().unwrap().query_row(
+            "SELECT state FROM runs WHERE id = ?1", params![run.id], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(state, "killed");
+        let receipt = owner.get_receipt("cancel-receipt").unwrap();
+        let result = receipt.artifacts.gate_results.last().unwrap();
+        assert_eq!(result.status, "not_run");
+        assert_eq!(result.passed, None);
+        assert_eq!(result.detail, "killed by user");
+    }
+
+    #[test]
+    fn cancellation_guard_allows_normal_completion() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "normal", "created_at": "2026-12-05T00:00:00Z",
+            "worker": "codex", "prompt": "test", "state": "running", "steps": []
+        })).unwrap();
+        store.insert_run(&run).unwrap();
+        store.finish_run_with_gate(&run.id, RunState::Done, Some(20), Some(true),
+            Some("passed"), None, Some("result".into()), None, None);
+        let saved = store.get_run(&run.id).unwrap();
+        assert_eq!(saved.state, RunState::Done);
+        assert_eq!(saved.gate_passed, Some(true));
+        assert_eq!(saved.output.as_deref(), Some("result"));
+    }
 
     #[test]
     fn least_recent_key_rotates_by_database_history() {
