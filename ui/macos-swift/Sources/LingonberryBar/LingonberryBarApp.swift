@@ -335,10 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case "DEFER_TICKET":
                 Task { await store.deferTicket(id: ticketId) }
             default:
-                DispatchQueue.main.async {
-                    self.store.setupTab = .overnight
-                    self.store.showSetup = true
-                }
+                break
             }
         }
         completionHandler()

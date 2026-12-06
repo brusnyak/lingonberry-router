@@ -1,3 +1,6 @@
+// The alias names the property-wrapper struct directly. Use `@ViewState`, not `@State`.
+typealias ViewState = SwiftUI.State
+
 import SwiftUI
 import AppKit
 
@@ -66,25 +69,15 @@ struct PopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
-    private var effectiveWidth: CGFloat {
-        (store.menuBarLayout == .compact && !store.showSetup) ? 440 : 880
-    }
-    private var effectiveHeight: CGFloat {
-        scrolls && store.menuBarLayout == .compact && !store.showSetup ? 540 : height
-    }
+    private var effectiveWidth: CGFloat { 880 }
+    private var effectiveHeight: CGFloat { height }
 
     var body: some View {
         VStack(spacing: 0) {
-            HeaderView(store: store, showPopOut: true) {
+            HeaderView(store: store) {
                 Task { await store.quit() }
             }
-            if store.showSetup {
-                if scrolls {
-                    ScrollView { SetupPanelView(store: store) }.scrollIndicators(.visible)
-                } else {
-                    SetupPanelView(store: store)
-                }
-            } else if scrolls {
+            if scrolls {
                 ScrollView { content }.scrollIndicators(.visible)
             } else {
                 content
@@ -97,13 +90,7 @@ struct PopoverView: View {
     }
 
     private var content: some View {
-        Group {
-            if store.menuBarLayout == .compact {
-                CompactPopoverBody(store: store)
-            } else {
-                ClassicDashboardContent(store: store)
-            }
-        }
+        ClassicDashboardContent(store: store)
     }
 }
 
@@ -115,15 +102,11 @@ struct DashboardWindowView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HeaderView(store: store, showPopOut: false) {
+            HeaderView(store: store) {
                 Task { await store.quit() }
             }
             ScrollView {
-                if store.showSetup {
-                    SetupPanelView(store: store)
-                } else {
-                    ClassicDashboardContent(store: store)
-                }
+                ClassicDashboardContent(store: store)
             }
             .scrollIndicators(.visible)
         }
@@ -141,12 +124,6 @@ private struct ClassicDashboardContent: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            if let r = store.readiness,
-               r.free_keys_count == 0,
-               r.paid_keys_count == 0,
-               r.agents_count == 0 {
-                ReadinessBannerView(readiness: r, store: store)
-            }
             StatStripView(store: store)
             GraphView(store: store)
             CardsRowView(store: store)
@@ -163,11 +140,8 @@ private struct ClassicDashboardContent: View {
 
 struct HeaderView: View {
     @ObservedObject var store: RouterStore
-    var showPopOut: Bool = true
     var onQuit: () -> Void
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.openWindow) private var openWindow
-
     private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
 
     var body: some View {
@@ -179,41 +153,6 @@ struct HeaderView: View {
                 .font(mono(10.5))
                 .foregroundStyle(store.isRouterUp ? theme.ok : theme.err)
 
-            if !store.pendingTickets.isEmpty {
-                Button(action: {
-                    store.setupTab = .overnight
-                    store.showSetup = true
-                }) {
-                    Text("\(store.pendingTickets.count) overnight")
-                        .font(mono(9.5, .semibold))
-                        .foregroundStyle(theme.card)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(theme.warn)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-            }
-
-            if !store.pendingProposals.isEmpty {
-                Button(action: {
-                    store.setupTab = .learning
-                    store.showSetup = true
-                }) {
-                    Text("\(store.pendingProposals.count) patch")
-                        .font(mono(9.5, .semibold))
-                        .foregroundStyle(theme.card)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(theme.accent)
-                        .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .help("Hermes learned steering/skill patch proposals awaiting review")
-            }
-
             if let error = store.lastError {
                 Text(error)
                     .font(mono(8.5))
@@ -223,63 +162,6 @@ struct HeaderView: View {
             }
 
             Spacer()
-
-            if showPopOut || store.menuBarLayout != .compact {
-                HStack(spacing: 2) {
-                    ForEach(MenuBarLayoutMode.allCases) { mode in
-                        Button(action: { store.menuBarLayout = mode }) {
-                            Text(mode.rawValue)
-                                .font(mono(9.5, store.menuBarLayout == mode ? .semibold : .regular))
-                                .foregroundStyle(store.menuBarLayout == mode ? theme.text : theme.textMuted)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(store.menuBarLayout == mode ? theme.card2 : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 4))
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                    }
-                }
-                .padding(2)
-                .background(theme.bg)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
-
-            if showPopOut {
-                Button(action: {
-                    NSApp.activate(ignoringOtherApps: true)
-                    openWindow(id: "dashboard")
-                }) {
-                    Image(systemName: "macwindow")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(theme.textMuted)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .help("Open full Dashboard window")
-            }
-
-            Button(action: {
-                store.showSetup.toggle()
-            }) {
-                HStack(spacing: 4) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 11, weight: .medium))
-                    Text("Setup")
-                        .font(mono(10, .medium))
-                }
-                .foregroundStyle(store.showSetup ? theme.accent : theme.textMuted)
-                .padding(.horizontal, 7)
-                .frame(height: 24)
-                .background(store.showSetup ? theme.accentWash : Color.clear)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .help("Keychain keys, MCP tools & hooks, vaults, and Overnight tickets")
 
             Button(action: { Task { await store.refresh() } }) {
                 Image(systemName: "arrow.clockwise")
@@ -307,63 +189,6 @@ struct HeaderView: View {
         .frame(height: 42)
         .background(theme.card)
         .overlay(Rectangle().fill(theme.border).frame(height: 1), alignment: .bottom)
-    }
-}
-
-// MARK: - Readiness Banner
-
-struct ReadinessBannerView: View {
-    let readiness: ReadinessReport
-    @ObservedObject var store: RouterStore
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "wrench.and.screwdriver")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(theme.warn)
-            Text(readiness.pi_installed
-                 ? "Bare minimum mode — add a free NVIDIA NIM / Groq / Google key or start Ollama."
-                 : "pi-rust not installed — running built-in mini-harness fallback.")
-                .font(mono(10))
-                .foregroundStyle(theme.text)
-                .lineLimit(1)
-            Spacer()
-            if !readiness.pi_installed {
-                Button(store.isBusyAction ? "Installing…" : "Install pi-rust") {
-                    store.setupTab = .selfConfig
-                    store.showSetup = true
-                    Task { await store.installPiRust() }
-                }
-                .buttonStyle(.plain)
-                .font(mono(9.5, .semibold))
-                .foregroundStyle(theme.card)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(theme.accent)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .disabled(store.isBusyAction)
-            } else {
-                Button("Add Key") {
-                    store.setupTab = .keys
-                    store.showSetup = true
-                }
-                .buttonStyle(.plain)
-                .font(mono(9.5, .semibold))
-                .foregroundStyle(theme.card)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(theme.accent)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(theme.warn.opacity(0.10))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.warn.opacity(0.35)))
     }
 }
 
@@ -1667,411 +1492,6 @@ extension RouterStore {
     var burstSummary: String {
         guard let w = watchdog else { return "0/45" }
         return "\(w.subscription_burst_used)/\(w.subscription_burst_cap)"
-    }
-}
-
-// MARK: - Compact Idle / Active Menu Bar Body (Stats-style Switchable View)
-
-struct CompactPopoverBody: View {
-    @ObservedObject var store: RouterStore
-    @ViewState private var showHostJobs: Bool = false
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
-    private var isActive: Bool { !store.liveWorkers.isEmpty || !store.waitingCheckpoints.isEmpty }
-
-    private var rpmStats: (used: Int, cap: Int) {
-        let watchdogUsed = store.watchdog?.provider_rpm_used.values.reduce(0, +) ?? 0
-        let used = watchdogUsed > 0 ? watchdogUsed : (store.rpmCheck?.rpm_used ?? 0)
-        let cap = max(store.workers.reduce(0) { $0 + $1.rpm_limit }, store.rpmCheck?.rpm_limit ?? 1)
-        return (used, max(cap, 1))
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if isActive {
-                compactActiveView
-            } else {
-                compactIdleView
-            }
-        }
-        .padding(14)
-    }
-
-    private var compactIdleView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Text("Router Status")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(theme.text)
-                if store.completedCount + store.failedCount > 0 {
-                    Text("\(store.completedCount) ok · \(store.failedCount) fail (\(store.successPct))")
-                        .font(mono(9.5))
-                        .foregroundStyle(theme.textDim)
-                        .monospacedDigit()
-                }
-                Spacer()
-                if let skills = store.snapshot?.indexed_skills_count {
-                    Text("\(skills) indexed · Idle")
-                        .font(mono(10.5))
-                        .foregroundStyle(theme.textMuted)
-                } else {
-                    Text("Idle")
-                        .font(mono(11))
-                        .foregroundStyle(theme.textMuted)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(theme.card)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border))
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Managed Jobs")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(theme.text)
-                    Spacer()
-                    Text("\(store.managedJobs.count) tasks")
-                        .font(mono(9.5))
-                        .foregroundStyle(theme.textDim)
-                }
-                ForEach(Array(store.managedJobs.prefix(5))) { job in
-                    let isPaused = job.paused == true || job.health == "paused"
-                    let isRunning = job.running_pid != nil || job.health == "running"
-                    HStack(spacing: 8) {
-                        Image(systemName: isPaused ? "pause.circle" : "clock")
-                            .font(.system(size: 11))
-                            .foregroundStyle(theme.textMuted)
-                        Text(job.name)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(theme.text)
-                            .lineLimit(1)
-                        Spacer()
-                        Circle()
-                            .fill(isRunning ? theme.ok : (isPaused ? theme.warn : theme.textDim))
-                            .frame(width: 6, height: 6)
-                        Text(isRunning ? "Active" : (isPaused ? "Paused" : "Ready"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(isRunning ? theme.ok : (isPaused ? theme.warn : theme.textMuted))
-                        Button(action: { Task { await store.runCronNow(job.name) } }) {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(theme.textMuted)
-                                .frame(width: 20, height: 20)
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        Button(action: { Task { await store.toggleCron(job.name) } }) {
-                            Image(systemName: "gearshape")
-                                .font(.system(size: 10))
-                                .foregroundStyle(theme.textMuted)
-                                .frame(width: 20, height: 20)
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                    }
-                    .padding(.vertical, 2)
-                }
-                if store.managedJobs.isEmpty {
-                    Text("No managed cron tasks configured")
-                        .font(mono(10))
-                        .foregroundStyle(theme.textDim)
-                }
-            }
-
-            if !store.discoveredJobs.isEmpty {
-                Divider().background(theme.borderSoft)
-                VStack(alignment: .leading, spacing: 6) {
-                    Button(action: { showHostJobs.toggle() }) {
-                        HStack {
-                            Image(systemName: showHostJobs ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                            Text("Host LaunchAgents (\(store.discoveredJobs.count) read-only)")
-                                .font(.system(size: 11, weight: .medium))
-                            Spacer()
-                            Text(showHostJobs ? "Hide" : "Show")
-                                .font(mono(9.5))
-                        }
-                        .foregroundStyle(theme.textMuted)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-
-                    if showHostJobs {
-                        ForEach(Array(store.discoveredJobs.prefix(5))) { job in
-                            let sched = (job.schedule ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                            let health = (job.health ?? "idle").trimmingCharacters(in: .whitespacesAndNewlines)
-                            HStack(spacing: 8) {
-                                Text(sched.isEmpty ? job.name : "\(sched) · \(job.name)")
-                                    .font(mono(10.5))
-                                    .foregroundStyle(theme.text)
-                                    .lineLimit(1)
-                                Spacer()
-                                Circle()
-                                    .fill(health == "running" ? theme.ok : theme.textDim)
-                                    .frame(width: 6, height: 6)
-                                Text(health.capitalized)
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(health == "running" ? theme.ok : theme.textMuted)
-                            }
-                        }
-                    }
-                }
-            }
-
-            Divider().background(theme.borderSoft)
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text("Recent Sessions")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(theme.text)
-                    Spacer()
-                    Button("Dashboard") {
-                        store.menuBarLayout = .classic
-                    }
-                    .buttonStyle(.plain)
-                    .font(mono(9.5, .medium))
-                    .foregroundStyle(theme.accent)
-                    .focusable(false)
-                }
-                ForEach(Array(store.sessions.prefix(5))) { sess in
-                    let timeStr = Date(timeIntervalSince1970: sess.ts).formatted(.dateTime.hour().minute().second())
-                    let badge = sess.state == "done" ? "[OK]" : "[\(sess.state.uppercased())]"
-                    let rowColor: Color = sess.state == "done" ? theme.ok : ((sess.state == "unverified" || sess.state == "running" || sess.state == "leased") ? theme.warn : (sess.state == "killed" ? theme.textDim : theme.err))
-                    Button(action: {
-                        store.expandedSession = sess.id
-                        store.menuBarLayout = .classic
-                        Task { await store.loadRunLog(id: sess.id) }
-                    }) {
-                        HStack(spacing: 6) {
-                            Text("\(timeStr) -> \(String(format: "%.1fs", sess.duration_s)) \(badge)")
-                                .font(mono(10))
-                                .foregroundStyle(rowColor)
-                                .monospacedDigit()
-                            Spacer()
-                            Text(sess.worker)
-                                .font(mono(9.5))
-                                .foregroundStyle(theme.textDim)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 8.5))
-                                .foregroundStyle(theme.textDim)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                }
-            }
-        }
-    }
-
-    private var compactActiveView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if let cpExec = store.waitingCheckpoints.first, let cp = cpExec.waiting_checkpoint {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Human Checkpoint: \(cp.label)")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(theme.warn)
-                    Text(cp.message)
-                        .font(mono(10))
-                        .foregroundStyle(theme.text)
-                    HStack(spacing: 8) {
-                        Button("Approve & Resume") {
-                            Task { await store.resumeGraph(graphId: cpExec.graph_id, executionId: cpExec.execution_id, action: "approve") }
-                        }
-                        .buttonStyle(.plain)
-                        .font(mono(10, .semibold))
-                        .foregroundStyle(theme.card)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(theme.ok)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                        Button("Reject") {
-                            Task { await store.resumeGraph(graphId: cpExec.graph_id, executionId: cpExec.execution_id, action: "reject") }
-                        }
-                        .buttonStyle(.plain)
-                        .font(mono(10, .medium))
-                        .foregroundStyle(theme.err)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(theme.card2)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                    }
-                }
-                .padding(10)
-                .background(theme.warn.opacity(0.10))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.warn.opacity(0.35)))
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 10) {
-                    Text("Caller -> Router -> Workers")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(theme.text)
-                    Spacer()
-                    Text("\(store.liveWorkers.count) active")
-                        .font(mono(10))
-                        .foregroundStyle(theme.ok)
-                }
-
-                ForEach(Array(store.liveWorkers.prefix(4))) { w in
-                    HStack(spacing: 8) {
-                        Text(w.caller ?? "cli")
-                            .font(mono(10, .medium))
-                            .foregroundStyle(theme.textMuted)
-                            .lineLimit(1)
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 9))
-                            .foregroundStyle(theme.textDim)
-                        Text(w.worker)
-                            .font(mono(10.5, .semibold))
-                            .foregroundStyle(theme.text)
-                            .lineLimit(1)
-                        Spacer()
-                        Text(store.sandbox?.default_local_tier ?? "seatbelt")
-                            .font(mono(9))
-                            .foregroundStyle(theme.accent)
-                        Button("Kill") {
-                            Task { await store.killWorker(pid: w.pid) }
-                        }
-                        .buttonStyle(.plain)
-                        .font(mono(9.5, .medium))
-                        .foregroundStyle(theme.err)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(theme.err.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                    }
-                    .padding(.vertical, 3)
-                }
-            }
-            .padding(10)
-            .background(theme.card)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.border))
-
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("RAM Disk Usage")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(theme.text)
-                        Spacer()
-                        Text(store.watchdogSummary)
-                            .font(mono(9.5))
-                            .foregroundStyle(theme.textMuted)
-                            .monospacedDigit()
-                    }
-                    GeometryReader { geo in
-                        let pct = min(max((store.watchdog?.ram_used_pct ?? 40) / 100.0, 0.05), 1.0)
-                        ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 3).fill(theme.card2)
-                            RoundedRectangle(cornerRadius: 3).fill(theme.ok).frame(width: geo.size.width * pct)
-                        }
-                    }
-                    .frame(height: 8)
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("RPM Headroom")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(theme.text)
-                        Spacer()
-                        Text("\(rpmStats.used)/\(rpmStats.cap)")
-                            .font(mono(9.5))
-                            .foregroundStyle(theme.textMuted)
-                            .monospacedDigit()
-                    }
-                    GeometryReader { geo in
-                        let pct = min(max(Double(rpmStats.used) / Double(rpmStats.cap), 0.05), 1.0)
-                        ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 3).fill(theme.card2)
-                            RoundedRectangle(cornerRadius: 3).fill(theme.accent).frame(width: geo.size.width * pct)
-                        }
-                    }
-                    .frame(height: 8)
-                }
-            }
-
-            HStack(spacing: 8) {
-                Button("Dashboard") {
-                    store.menuBarLayout = .classic
-                }
-                .buttonStyle(.plain)
-                .font(mono(10, .medium))
-                .foregroundStyle(theme.accent)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(theme.accentWash)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                Button("Setup") {
-                    store.setupTab = .selfConfig
-                    store.showSetup = true
-                }
-                .buttonStyle(.plain)
-                .font(mono(10, .medium))
-                .foregroundStyle(theme.text)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(theme.card2)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                Button("Keys") {
-                    store.setupTab = .keys
-                    store.showSetup = true
-                }
-                .buttonStyle(.plain)
-                .font(mono(10, .medium))
-                .foregroundStyle(theme.text)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(theme.card2)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                Spacer()
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Live Sessions")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(theme.text)
-                ForEach(Array(store.sessions.prefix(4))) { sess in
-                    let statusLabel = sess.state == "done" ? "Verified" : sess.state.capitalized
-                    let statusColor: Color = sess.state == "done" ? theme.ok : ((sess.state == "unverified" || sess.state == "running" || sess.state == "leased") ? theme.warn : (sess.state == "killed" ? theme.textMuted : theme.err))
-                    Button(action: {
-                        store.expandedSession = sess.id
-                        store.menuBarLayout = .classic
-                        Task { await store.loadRunLog(id: sess.id) }
-                    }) {
-                        HStack(spacing: 8) {
-                            Text(sess.prompt)
-                                .font(mono(10))
-                                .foregroundStyle(theme.text)
-                                .lineLimit(1)
-                            Spacer()
-                            Text(statusLabel)
-                                .font(mono(9.5, .semibold))
-                                .foregroundStyle(statusColor)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 8.5))
-                                .foregroundStyle(theme.textDim)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                }
-            }
-        }
     }
 }
 

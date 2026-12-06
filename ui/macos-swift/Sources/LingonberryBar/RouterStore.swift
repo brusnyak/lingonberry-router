@@ -36,14 +36,7 @@ final class RouterStore: ObservableObject {
     @Published var sessionFilter: String = "all"
     @Published var showSetup: Bool = false
     @Published var setupTab: SetupTab = .keys
-    @Published var menuBarLayout: MenuBarLayoutMode = {
-        let saved = UserDefaults.standard.string(forKey: "lingonberry.menubar.layout")
-        return saved.flatMap(MenuBarLayoutMode.init(rawValue:)) ?? .compact
-    }() {
-        didSet {
-            UserDefaults.standard.set(menuBarLayout.rawValue, forKey: "lingonberry.menubar.layout")
-        }
-    }
+    let menuBarLayout: MenuBarLayoutMode = .classic
     @Published var rpmCheck: RpmCheckResult?
 
     // Vaults, Prompts, Trust, Hygiene & Hermes Learning state
