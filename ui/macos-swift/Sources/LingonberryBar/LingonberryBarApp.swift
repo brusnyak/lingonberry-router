@@ -153,28 +153,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".lingonberry")
     }
 
-    /// Non-blocking check whether the core HTTP API is already responding to /health.
-    private func coreIsRunningAsync() async -> Bool {
-        guard let url = URL(string: "http://127.0.0.1:8799/health") else { return false }
+    private enum Listener { case none, trusted, untrusted(String) }
+
+    /// Executables allowed to own 127.0.0.1:8799 (symlinks resolved).
+    private var trustedCorePaths: Set<String> {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let paths = [
+            Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/lingonberry-core").path,
+            home.appendingPathComponent(".cargo/bin/lingonberry-core").path,
+            home.appendingPathComponent(".local/bin/lingonberry-core").path,
+            "/opt/homebrew/bin/lingonberry-core",
+            "/usr/local/bin/lingonberry-core",
+        ]
+        return Set(paths.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path })
+    }
+
+    private func run(_ exe: String, _ args: [String]) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return "" }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    /// Identity check BEFORE any authenticated traffic. Sends no bearer token.
+    /// Trusted only if the port's listener pid == /version pid, same uid, and a trusted executable.
+    private func coreListenerState() async -> Listener {
+        guard let url = URL(string: "http://127.0.0.1:8799/version") else { return .none }
         var request = URLRequest(url: url, timeoutInterval: 1.0)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        let reportedPid: Int
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            return (response as? HTTPURLResponse)?.statusCode == 200
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                return .untrusted("listener on 8799 did not return a valid /version")
+            }
+            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let pid = obj["pid"] as? Int else {
+                return .untrusted("listener on 8799 is not lingonberry-core")
+            }
+            reportedPid = pid
         } catch {
-            return false
+            return .none
         }
+        let owner = await Task.detached { [self] () -> Listener in
+            let pids = run("/usr/sbin/lsof", ["-nP", "-iTCP:8799", "-sTCP:LISTEN", "-t"])
+                .split(whereSeparator: \.isNewline).compactMap { Int($0) }
+            guard pids == [reportedPid] else {
+                return .untrusted("8799 listener pid does not match /version pid")
+            }
+            let ps = run("/bin/ps", ["-o", "uid=", "-p", String(reportedPid)])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Int(ps) == Int(getuid()) else {
+                return .untrusted("8799 listener runs under a different user")
+            }
+            let exe = run("/usr/sbin/lsof", ["-nP", "-p", String(reportedPid), "-Fn", "-a", "-d", "txt"])
+                .split(whereSeparator: \.isNewline)
+                .compactMap { $0.hasPrefix("n") ? String($0.dropFirst()) : nil }
+                .first { $0.hasSuffix("/lingonberry-core") }
+            guard let exe, trustedCorePaths.contains(URL(fileURLWithPath: exe).resolvingSymlinksInPath().path) else {
+                return .untrusted("8799 listener executable is not a trusted lingonberry-core")
+            }
+            return .trusted
+        }.value
+        return owner
+    }
+
+    /// Wait (bounded) for a trusted listener; fail closed on any untrusted one.
+    private func waitForTrustedCore(attempts: Int) async -> Bool {
+        for _ in 0..<attempts {
+            switch await coreListenerState() {
+            case .trusted: return true
+            case .untrusted(let why):
+                store.lastError = "Refusing to send credentials: \(why)"
+                return false
+            case .none: try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+        return false
     }
 
     /// Ensure `~/.lingonberry/api.token` exists on fresh installs and start bundled/installed core without blocking the UI thread.
     @MainActor
     private func ensureCoreRunningAsync() async {
-        if await coreIsRunningAsync() {
-            await store.refresh()
+        switch await coreListenerState() {
+        case .trusted:
+            store.start()
             return
+        case .untrusted(let why):
+            store.lastError = "Refusing to send credentials: \(why)"
+            return
+        case .none:
+            break
         }
         guard let binary = coreBinaryURL else {
-            await store.refresh()
+            store.lastError = "lingonberry-core not found; not started"
             return
         }
 
@@ -190,8 +268,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 initProc.arguments = ["init", "--yes"]
                 initProc.standardOutput = nil
                 initProc.standardError = nil
-                try? initProc.run()
-                initProc.waitUntilExit()
+                guard (try? initProc.run()) != nil else { return }
+                // Bounded: a hung `init` must not block startup forever.
+                let deadline = Date().addingTimeInterval(15)
+                while initProc.isRunning && Date() < deadline {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                if initProc.isRunning { initProc.terminate() }
             }.value
         }
 
@@ -211,15 +294,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         do {
             try process.run()
             coreProcess = process
-            for _ in 0..<12 {
-                if await coreIsRunningAsync() { break }
-                try? await Task.sleep(nanoseconds: 150_000_000)
+            if await waitForTrustedCore(attempts: 40) {
+                store.start()
+            } else if store.lastError == nil {
+                store.lastError = "lingonberry-core did not become ready in time"
             }
         } catch {
             let msg = "Failed to launch lingonberry-core: \(error)\n"
             FileHandle.standardError.write(msg.data(using: .utf8)!)
+            store.lastError = "Failed to launch lingonberry-core: \(error.localizedDescription)"
         }
-        await store.refresh()
     }
 
     private func setupNotificationsIfBundled() {
@@ -251,10 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             case "DEFER_TICKET":
                 Task { await store.deferTicket(id: ticketId) }
             default:
-                DispatchQueue.main.async {
-                    self.store.setupTab = .overnight
-                    self.store.showSetup = true
-                }
+                break
             }
         }
         completionHandler()
@@ -272,9 +353,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         NSApp.setActivationPolicy(.accessory)
 
         setupNotificationsIfBundled()
-        store.start()
         Task { @MainActor in
             await self.ensureCoreRunningAsync()
+            // Watchdog: if the core dies while the tray is alive, relaunch it. Never when a
+            // foreign listener owns the port (fail closed), and never two launches at once.
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                if case .none = await self.coreListenerState(), self.coreProcess?.isRunning != true {
+                    await self.ensureCoreRunningAsync()
+                }
+            }
         }
 
         // Dev-only: render the popover to a PNG without opening a window.

@@ -70,8 +70,8 @@ const HTTP_ROWS = [
   },
   {
     method: 'GET',
-    path: '/api/brief?task=…&rerank=true',
-    desc: 'Bearer-protected <1.5 KB compact asset brief with optional NIM nemotron-3.5-rerank-1b tie-breaking.',
+    path: '/api/brief?task=…',
+    desc: 'Bearer-protected <1.5 KB local-only asset brief. Add rerank=true only to approve sending the task and matched asset metadata to NVIDIA NIM.',
   },
   {
     method: 'GET',

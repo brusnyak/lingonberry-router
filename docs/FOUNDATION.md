@@ -2,6 +2,71 @@
 
 Replaces the slice table in DELIVERY.md once the owner approves. Roles and rules there still apply.
 
+## Current repair authority (5 Dec 2026)
+
+The current repair uses the existing `core/`, app and packaging at baseline
+`6b9d1e1`, preserving the reviewed website edits. The `core2/` design below is a
+historical proposal, not an implemented replacement or the current repair gate.
+The originating task is **T-20261205-39**; its latest owner-confirmed brief sets
+acceptance and keeps product work parked until the foundation is verified.
+
+| Role | Canonical owner and boundary |
+|---|---|
+| Common constitution | Versioned `~/ai-context/CLAUDE.md`; local client links resolve to that master. Project `AGENTS.md` adds scoped constraints. Status and reports cannot override policy. |
+| Code and navigation | Project `AGENTS.md`, `core/`, `ui/macos-swift/` and existing project docs. Source, built bundle and installed app are distinct artifacts. |
+| Task and current status | Original Vault ticket ID, acceptance checks and receipts. Reports are evidence; no competing GitHub board or automatic mirror is adopted. |
+| Roles and delivery | [DELIVERY.md](DELIVERY.md), subject to the newer owner-confirmed app-first install scope. |
+| Skills and roles lookup | Router catalog is derived discovery; retain original source path and content hash. Indexed or selected guidance is not proof it was read or used. |
+| Execution evidence | Actual router run ID, worker/model, artifact, caller-owned gate command and result. Caller reruns the check; acceptance is separate from dispatch. |
+| History | Git history and explicit dated decisions. Historical trial measurements below do not describe current health. |
+| Remote context | Approved business task packet, original task ID and constitution version/hash only. Private Vault, broad credential stores and unrelated session history stay private. Incoming results require local verification. |
+
+Remote constitution adoption, per-run skill provenance, durable task claims and
+the full client acceptance matrix remain **UNVERIFIED**. A healthy HTTP endpoint
+or a successful mocked installer test does not establish those properties.
+Normal installation acceptance is documented in [MAC_BOOTSTRAP.md](MAC_BOOTSTRAP.md).
+
+## Restricted review packets (source candidate, 5 Dec 2026)
+
+`run --read-only --reference-file <canonical-absolute-file> --worker pi:<provider>
+--model <explicit-model>` is a data-only provider API request. It sends the caller's
+instruction and bounded UTF-8 attachments (at most eight files, 64 KiB encoded total),
+including each file's SHA-256. It does not launch a coding CLI or expose host tools,
+load recalled/steering/skill content, run hooks, follow redirects, or retry/fall back.
+Relative paths and symlink aliases are rejected. The run records `data_only_api` and
+a hash of its actual input; an answer remains `unverified` for caller-owned review.
+Gates/specs are rejected in packet mode; they are not executed against the host.
+
+This changes attached-file semantics: local CLI workers such as Claude/Codex are
+unsupported for packets and fail closed. Their global availability/auth settings
+are unchanged. Ordinary coding runs retain their existing behaviour and are not
+certified as private-context-safe by the packet tests. The caller must still approve
+the destination and exact files; no secret scan or privacy classification is implied.
+Source tests are separate from an installed app/provider acceptance run.
+
+## Selection egress boundary (source candidate, 5 Dec 2026)
+
+`brief`, `lb_brief` and HTTP brief selection stay local unless the caller explicitly
+passes `--rerank` / `rerank=true` for approved inputs. That per-call option approves
+sending the task and candidate names, descriptions, tags and other indexed metadata
+to NVIDIA NIM. A saved `rerank_enabled=true` preference is not egress consent.
+New and missing config values default to false. Lexical search and abstention work
+without a provider key. The CLI regression uses a fake key and a loopback proxy to
+require zero HTTP attempts without consent, including legacy enabled configs; an
+explicit-request positive control proves the proxy observes the actual HTTP path.
+This source boundary does not certify the installed app/daemon or ordinary workers.
+
+## Foundation and product boundaries (owner steering, 5 Dec 2026)
+
+Common policy, private memory, document ownership and task acceptance belong to the
+owner's agent foundation; this application is a replaceable execution component.
+A usable minimal foundation must not depend on every provider, hook or monitor.
+Lingonberry's skills/prompts/commands, optional automation, durable execution,
+supervision and app installation/update are product capabilities with their own
+checks. Keep T-20261205-39 for foundation authority and the approved packet repair;
+installation/update acceptance remains on T-20261205-36. This separation does not
+waive the existing unpassed acceptance checks or approve new persistent jobs.
+
 ## Owner decisions
 - Keep the whole menu bar app: providers, keys, jobs, orchestrations, state, sessions.
 - Make skill selection and the tools used always visible, with steps, timings and uptime.

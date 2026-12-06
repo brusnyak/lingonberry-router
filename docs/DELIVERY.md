@@ -6,8 +6,8 @@ Reads with [VISION.md](./VISION.md). Where slices differ from STUDIO-NEXT.md, th
 - Agent: CLI, hooks, SQLite. No UI needed.
 - User: the macOS menu bar app (`ui/macos-swift/`). It must show orchestration: delegations
   (who gave what to whom), state transitions, logs, gate results, time per step, assets read.
-- Setup: one interactive CLI entry (detect, point to credentials, scan, preview, confirm, verify).
-- The web UI is not part of setup. Whether to remove it is undecided.
+- Setup: download the DMG from the website or GitHub, copy the app to Applications and open it. No terminal setup or developer tools in the normal app journey.
+- CLI setup remains optional for developers and agent integration. The website supplies download and install guidance; it does not prove local readiness.
 
 ## Roles
 | Who | Owns | Does not |

@@ -405,8 +405,7 @@ fn isolated_home_pi_config() {
     fs::create_dir_all(&global).unwrap();
     for file in ["auth.json", "models.json"] { fs::write(global.join(file), "owner sentinel").unwrap(); }
     let mut first = None;
-    for name in ["router-one", "router-two"] {
-        let router = dir.path().join(name);
+    for router in [dir.path().join("router-one"), dir.path().join("router-two"), home.join(".lingonberry")] {
         let _ = reliability_cli(dir.path(), &router, "run", true);
         let out = Command::new(std::env::current_exe().unwrap())
             .env_clear().env("HOME", &home).env("LINGONBERRY_HOME", &router)
@@ -481,4 +480,137 @@ fn apply_never_hangs() {
         assert!(error.contains("panicked"));
         assert!(handle.worktree_path.join("result").exists());
     }
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packet_boundary() {
+    use axum::{routing::post, Router};
+    use std::sync::{Arc, Mutex};
+    isolated_home();
+    // Synthetic credential, scoped to this test's local HTTP endpoint. Never resolve an owner slot.
+    std::env::set_var("PACKET_BOUNDARY_TEST_KEY", "packet-fixture-not-a-secret");
+    for outcome in ["ok", "tools", "length", "quota", "redirect"] {
+        let dir = tempdir().unwrap();
+        let attachment = dir.path().join("approved.txt");
+        fs::write(&attachment, "APPROVED_SUBJECT_V1").unwrap();
+        let attachment = attachment.canonicalize().unwrap();
+        fs::create_dir_all(dir.path().join(".kiro/steering")).unwrap();
+        fs::write(dir.path().join(".kiro/steering/packet.md"), "packet boundary review PRIVATE_STEERING_CANARY").unwrap();
+        let marker = dir.path().join("worker-started");
+        let binary = stub(dir.path(), "touch worker-started; printf PRIVATE_CLI_CONTEXT");
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let capture = requests.clone();
+        let app = Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+            let capture = capture.clone();
+            async move {
+                capture.lock().unwrap().push(body);
+                let (status, body) = match outcome {
+                    "redirect" => (307, json!({"error":"fixture redirect"})),
+                    "quota" => (429, json!({"error":"fixture quota pause"})),
+                    "length" => (200, json!({"choices":[{"message":{"content":""},"finish_reason":"length"}]})),
+                    "tools" => (200, json!({"choices":[{"message":{"content":null,"tool_calls":[{"id":"probe","type":"function","function":{"name":"read","arguments":"{\"path\":\"private-canary\"}"}}]},"finish_reason":"tool_calls"}]})),
+                    _ => (200, json!({"choices":[{"message":{"content":"APPROVED_SUBJECT_V1 reviewed"},"finish_reason":"stop"}]})),
+                };
+                use axum::response::IntoResponse;
+                let mut response = (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response();
+                response.headers_mut().insert(axum::http::header::LOCATION,
+                    axum::http::HeaderValue::from_static("/v1/chat/completions"));
+                response
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut cfg = Config::default();
+        cfg.port = port; // A listener exists: ordinary dispatch would choose the filesystem-capable pi CLI.
+        cfg.user_asset_roots.clear();
+        cfg.skill_vault_paths.clear();
+        let mut disc = state(binary.clone()).discovery.lock().unwrap().clone();
+        disc.agents = vec![Agent { id: "pi".into(), path: Some(binary) }];
+        disc.keys.insert("nim".into(), vec!["PACKET_BOUNDARY_TEST_KEY".into()]);
+        disc.providers.insert("nim".into(), lingonberry_core::types::Provider {
+            id: "nim".into(), base_url: format!("http://127.0.0.1:{port}/v1"), style: None,
+        });
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.index_run_fts("old-private", "packet boundary review", "gather", "general_synthesis", "pi:nim", "", "PRIVATE_RECALL_CANARY").unwrap();
+        let state = AppState::new(cfg, disc, store);
+        let run = dispatch_run_async(state.clone(), DispatchOptions {
+            prompt: "packet boundary review".into(), worker_id: Some("pi:nim".into()),
+            model_override: Some("nvidia/nemotron-3.5-super-vl-120b-a12b".into()),
+            read_only: true, reference_files: vec![attachment.clone()],
+            cwd: Some(dir.path().to_string_lossy().into_owned()),
+            execution_timeout_s: Some(5), allow_keys: true, ..Default::default()
+        });
+        let run = terminal(&state, &run.id).await;
+        server.abort();
+        let _ = server.await;
+        assert_eq!(requests.lock().unwrap().len(), 1, "{outcome}: expected exactly one packet API request, got {:?}", run.error);
+        assert!(!marker.exists(), "{outcome}: packet must never spawn a CLI");
+        assert!(run.os_pid.is_none());
+        assert!(run.recall_hits.is_empty());
+        assert_eq!(run.sandbox_tier.as_deref(), Some("data_only_api"));
+        assert!(run.steps.iter().any(|s| s.stage == "packet" && s.detail.contains("input_sha256=")));
+        let body = requests.lock().unwrap()[0].clone();
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+        let sent = body["messages"][0]["content"].as_str().unwrap();
+        assert!(sent.starts_with("packet boundary review\nReference files below"));
+        assert!(sent.contains("APPROVED_SUBJECT_V1"));
+        assert!(sent.contains("sha256"));
+        assert!(!sent.contains("PRIVATE_RECALL_CANARY"));
+        assert!(!sent.contains("PRIVATE_CLI_CONTEXT"));
+        assert!(!sent.contains("PRIVATE_STEERING_CANARY"));
+        assert!(!run.steps.iter().any(|s| matches!(s.stage.as_str(), "pre_hook" | "post_hook" | "steering")));
+        assert!(!sent.contains("Context Roots"));
+        assert!(body.get("tools").is_none());
+        assert!(body.get("functions").is_none());
+        if outcome == "ok" {
+            assert_eq!(run.state, RunState::Unverified, "packet prose alone is not verified completion");
+            assert!(run.output.unwrap().contains("APPROVED_SUBJECT_V1"));
+        } else {
+            assert!(!matches!(run.state, RunState::Done | RunState::Unverified));
+        }
+    }
+}
+
+#[tokio::test]
+async fn packet_rejects_cli_and_symlink() {
+    isolated_home();
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("approved.txt");
+    fs::write(&file, "approved").unwrap();
+    let file = file.canonicalize().unwrap();
+    let state = state(stub(dir.path(), "touch worker-started"));
+    let options = DispatchOptions {
+        prompt: "review packet".into(), worker_id: Some("codex".into()),
+        model_override: Some("fixture-model".into()), read_only: true,
+        reference_files: vec![file.clone()], ..Default::default()
+    };
+    let blocked = dispatch_run_async(state.clone(), options.clone());
+    assert_eq!(blocked.state, RunState::Blocked);
+    assert_eq!(blocked.failure_class.as_deref(), Some("packet_worker_unsupported"));
+    assert!(!dir.path().join("worker-started").exists());
+    let link = dir.path().join("escape.txt");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let rejected = dispatch_run_async(state.clone(), DispatchOptions { reference_files: vec![link], ..options.clone() });
+    assert_eq!(rejected.state, RunState::Blocked);
+    assert!(rejected.error.unwrap().contains("symlink"));
+    let alias = dir.path().join("parent-escape");
+    std::os::unix::fs::symlink(file.parent().unwrap(), &alias).unwrap();
+    let escaped = dispatch_run_async(state.clone(), DispatchOptions {
+        reference_files: vec![alias.join("approved.txt")], ..options.clone()
+    });
+    assert_eq!(escaped.state, RunState::Blocked);
+    assert!(escaped.error.unwrap().contains("symlink"));
+    for (worker, model, gate) in [(None, options.model_override.clone(), None),
+        (options.worker_id.clone(), None, None),
+        (options.worker_id.clone(), options.model_override.clone(), Some("true".into()))] {
+        let blocked = dispatch_run_async(state.clone(), DispatchOptions {
+            worker_id: worker, model_override: model, gate_cmd: gate, ..options.clone()
+        });
+        assert_eq!(blocked.failure_class.as_deref(), Some("packet_contract_required"));
+    }
+    let cli_result = cli(dir.path(), "run", &["--read-only", "--model", "fixture-model", "--reference-file", file.to_str().unwrap()]);
+    assert!(!cli_result.status.success());
+    assert!(String::from_utf8_lossy(&cli_result.stderr).contains("reference packets require a provider API worker"));
 }

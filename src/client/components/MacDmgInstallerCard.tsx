@@ -9,7 +9,6 @@ import {
   Package,
   Play,
   RotateCcw,
-  ShieldCheck,
   Terminal,
 } from 'lucide-react';
 
@@ -21,10 +20,9 @@ interface MacDmgInstallerCardProps {
 }
 
 const REPO_URL = 'https://github.com/brusnyak/lingonberry-router';
-const DMG_DOWNLOAD_URL =
+export const DMG_DOWNLOAD_URL =
   'https://github.com/brusnyak/lingonberry-router/releases/latest/download/Lingonberry-Router.dmg';
 const RELEASES_URL = 'https://github.com/brusnyak/lingonberry-router/releases';
-const UPGRADE_COMMAND = 'bash "/Volumes/Lingonberry Router/Lingonberry Router.app/Contents/Resources/install_app.sh"';
 const LOCAL_DMG_COMMAND = './scripts/install_mac.sh --dmg';
 const SOURCE_INSTALL_COMMAND = './scripts/install_mac.sh';
 
@@ -41,7 +39,9 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
     try {
       await navigator.clipboard.writeText(text);
     } catch {
-      // Clipboard fallback still surfaces confirmation toast cleanly.
+      setCopiedKey(null);
+      onShowToast('Copy failed. Select and copy the command manually.');
+      return;
     }
     setCopiedKey(key);
     onShowToast(label);
@@ -70,7 +70,7 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
             [
               { id: 'dmg', label: 'DMG App' },
               { id: 'upgrade', label: 'Upgrade' },
-              { id: 'source', label: 'From Source' },
+              { id: 'source', label: 'Developer Source (Optional)' },
             ] as const
           ).map((item) => (
             <button
@@ -150,7 +150,7 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
                 }`}
               />
               <span className="font-mono text-[10px]">
-                {dragInstalled ? 'copied' : 'drag'}
+                {dragInstalled ? 'demo complete' : 'drag'}
               </span>
             </div>
 
@@ -181,8 +181,8 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
           <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 text-[11px] font-mono text-zinc-500 dark:text-zinc-400 flex flex-wrap items-center justify-between gap-2">
             <span>
               {dragInstalled
-                ? 'Installed to /Applications · ~/.lingonberry ready'
-                : 'Bundles lingonberry + lingonberry-core'}
+                ? 'Demonstration complete · no app was installed'
+                : 'Installation preview · demonstration only'}
             </span>
             <span>Ad-hoc signed DMG</span>
           </div>
@@ -194,12 +194,12 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
             <>
               <div className="space-y-1">
                 <h3 className="text-base font-semibold text-zinc-950 dark:text-white">
-                  Download, verify, then install or update
+                  Download, copy to Applications, then open
                 </h3>
                 <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                  Verify the release checksum and open the DMG. Run the bundled installer below
-                  to replace the app and CLI together while keeping settings and keys.
-                  macOS may request approval in Privacy &amp; Security for ad-hoc signed apps.
+                  Download and open the DMG. Drag Lingonberry Router.app into Applications,
+                  then open it from Applications. No terminal setup or developer tools are required.
+                  macOS may request approval in Privacy &amp; Security because the app is ad-hoc signed, not notarized.
                 </p>
               </div>
 
@@ -233,71 +233,36 @@ export const MacDmgInstallerCard: React.FC<MacDmgInstallerCardProps> = ({
                 </a>
               </div>
 
-              <div className="p-2.5 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 font-mono text-[11px]">
-                <div className="flex items-center gap-2 truncate">
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                  <code className="text-zinc-700 dark:text-zinc-300 truncate">
-                    {UPGRADE_COMMAND}
-                  </code>
-                </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void copyCommand(
-                      'xattr',
-                      UPGRADE_COMMAND,
-                      'Installer command copied'
-                    )
-                  }
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 shrink-0"
-                >
-                  {copiedKey === 'xattr' ? (
-                    <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-                  ) : (
-                    <Copy className="w-3 h-3" />
-                  )}
-                  <span>Copy Install</span>
-                </button>
-              </div>
             </>
           )}
 
           {method === 'upgrade' && (
-            <>
-              <div className="space-y-1">
-                <h3 className="text-base font-semibold text-zinc-950 dark:text-white">
-                  Install the next version with the same command
-                </h3>
-                <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                  Open the new verified DMG, then run its installer. Existing CLI and agent paths
-                  follow the replacement bundle. Settings, database, token, and Keychain stay
-                  in place; previous executables are backed up. Restart agent MCP sessions.
-                </p>
-              </div>
-              <div className="p-3 rounded-lg bg-zinc-50 dark:bg-[#09090B] border border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2 font-mono text-xs">
-                <code className="text-zinc-800 dark:text-zinc-200 truncate">{UPGRADE_COMMAND}</code>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void copyCommand('upgrade', UPGRADE_COMMAND, 'Upgrade command copied')
-                  }
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-700 dark:text-zinc-200 shrink-0"
-                >
-                  {copiedKey === 'upgrade' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  <span>Copy</span>
-                </button>
-              </div>
-              <div className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
-                No uninstall or settings reset is needed for an upgrade.
-              </div>
-            </>
+            <div className="space-y-3">
+              <h3 className="text-base font-semibold text-zinc-950 dark:text-white">
+                Replace the app, keep your data
+              </h3>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                Quit Lingonberry Router, download and open the new DMG, then drag
+                Lingonberry Router.app into Applications and choose Replace. Open
+                the app from Applications. No terminal command or settings reset is needed.
+              </p>
+              <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                Keep your existing ~/.lingonberry folder and Keychain entries. Back up
+                your data and previous app before upgrading; Finder replacement does
+                not provide automatic rollback. Restart existing agent MCP sessions
+                after updating. macOS may request approval in Privacy &amp; Security.
+              </p>
+              <a href={DMG_DOWNLOAD_URL} className="inline-flex items-center gap-2 text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+                <Download className="w-3.5 h-3.5" /> Download update DMG
+              </a>
+            </div>
           )}
 
           {method === 'source' && (
             <>
               <div className="space-y-1">
                 <h3 className="text-base font-semibold text-zinc-950 dark:text-white">
-                  Build &amp; package locally from source
+                  Optional developer build from source
                 </h3>
                 <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
                   Runs <code className="font-mono">cargo test --locked</code>, compiles{' '}

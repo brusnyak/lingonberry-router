@@ -26,12 +26,12 @@ pub fn mcp_tools_catalog() -> Value {
         "tools": [
             {
                 "name": "lb_brief",
-                "description": "Fast (<1.5 KB) lookup across indexed skills, commands, hooks, loops, and agents plus relevant past failure hints. Uses SQLite FTS5 + optional NIM reranking and abstains cleanly when no match passes floor.",
+                "description": "Fast (<1.5 KB) lookup across indexed skills, commands, hooks, loops, and agents plus relevant past failure hints. Local-only SQLite FTS5 by default; rerank=true explicitly approves sending the task and matched asset metadata to NVIDIA NIM. Abstains when no match passes floor.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "task": { "type": "string" },
-                        "rerank": { "type": "boolean", "default": false }
+                        "rerank": { "type": "boolean", "default": false, "description": "Explicitly approve NIM egress of this task and candidate metadata; use only with approved inputs." }
                     },
                     "required": ["task"]
                 }

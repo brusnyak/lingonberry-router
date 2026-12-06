@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { DocsCliPage } from './components/DocsCliPage';
-import { MacDmgInstallerCard } from './components/MacDmgInstallerCard';
+import { DMG_DOWNLOAD_URL } from './components/MacDmgInstallerCard';
 import { MenuBarGiga } from './components/MenuBarGiga';
 import { SetupLibraryPage } from './components/SetupLibraryPage';
 import { SpecsGatewayCronPage } from './components/SpecsGatewayCronPage';
@@ -90,7 +90,6 @@ export default function App() {
   const [telemetryQuery, setTelemetryQuery] = useState('');
   const [archOpen, setArchOpen] = useState(false);
   const [archTab, setArchTab] = useState<ArchTab>('brain');
-  const [installOpen, setInstallOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
@@ -127,7 +126,6 @@ export default function App() {
       if (e.key === 'Escape') {
         setTelemetryOpen(false);
         setArchOpen(false);
-        setInstallOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -303,14 +301,13 @@ export default function App() {
 
           {/* Zone 3: Single Primary Monochrome CTA */}
           <div className="flex items-center shrink-0">
-            <button
-              type="button"
-              onClick={() => setInstallOpen(true)}
+            <a
+              href={DMG_DOWNLOAD_URL}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-zinc-950 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Download .dmg</span>
-            </button>
+            </a>
           </div>
         </div>
       </header>
@@ -345,7 +342,6 @@ export default function App() {
             onShowToast={showToast}
             onOpenTelemetryModal={() => setTelemetryOpen(true)}
             onOpenArchModal={() => setArchOpen(true)}
-            onOpenDownloadModal={() => setInstallOpen(true)}
             onNavigateTab={navigateTab}
             onRefresh={() => runAction(() => triggerRescan())}
             onRoute={(p) => runAction(() => routeDryRun(p))}
@@ -712,40 +708,6 @@ export default function App() {
                 </p>
               )}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL 3: MACOS DMG INSTALLER */}
-      {installOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Install Lingonberry Router for macOS"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-        >
-          <div
-            className="absolute inset-0 bg-zinc-950/60 backdrop-blur-xs"
-            onClick={() => setInstallOpen(false)}
-          />
-          <div className="relative w-full max-w-2xl max-h-[90dvh] overflow-y-auto rounded-xl bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800 shadow-2xl p-6 z-10 space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-zinc-200 dark:border-zinc-800">
-              <div className="flex items-center gap-2">
-                <Download className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                <h3 className="text-sm font-semibold text-zinc-950 dark:text-white">
-                  Install or update Lingonberry Router
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setInstallOpen(false)}
-                className="text-zinc-400 hover:text-zinc-950 dark:hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <MacDmgInstallerCard onShowToast={showToast} compact />
           </div>
         </div>
       )}

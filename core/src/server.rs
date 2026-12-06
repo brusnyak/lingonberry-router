@@ -1,6 +1,6 @@
 use crate::agents::{
     apply_self_config_targets, build_brief_response, build_self_config_plan,
-    call_chunked_with_scope, call_provider_api_with_scope, classify_complexity,
+    call_chunked_with_scope, call_provider_api_with_scope, call_provider_packet_with_scope, classify_complexity,
     cook_prompt_with_catalog, is_output_truncated, proxy_provider_chat_with_headers,
     remove_self_config_targets, route_prompt_with_context, route_prompt_with_context_mode,
     select_escalation_candidate, serialize_brief_under_limit, validate_explicit_worker_policy_with_mode,
@@ -760,6 +760,8 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         && opts.simulate_fault.is_none()
         && (opts.live_api || state.execution == ExecutionMode::Live);
 
+    // Attachments are a data-only API packet, never permission to start a coding CLI.
+    let packet_mode = !opts.reference_files.is_empty();
     let effective_worktree = opts.use_worktree && !opts.read_only;
     let cwd_path = opts
         .cwd
@@ -812,7 +814,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     receipt.dependencies.fanout_group = opts.fanout_group.clone();
     state.store.insert_receipt(&receipt);
 
-    let cooked = receipt.cooked.clone().unwrap_or_else(|| {
+    let mut cooked = receipt.cooked.clone().unwrap_or_else(|| {
         cook_prompt_with_catalog(
             &opts.prompt,
             &discovery,
@@ -821,6 +823,16 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             Some(&state.store),
         )
     });
+
+    if packet_mode {
+        cooked.cooked_prompt = opts.prompt.clone();
+        cooked.selected_skill.clear();
+        cooked.selected_hook.clear();
+        cooked.retrieval_sources.clear();
+        cooked.skills.clear();
+        cooked.workflow_loop = Some("single".into());
+        cooked.selected_command = "data-only provider packet; no host tools".into();
+    }
 
     let effective_gate = opts
         .gate_cmd
@@ -837,15 +849,23 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         opts.spec_id.is_some(),
         &complexity_tier,
     );
-    let recall_hits = recall_similar_runs(&state.store, &opts.prompt, 3);
+    let recall_hits = if packet_mode { Vec::new() } else {
+        recall_similar_runs(&state.store, &opts.prompt, 3)
+    };
     let sandbox_health = probe_sandbox_health();
-    let selected_sandbox_res = select_sandbox_tier(
-        opts.sandbox_tier.as_deref(),
-        opts.phase == "overnight",
-        opts.spec_id.is_some(),
-        &sandbox_health,
-    ).and_then(|tier| validate_worker_sandbox(tier, effective_worktree, sandbox_health.docker_available));
+    let selected_sandbox_res = if packet_mode {
+        // No child process exists in this mode; the provider receives bounded data only.
+        Ok(SandboxTier::WorktreeOnly)
+    } else {
+        select_sandbox_tier(
+            opts.sandbox_tier.as_deref(),
+            opts.phase == "overnight",
+            opts.spec_id.is_some(),
+            &sandbox_health,
+        ).and_then(|tier| validate_worker_sandbox(tier, effective_worktree, sandbox_health.docker_available))
+    };
     let selected_sandbox_label = match &selected_sandbox_res {
+        Ok(_) if packet_mode => Some("data_only_api".into()),
         Ok(t) => Some(t.as_str().to_string()),
         Err(_) => opts.sandbox_tier.clone(),
     };
@@ -969,14 +989,20 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     };
 
     let reference_data = match crate::agents::reference_data(&opts.reference_files, opts.read_only) {
-        Ok(data) if data.is_empty() || matches!(selected_sandbox, SandboxTier::Seatbelt | SandboxTier::Bubblewrap) => data,
-        result => {
-            let reason = result.err().map(|e| e.to_string()).unwrap_or_else(||
-                "reference files require an enforced Seatbelt or Bubblewrap read-only sandbox".into());
+        Ok(data) => data,
+        Err(error) => {
+            let reason = error.to_string();
             return make_rejected_run("reference_guard".into(), None, None, RunState::Blocked,
                 Some("reference_rejected".into()), "Reference files rejected".into(), reason);
         }
     };
+
+    if packet_mode && (opts.worker_id.as_deref().map(str::trim).unwrap_or("").is_empty()
+        || requested_model.is_none() || effective_gate.is_some() || opts.spec_id.is_some()) {
+        return make_rejected_run("packet_guard".into(), None, None, RunState::Blocked,
+            Some("packet_contract_required".into()), "Packet contract required".into(),
+            "reference packets require explicit --worker and --model; no gate or spec is run; caller verifies the returned data".into());
+    }
 
     let mut spec_allowed_globs = opts.path_globs.clone().unwrap_or_default();
     if let Some(ref sid) = opts.spec_id {
@@ -1180,6 +1206,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         );
     }
 
+    if packet_mode && (worker.agent != "pi" || worker.base_url.is_none()) {
+        return make_rejected_run(worker.id.clone(), Some(worker.provider.clone()), None,
+            RunState::Blocked, Some("packet_worker_unsupported".into()),
+            "Worker does not support data-only packets".into(),
+            "reference packets require a provider API worker; local CLI/auth discovery and host tools are never used".into());
+    }
+
     // Load watcher: refuse non-pi local CLI worker dispatch when the machine is overloaded.
     if state.load_throttled.load(Ordering::Relaxed) && worker.agent != "pi" {
         return make_rejected_run(
@@ -1336,7 +1369,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         fanout_group: opts.fanout_group.clone(),
         failover_from,
         escalation_from: None,
-        sandbox_tier: Some(selected_sandbox.as_str().to_string()),
+        sandbox_tier: selected_sandbox_label.clone(),
         complexity_tier: Some(complexity_tier.clone()),
         spec_id: opts.spec_id.clone(),
         artifact_files: Vec::new(),
@@ -1503,12 +1536,14 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             &run_id,
             opts.spec_id.as_deref(),
         );
-        let steering_rules = load_matching_steering(
-            &base_cwd,
-            &crate::agents::word_tokens(&opts.prompt)
-                .into_iter()
-                .collect::<Vec<_>>(),
-        );
+        let steering_rules = if packet_mode {
+            Vec::new()
+        } else {
+            load_matching_steering(
+                &base_cwd,
+                &crate::agents::word_tokens(&opts.prompt).into_iter().collect::<Vec<_>>(),
+            )
+        };
         let mut cooked = cooked.clone();
         if !steering_rules.is_empty() || !recall_hits.is_empty() {
             let mut prefix = String::new();
@@ -1547,18 +1582,19 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         }
 
         // Safe Pre-Hook execution
-        let pre_hook_detail = run_safe_hook("pre", &cooked.selected_hook, &work_dir);
-        state.store.append_step(
-            &run_id,
-            SessionStep {
-                ts: now_sec(),
-                stage: "pre_hook".into(),
-                title: format!("Pre-hook `{}` executed", cooked.selected_hook),
-                detail: pre_hook_detail,
-                tone: "info".into(),
-            },
-        );
-
+        if !packet_mode {
+            let pre_hook_detail = run_safe_hook("pre", &cooked.selected_hook, &work_dir);
+            state.store.append_step(
+                &run_id,
+                SessionStep {
+                    ts: now_sec(),
+                    stage: "pre_hook".into(),
+                    title: format!("Pre-hook `{}` executed", cooked.selected_hook),
+                    detail: pre_hook_detail,
+                    tone: "info".into(),
+                },
+            );
+        }
         state.watchdog.record_provider_call(
             &worker.provider,
             matches!(worker.agent.as_str(), "claude" | "codex"),
@@ -1697,10 +1733,10 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
 
             // 1. Prefer real `pi-rust` CLI execution when `pi` is installed AND our local proxy is
             //    listening, OR for any other non-keyed local CLI agent (`claude`, `codex`, `opencode`, `omp`).
-            let use_pi_cli = worker.agent == "pi"
+            let use_pi_cli = !packet_mode && worker.agent == "pi"
                 && worker.path.is_some()
                 && local_proxy_listening(server_port);
-            let use_local_cli = worker.key_name.is_none()
+            let use_local_cli = !packet_mode && worker.key_name.is_none()
                 && worker.agent != "pi"
                 && worker.path.is_some();
 
@@ -2047,15 +2083,6 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 return;
             }
 
-            if !reference_data.is_empty() {
-                state.store.set_run_failure_class(&run_id, Some("sandbox_denied".into()));
-                state.store.finish_run_with_gate(&run_id, RunState::Blocked,
-                    Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
-                    Some("reference files require a sandboxed local worker; nothing was run".into()),
-                    None, None, None);
-                return;
-            }
-
             // 2. Direct provider-API path for read-only pi requests. No tools are available.
             if live_api {
                 if let (Some(base_url), Some(slot), Some(model)) = (
@@ -2064,7 +2091,22 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     worker.model.as_deref(),
                 ) {
                     let api_started = std::time::Instant::now();
-                    match call_chunked_with_scope(base_url, slot, model, &cooked, Some(&scope_for_task)).await {
+                    let api_result = if packet_mode {
+                        use sha2::{Digest, Sha256};
+                        let payload = format!("{}{}", opts.prompt, reference_data);
+                        state.store.append_step(&run_id, SessionStep {
+                            ts: now_sec(), stage: "packet".into(),
+                            title: "Data-only provider packet; no host tools".into(),
+                            detail: format!("input_sha256={:x}; attachments={}; one attempt; no recall/steering/hooks/fallback",
+                                Sha256::digest(payload.as_bytes()), opts.reference_files.len()),
+                            tone: "info".into(),
+                        });
+                        call_provider_packet_with_scope(base_url, slot, model,
+                            &payload, Some(&scope_for_task)).await
+                    } else {
+                        call_chunked_with_scope(base_url, slot, model, &cooked, Some(&scope_for_task)).await
+                    };
+                    match api_result {
                         Ok((text, finish_reason))
                             if !text.trim().is_empty()
                                 && !is_output_truncated(&text, finish_reason.as_deref()) =>
@@ -2111,7 +2153,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             if let Some(fallback) = state
                                 .registry
                                 .find_fallback_worker(&exclude, Some(&worker.provider))
-                                .filter(|fb| !explicit_worker_requested || fb.provider == worker.provider)
+                                .filter(|fb| !packet_mode && (!explicit_worker_requested || fb.provider == worker.provider))
                             {
                                 if let (
                                     Some(fb_base),
@@ -2202,7 +2244,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                 Some(elapsed_ms),
                                 Some(false),
                                 Some("not_run"),
-                                Some(format!("{failed_reason}; failover exhausted")),
+                                Some(if packet_mode {
+                                    format!("packet request failed; no retry or fallback performed: {failed_reason}")
+                                } else {
+                                    format!("{failed_reason}; failover exhausted")
+                                }),
                                 None,
                                 None,
                                 None,
@@ -2814,18 +2860,19 @@ async fn finalize_run_with_gate(
             ctx.effective_gate.unwrap_or("none"),
         );
     }
-    let post_hook_detail = run_safe_hook("post", &ctx.cooked.selected_hook, ctx.work_dir);
-    ctx.state.store.append_step(
-        ctx.run_id,
-        SessionStep {
-            ts: now_sec(),
-            stage: "post_hook".into(),
-            title: format!("Post-hook `{}` verified", ctx.cooked.selected_hook),
-            detail: post_hook_detail,
-            tone: "info".into(),
-        },
-    );
-
+    if !ctx.cooked.selected_hook.is_empty() {
+        let post_hook_detail = run_safe_hook("post", &ctx.cooked.selected_hook, ctx.work_dir);
+        ctx.state.store.append_step(
+            ctx.run_id,
+            SessionStep {
+                ts: now_sec(),
+                stage: "post_hook".into(),
+                title: format!("Post-hook `{}` verified", ctx.cooked.selected_hook),
+                detail: post_hook_detail,
+                tone: "info".into(),
+            },
+        );
+    }
     ctx.state.store.append_step(
         ctx.run_id,
         SessionStep {
@@ -6148,7 +6195,8 @@ fn is_orphaned_child(os_pid: u32, run_created_at: &str) -> bool {
 /// Ends runs left over from a dead core. A worker that outlived it has lost its output pipe
 /// and can never report, so it is terminated; a worker whose parent is still alive is left alone.
 async fn reconcile_orphaned_runs(store: &SqliteStore) {
-    for run in store.list_runs() {
+    // Execution recovery must not use the bounded display-history window.
+    for run in store.list_active_runs() {
         if run.state != RunState::Running && run.state != RunState::Leased {
             continue;
         }
@@ -6427,16 +6475,18 @@ mod tests {
         });
         assert_eq!(blocked_mut.state, RunState::Blocked);
         assert!(blocked_mut.error.as_deref().unwrap().contains("destructive prompt requires owner approval"));
-        // Read-only run mentioning destructive words with attached reference data is allowed:
-        let allowed_ro = dispatch_run_async(state, DispatchOptions {
+        // Read-only wording never grants a filesystem-capable CLI access to attachments:
+        let blocked_packet = dispatch_run_async(state, DispatchOptions {
             prompt: "summarize why delete all files failed".into(),
             worker_id: Some("codex".into()),
-            reference_files: vec![file],
+            reference_files: vec![file.canonicalize().unwrap()],
+            model_override: Some("fixture-model".into()),
             read_only: true,
             simulate_fault: Some("none".into()),
             ..Default::default()
         });
-        assert_ne!(allowed_ro.state, RunState::Blocked);
+        assert_eq!(blocked_packet.state, RunState::Blocked);
+        assert_eq!(blocked_packet.failure_class.as_deref(), Some("packet_worker_unsupported"));
     }
 
     #[tokio::test]
@@ -6604,6 +6654,41 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::FORBIDDEN, "path {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn restart_scan_includes_old_active_runs_beyond_history_limits() {
+        let st = test_state();
+        for i in 0..105 {
+            let run: Run = serde_json::from_value(serde_json::json!({
+                "id": format!("old-active-{i}"), "created_at": "2020-01-01T00:00:00Z",
+                "worker": "codex", "prompt": "test", "steps": [],
+                "state": if i % 2 == 0 { "running" } else { "leased" }
+            })).unwrap();
+            st.store.insert_run(&run).unwrap();
+        }
+        for i in 0..205 {
+            let run: Run = serde_json::from_value(serde_json::json!({
+                "id": format!("new-history-{i}"), "created_at": "2026-12-05T00:00:00Z",
+                "worker": "codex", "prompt": "test", "steps": [], "state": "done"
+            })).unwrap();
+            st.store.insert_run(&run).unwrap();
+        }
+        let queued: Run = serde_json::from_value(serde_json::json!({
+            "id": "queued", "created_at": "2020-01-01T00:00:00Z",
+            "worker": "codex", "prompt": "test", "steps": [], "state": "queued"
+        })).unwrap();
+        st.store.insert_run(&queued).unwrap();
+        assert_eq!(st.store.list_runs().len(), 200, "display history stays bounded");
+        assert_eq!(st.store.list_active_runs().len(), 106, "execution cannot omit active runs");
+        reconcile_orphaned_runs(&st.store).await;
+        for i in 0..105 {
+            let run = st.store.get_run(&format!("old-active-{i}")).unwrap();
+            assert_eq!(run.state, RunState::Failed);
+            assert!(run.error.as_deref().unwrap().starts_with("orphaned:"));
+        }
+        assert_eq!(st.store.get_run("queued").unwrap().state, RunState::Queued);
+        assert_eq!(st.store.get_run("new-history-0").unwrap().state, RunState::Done);
     }
 
     #[cfg(unix)]
