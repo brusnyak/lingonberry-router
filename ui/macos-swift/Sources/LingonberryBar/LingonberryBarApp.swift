@@ -358,6 +358,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         setupNotificationsIfBundled()
         Task { @MainActor in
             await self.ensureCoreRunningAsync()
+            // Watchdog: if the core dies while the tray is alive, relaunch it. Never when a
+            // foreign listener owns the port (fail closed), and never two launches at once.
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                if case .none = await self.coreListenerState(), self.coreProcess?.isRunning != true {
+                    await self.ensureCoreRunningAsync()
+                }
+            }
         }
 
         // Dev-only: render the popover to a PNG without opening a window.
