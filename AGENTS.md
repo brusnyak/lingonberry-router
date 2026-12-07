@@ -43,6 +43,8 @@ pi:openrouter  → openrouter/auto (metered_paid, requires --approve)
 claude, codex, opencode, kilo, omp  → Local CLIs (own auth)
 ```
 
+Setting `smart_select` to true in the router config lets NVIDIA NIM models choose skills in `brief` (task text and asset descriptions leave the machine). Any failure falls back to word search.
+
 ## Lean MCP Surface (5 Tools)
 Configure once (or via **Setup → Self-Config**):
 ```json
