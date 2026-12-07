@@ -66,7 +66,7 @@ pub fn known_provider(id: &str) -> Option<(&'static str, Option<&'static str>, O
         "openrouter" => Some((
             "https://openrouter.ai/api/v1",
             Some("openai-completions"),
-            Some("openrouter/auto"),
+            Some("nvidia/nemotron-3.5-super-vl:free"),
         )),
         "groq" => Some((
             "https://api.groq.com/openai/v1",
@@ -661,6 +661,15 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
                     .map(|m| KeyCostTier::from_str(&m.cost_tier))
             })
             .unwrap_or_else(|| infer_cost_tier(prov, None));
+        let tier = if prov == "openrouter" {
+            if default_model.as_deref().is_some_and(|m| m.ends_with(":free")) {
+                KeyCostTier::FreeTier
+            } else {
+                KeyCostTier::MeteredPaid
+            }
+        } else {
+            tier
+        };
         let caps = crate::capabilities::probe_model_capabilities(
             default_model.as_deref(),
             prov,
@@ -741,6 +750,10 @@ pub fn provider_models(provider: &str, default_model: &str) -> Vec<String> {
             "nvidia/nemotron-3.5-lightning-30b-a3b",
             "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
         ],
+        "openrouter" => &[
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "google/gemma-4-31b-it:free",
+        ],
         "google" => &[
             "gemini-2.5-flash",
             "gemini-2.5-pro",
@@ -773,7 +786,8 @@ pub fn provider_supports_model(provider: &str, model: &str, discovery: &Discover
         return true;
     }
     if prov == "openrouter" {
-        return true;
+        // Free models only: a paid id on this key would bill the owner.
+        return m.ends_with(":free");
     }
     if let Some((_, _, def_m)) = known_provider(prov) {
         if def_m.is_some_and(|dm| provider_models(prov, dm).iter().any(|id| id == m)) {

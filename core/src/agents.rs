@@ -2339,7 +2339,7 @@ pub fn shared_http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .pool_idle_timeout(std::time::Duration::from_secs(60))
-            .timeout(std::time::Duration::from_secs(240))
+            .timeout(std::time::Duration::from_secs(1200)) // high-thinking replies run well past 4 min
             .user_agent("lingonberry-router/0.1")
             .build()
             .expect("reqwest client build")

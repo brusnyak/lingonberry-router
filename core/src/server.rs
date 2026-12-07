@@ -57,7 +57,7 @@ use crate::types::{
     DiscoveryData, DispatchEvent, EdgeCondition, GraphEdge, GraphExecutionState,
     GraphExecutionStatus, GraphNode, GraphNodeKind, GraphNodeResult, GraphSpec,
     HumanCheckpointPrompt, JobRow, KeyCostTier, KeychainSlotMeta, LiveWorker, OvernightSummary,
-    OvernightTicket, Overview, RouterState, Run, RunState, SelfConfigPlan, SessionRow,
+    OvernightTicket, Overview, ReadinessReport, RouterState, Run, RunState, SelfConfigPlan, SessionRow,
     SessionStep, Snapshot, StatusHeartbeat, SystemInfo, TelemetryPoint,
 };
 use crate::watchdog::{safe_worker_env_limits, HostWatchdog};
@@ -534,6 +534,205 @@ impl AppState {
             indexed_skills_count,
             prompt_templates_count,
             hermes,
+        }
+    }
+
+    /// Builds a compact snapshot (< 10KB) with counts and short recent runs only.
+    /// Omits verbose fields: full session outputs, steps, cooked prompts, telemetry,
+    /// specs, graphs, graph_executions, dispatch_events, trusted_workspaces, hermes,
+    /// overnight, readiness, watchdog, sandbox, swarm, gateway.
+    pub fn build_compact_snapshot(&self) -> Snapshot {
+        let now = now_sec();
+        let runs = self.store.list_runs_summary(200);
+        let mut workers = self.registry.key_status();
+        let stats_24h = self.store.worker_24h_stats();
+        let discovered_workers = self.registry.list_workers();
+        for w in &mut workers {
+            let prov_worker_id = w.provider.as_deref().map(|p| format!("pi:{p}"));
+            let stat = stats_24h
+                .get(&w.name)
+                .or_else(|| prov_worker_id.as_deref().and_then(|id| stats_24h.get(id)))
+                .or_else(|| w.provider.as_deref().and_then(|p| stats_24h.get(p)));
+            if let Some((_, _, _, rate, top_err)) = stat {
+                w.success_rate_24h = Some(*rate);
+                w.top_error_24h = top_err.clone();
+            }
+            w.configured_model = prov_worker_id
+                .as_deref()
+                .and_then(|id| discovered_workers.iter().find(|dw| dw.id == id))
+                .and_then(|dw| dw.model.clone())
+                .or_else(|| {
+                    w.provider
+                        .as_deref()
+                        .and_then(|p| known_provider(p).and_then(|(_, _, m)| m.map(str::to_string)))
+                });
+            w.healthy = Some(w.cooling_remaining_s == 0);
+        }
+        let sys = collect_system_info();
+        let (jobs, cron_live) = self.store.list_jobs_with_live();
+
+        let parse_epoch = |iso: &str| -> f64 {
+            DateTime::parse_from_rfc3339(iso)
+                .map(|dt| dt.timestamp_millis() as f64 / 1000.0)
+                .unwrap_or(now)
+        };
+
+        let truncate = |text: &str, max: usize| -> String {
+            if text.chars().count() > max {
+                text.chars().take(max).collect::<String>() + "…"
+            } else {
+                text.to_string()
+            }
+        };
+
+        let workers_live: Vec<LiveWorker> = runs
+            .iter()
+            .filter(|r| r.state == RunState::Running || r.state == RunState::Leased)
+            .map(|r| {
+                let started = parse_epoch(&r.created_at);
+                let live_elapsed = (now - started).max(0.0);
+                LiveWorker {
+                    pid: r.pid.unwrap_or(0),
+                    worker: r.worker.clone(),
+                    caller: r.caller.clone(),
+                    key: r.key_name.clone(),
+                    model: r.model.clone(),
+                    provider: r.provider.clone(),
+                    run_id: Some(r.id.clone()),
+                    task: truncate(&r.prompt, 120),
+                    started,
+                    elapsed_s: r
+                        .elapsed_ms
+                        .map(|m| m as f64 / 1000.0)
+                        .unwrap_or(live_elapsed),
+                    fanout_group: r.fanout_group.clone(),
+                }
+            })
+            .collect();
+
+        let completed_24h = runs
+            .iter()
+            .filter(|r| matches!(r.state, RunState::Done | RunState::Unverified))
+            .count();
+        let failed_24h = runs
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    RunState::Failed | RunState::Escalated | RunState::Blocked | RunState::Killed
+                )
+            })
+            .count();
+        let finished: Vec<f64> = runs
+            .iter()
+            .filter_map(|r| r.elapsed_ms.map(|m| m as f64 / 1000.0))
+            .collect();
+        let avg_duration_s = if finished.is_empty() {
+            None
+        } else {
+            Some(finished.iter().sum::<f64>() / finished.len() as f64)
+        };
+
+        // Compact sessions: only last 10, no output/steps/cooked/recall_hits
+        let sessions = runs
+            .into_iter()
+            .take(10)
+            .map(|r| {
+                let ts = parse_epoch(&r.created_at);
+                let is_active = r.state == RunState::Running || r.state == RunState::Leased;
+                let duration_s = if is_active {
+                    (now - ts).max(0.0)
+                } else {
+                    r.elapsed_ms.unwrap_or(0) as f64 / 1000.0
+                };
+                let gate_status = r.gate_status.or_else(|| {
+                    r.gate_passed.map(|p| {
+                        if p {
+                            "passed".to_string()
+                        } else {
+                            "failed".to_string()
+                        }
+                    })
+                });
+                SessionRow {
+                    id: r.id,
+                    ts,
+                    prompt: if r.prompt.chars().count() > 120 {
+                        r.prompt.chars().take(120).collect::<String>() + "…"
+                    } else {
+                        r.prompt
+                    },
+                    worker: r.worker,
+                    caller: r.caller,
+                    key: r.key_name,
+                    model: r.model,
+                    provider: r.provider,
+                    state: r.state.as_str().to_string(),
+                    duration_s,
+                    reason: r.error,
+                    output: None,  // Omit full output in compact mode
+                    receipt_id: r.receipt_id,
+                    cooked: None,  // Omit cooked prompt in compact mode
+                    steps: Vec::new(),  // Omit steps in compact mode
+                    fanout_group: r.fanout_group,
+                    failover_from: r.failover_from,
+                    tokens_in: r.tokens_in,
+                    tokens_out: r.tokens_out,
+                    gate_status,
+                    cost_tier: r.cost_tier,
+                    escalation_from: r.escalation_from,
+                    sandbox_tier: r.sandbox_tier,
+                    complexity_tier: r.complexity_tier,
+                    spec_id: r.spec_id,
+                    cognitive_mode: r.cognitive_mode,
+                    recall_hits: Vec::new(),  // Omit recall hits in compact mode
+                    stall_count: r.stall_count,
+                    failure_class: r.failure_class,
+                    log_path: r.log_path,
+                    worktree_path: r.worktree_path,
+                    worktree_status: r.worktree_status,
+                }
+            })
+            .collect();
+
+        Snapshot {
+            ts: now,
+            overview: Overview {
+                running: workers_live.len(),
+                live_workers: workers_live.len(),
+                completed_24h,
+                failed_24h,
+                avg_duration_s,
+                cost_24h_usd: Some(0.0),
+                calls_24h: Some(completed_24h + failed_24h + workers_live.len()),
+                cpu_pct: sys.cpu_pct,
+            },
+            workers,
+            workers_live,
+            sessions,
+            jobs,
+            cron_live,
+            router: RouterState {
+                up: true,
+                serve: true,
+                proxy: true,
+            },
+            system: sys,
+            telemetry: Vec::new(),  // Empty in compact mode
+            readiness: ReadinessReport::default(),  // Empty in compact mode
+            overnight: OvernightSummary::default(),  // Empty in compact mode
+            watchdog: None,
+            sandbox: None,
+            swarm: None,
+            gateway: None,
+            specs: Vec::new(),
+            graphs: Vec::new(),
+            graph_executions: Vec::new(),
+            dispatch_events: Vec::new(),
+            trusted_workspaces: Vec::new(),
+            indexed_skills_count: 0,
+            prompt_templates_count: 0,
+            hermes: None,
         }
     }
 }
@@ -2706,8 +2905,8 @@ fn classify_api_failure(err: &str) -> String {
 /// Apply lean context flags across ALL `pi` providers so `~/.claude/skills` with broken YAML
 /// frontmatter never crash `pi` and starter context stays under budget.
 fn lean_pi_args(_provider: &str, read_only: bool) -> Vec<String> {
-    let tools = if read_only { "read,grep" } else { "read,grep,edit,write,bash" };
-    ["--no-skills", "--no-mcp", "--no-context-files", "--no-prompt-templates", "--tools", tools]
+    let tools = if read_only { "read,grep,find,ls" } else { "read,grep,find,ls,edit,write,bash" };
+    ["--no-skills", "--no-mcp", "--no-prompt-templates", "--thinking", "high", "--tools", tools]
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -6068,6 +6267,16 @@ async fn post_v1_chat_completions(
         .get(&provider)
         .map(|s| KeyCostTier::from_str(s))
         .unwrap_or_else(|| infer_cost_tier(&provider, None));
+    // OpenRouter is decided per model: only ":free" ids skip the paid gate.
+    let tier = if provider == "openrouter" {
+        if stripped_model.as_deref().unwrap_or(&requested_model).ends_with(":free") {
+            KeyCostTier::FreeTier
+        } else {
+            KeyCostTier::MeteredPaid
+        }
+    } else {
+        tier
+    };
     if cfg.paid_keys_require_approval && !allow_paid_header && tier == KeyCostTier::MeteredPaid {
         return (
             StatusCode::PAYMENT_REQUIRED,
@@ -7247,7 +7456,8 @@ mod tests {
         );
         assert!(pi_nim.contains(&"--no-skills".to_string()));
         assert!(pi_nim.contains(&"--no-mcp".to_string()));
-        assert!(pi_nim.contains(&"--no-context-files".to_string()));
+        assert!(!pi_nim.contains(&"--no-context-files".to_string()));
+        assert!(pi_nim.windows(2).any(|w| w == ["--thinking", "high"]));
 
         let codex_args = build_worker_cli_args(
             "codex",
