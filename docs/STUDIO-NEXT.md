@@ -26,6 +26,11 @@ The cloud Studio environment where the Priority 1 & Analytics backend edits belo
 - Skill bodies added nothing over descriptions. Free OpenRouter Gemma answered 2 of 124 calls.
 - Open: `.off` roots listed in `user_asset_roots` are ignored; indexing them gave 25/28 (was 21/28).
 
+### Built 7 Dec 2026 (supersedes "Not implemented" above)
+- `smart_select` (opt-in, `core/src/smart.rs`), `lingonberry-core do`, configured `.off` roots, berry theme.
+- Release build, 62 cases: positives 26/28, unseen 12/18, false 5/16, p50 1.6 s, p95 4.2 s, 3 fallbacks.
+- Open: unseen and false-alarm targets; the destructive guard also reads the playbook `do` appends.
+
 ### How Studio delivers from now on (CI is its compiler)
 - Push a branch and open a PR. Never push `main`.
 - One logic change per PR, with its test. Done means every CI job is green.
