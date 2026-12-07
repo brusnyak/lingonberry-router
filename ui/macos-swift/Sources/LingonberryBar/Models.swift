@@ -1246,3 +1246,41 @@ struct RestoreSkillResult: Codable {
 
 
 
+
+// MARK: - Adoption (GET /api/adoption?days=7)
+
+struct AdoptionClient: Codable, Identifiable, Equatable {
+    let client: String
+    let calls: Int
+    let tools: [String: Int]
+    let last_call: String?
+    var id: String { client }
+
+    /// "lb_brief 4, lb_run 2" — most used first, ties alphabetical.
+    var toolsSummary: String {
+        tools.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+            .map { "\($0.key.isEmpty ? "?" : $0.key) \($0.value)" }
+            .joined(separator: ", ")
+    }
+}
+
+struct AdoptionResponse: Codable, Equatable {
+    let days: Int
+    let clients: [AdoptionClient]
+
+    /// Most calls first; stable by name.
+    var sortedClients: [AdoptionClient] {
+        clients.sorted { $0.calls != $1.calls ? $0.calls > $1.calls : $0.client < $1.client }
+    }
+}
+
+// MARK: - Sessions filtering
+
+enum SessionFiltering {
+    /// Real-only mode keeps sessions whose id the daemon listed in `/api/runs?real=1`.
+    /// `realIDs == nil` (not loaded yet / fetch failed) shows everything rather than hiding work.
+    static func visible(_ sessions: [SessionRow], realIDs: Set<String>?, showTests: Bool) -> [SessionRow] {
+        guard !showTests, let realIDs else { return sessions }
+        return sessions.filter { realIDs.contains($0.id) }
+    }
+}

@@ -43,8 +43,23 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
 
+const HELP_COMMANDS: &str = "Commands by task:
+
+ - Choose:     brief, skills, prompts, route
+ - Run:        run, fanout, inspect, kill
+ - Wire up:    init, self-config, delegate-gate, mcp, serve, trust
+ - Diagnose:   doctor, discover, check, hygiene
+ - Improve:    hermes, graph, eval-chop";
+
 #[derive(Parser)]
-#[command(name = "lingonberry-core", version, about = "Lingonberry AI Agent Router")]
+#[command(
+    name = "lingonberry-core",
+    version,
+    about = "Local router: picks the skill, worker and model for a task, then gates the result",
+    help_template = "{name} {version}\n{about}\n\nUsage: {usage}\n\n{before-help}Options:\n{options}{after-help}",
+    before_help = HELP_COMMANDS,
+    after_help = "\nExamples:\n  Pick assets for a task:\n    $ lingonberry-core brief \"fix flaky sqlite test\"\n\n  Run it on a free worker with a gate:\n    $ lingonberry-core run \"review auth guard\" --worker pi:nim --gate test\n\n  Check everything is wired:\n    $ lingonberry-core doctor\n\nRun `lingonberry-core <command> --help` for details."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -72,6 +87,11 @@ enum SkillsSubcommand {
     /// Show verified recipe for a skill: invocation pattern, inputs, gate, output contract
     Recipe {
         name: String,
+    },
+    /// Lint skill directories for frontmatter and naming issues
+    Lint {
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
     },
  }
 
@@ -291,6 +311,8 @@ enum Commands {
         #[arg(long)]
         hook: bool,
     },
+    /// PreToolUse hook for the subagent tool: reads hook JSON on stdin, prints router guidance
+    DelegateGate,
     /// Run the 20-prompt empirical prompt-chopping benchmark (SingleShot vs Structural vs LlmDagPlanner)
     EvalChop {
         #[arg(long)]
@@ -1031,6 +1053,10 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                SkillsSubcommand::Lint { paths } => {
+                    let exit_code = lingonberry_core::lint::run_cli(paths);
+                    std::process::exit(exit_code);
+                }
             }
         }
         Commands::Prompts { action } => {
@@ -1128,6 +1154,44 @@ async fn main() -> Result<()> {
                 }
             } else {
                 println!("{}", serialize_brief_under_limit(&resp, 1500));
+            }
+        }
+        Commands::DelegateGate => {
+            use std::io::Read;
+            let mut buf = String::new();
+            let _ = io::stdin().read_to_string(&mut buf);
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(buf.trim()) else {
+                return Ok(());
+            };
+            let input = v.get("tool_input").cloned().unwrap_or_default();
+            let text = format!(
+                "{} {}",
+                input.get("description").and_then(|x| x.as_str()).unwrap_or(""),
+                input.get("prompt").and_then(|x| x.as_str()).unwrap_or("")
+            );
+            let task: String = text.chars().take(400).collect();
+            let cfg = load_config().unwrap_or_default();
+            if cfg.delegation_mode == "off" || task.trim().is_empty() {
+                return Ok(());
+            }
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            let resp = build_brief_response(&task, false, &cfg, &store).await;
+            let marker = lingonberry_core::config::lingonberry_home().join("gate-seen");
+            let key = format!("{:x}\n", {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                task.hash(&mut h);
+                h.finish()
+            });
+            let seen = std::fs::read_to_string(&marker).map(|s| s.contains(key.trim())).unwrap_or(false);
+            if let Some(out) = lingonberry_core::agents::delegate_gate_decision(&cfg.delegation_mode, &input, &resp, seen) {
+                if !seen {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&marker) {
+                        let _ = f.write_all(key.as_bytes());
+                    }
+                }
+                println!("{out}");
             }
         }
         Commands::EvalChop { live_api } => {
@@ -1427,5 +1491,24 @@ mod reference_cli_tests {
             Cli::try_parse_from(["lb", "inspect", "abc123"]).unwrap().command,
             Commands::Inspect { .. }
         ));
+    }
+}
+
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn grouped_help_lists_every_command() {
+        let help = HELP_COMMANDS;
+        for sub in Cli::command().get_subcommands() {
+            let n = sub.get_name();
+            if n == "help" {
+                continue;
+            }
+            assert!(help.contains(n), "command `{n}` missing from HELP_COMMANDS");
+        }
     }
 }

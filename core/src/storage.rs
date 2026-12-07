@@ -3,9 +3,7 @@ use crate::cron::{scan_live_cron_processes, scan_os_cron_jobs};
 use crate::types::{
     DispatchEvent, GraphExecutionState, GraphSpec, JobRow, LiveCronProcess, OvernightTicket,
     GateResultArtifact,
-    Receipt, ReceiptArtifacts, ReceiptContent, ReceiptDecision, ReceiptDependencies,
-    ReceiptExclusion, ReceiptExclusionSummary, ReceiptIdentity, ReceiptLocation,
-    ReceiptSelection, RoutingPrior, Run, RunState, SessionStep, SkillIndexEntry,
+    Receipt, RoutingPrior, Run, RunState, SessionStep, SkillIndexEntry,
     SkillPatchProposal, TrustedWorkspace,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -1911,7 +1909,7 @@ impl SqliteStore {
         }) else {
             return (by_id, by_name);
         };
-        let mut bump = |map: &mut BTreeMap<String, (usize, usize, Option<f64>)>,
+        let bump = |map: &mut BTreeMap<String, (usize, usize, Option<f64>)>,
                         key: &str,
                         event_kind: &str,
                         ts: f64| {
@@ -2683,6 +2681,10 @@ impl SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{
+        ReceiptArtifacts, ReceiptContent, ReceiptDecision, ReceiptDependencies,
+        ReceiptIdentity, ReceiptLocation,
+    };
 
     #[test]
     fn cancellation_survives_stale_worker_writes_and_receipt_completion() {

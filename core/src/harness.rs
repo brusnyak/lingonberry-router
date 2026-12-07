@@ -528,14 +528,6 @@ impl WorktreeHandle {
             }
             _ => {}
         }
-        let base_dirty = Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(&self.repo_root)
-            .worktree_output()
-            .map_err(|e| format!("git status failed: {e}"))?;
-        if !String::from_utf8_lossy(&base_dirty.stdout).trim().is_empty() {
-            return Err("base repository has uncommitted changes; commit or stash before applying worktree".into());
-        }
         let wt_rev = self
             .snapshot_worktree_commit()?
             .ok_or_else(|| "no worktree commit found to apply".to_string())?;
@@ -553,9 +545,48 @@ impl WorktreeHandle {
         if !diff.status.success() {
             return Err(String::from_utf8_lossy(&diff.stderr).trim().to_string());
         }
+        // A dirty base is the normal state of real work. Apply onto it when the touched paths do not
+        // overlap; otherwise keep the worktree and save a patch the caller can apply by hand.
+        let base_dirty = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&self.repo_root)
+            .worktree_output()
+            .map_err(|e| format!("git status failed: {e}"))?;
+        let dirty_paths: Vec<String> = String::from_utf8_lossy(&base_dirty.stdout)
+            .lines()
+            .filter(|l| l.len() > 3)
+            .flat_map(|l| l[3..].split(" -> ").map(|p| p.trim_matches('"').to_string()).collect::<Vec<_>>())
+            .collect();
+        let base_is_dirty = !dirty_paths.is_empty();
+        if base_is_dirty {
+            let names = Command::new("git")
+                .args(["diff", "--name-only", &base_rev, &wt_rev])
+                .current_dir(&self.repo_root)
+                .worktree_output()
+                .map_err(|e| format!("git diff failed: {e}"))?;
+            let touched: Vec<String> = String::from_utf8_lossy(&names.stdout).lines().map(str::to_string).collect();
+            let overlap: Vec<&String> = touched
+                .iter()
+                .filter(|t| dirty_paths.iter().any(|d| d == *t || d.trim_end_matches('/') == t.as_str() || t.starts_with(d.as_str())))
+                .collect();
+            if !overlap.is_empty() {
+                let dir = crate::config::lingonberry_home().join("patches");
+                let _ = std::fs::create_dir_all(&dir);
+                let name = self.worktree_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "run".into());
+                let patch = dir.join(format!("{name}.patch"));
+                let _ = std::fs::write(&patch, &diff.stdout);
+                return Err(format!(
+                    "worktree changes overlap uncommitted base edits ({}); patch saved to {}; apply with `git apply --3way {}`",
+                    overlap.iter().take(3).map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+                    patch.display(),
+                    patch.display()
+                ));
+            }
+        }
+        let apply_args: &[&str] = if base_is_dirty { &["apply", "--3way"] } else { &["apply", "--3way", "--index"] };
         let apply_out = worktree_output(
             Command::new("git")
-                .args(["apply", "--3way", "--index"])
+                .args(apply_args)
                 .current_dir(&self.repo_root),
             Some(&diff.stdout),
         ).map_err(|e| format!("git apply failed: {e}"))?;
@@ -565,10 +596,12 @@ impl WorktreeHandle {
                 String::from_utf8_lossy(&apply_out.stderr).trim()
             ));
         }
-        Command::new("git")
-            .args(["reset", "-q", "HEAD"])
-            .current_dir(&self.repo_root)
-            .worktree_output().map_err(|e| format!("git reset failed: {e}"))?;
+        if !base_is_dirty {
+            Command::new("git")
+                .args(["reset", "-q", "HEAD"])
+                .current_dir(&self.repo_root)
+                .worktree_output().map_err(|e| format!("git reset failed: {e}"))?;
+        }
         self.cleanup();
         Ok(())
     }

@@ -14,6 +14,7 @@ pub mod hermes;
 pub mod hygiene;
 pub mod keychain;
 pub mod library;
+pub mod lint;
 pub mod mcp;
 pub mod registry;
 pub mod sandbox;

@@ -181,6 +181,5 @@ if [[ "$LAUNCH" -eq 1 ]]; then
   [[ "$new_exe" == "$BUNDLED_CORE" ]] || fail "healthy listener uses another core: $new_exe"
 fi
 trap - EXIT
-echo "Installed $DEST"
-echo "Previous executables saved in $BACKUP"
-echo 'Settings, database, bearer token and Keychain preserved. Restart agent MCP sessions.'
+printf '  \033[38;5;161m●\033[0m Installed %s\n' "$DEST"
+printf '    backup   %s\n    kept     settings, database, token, Keychain\n    next     restart agent MCP sessions, then: lingonberry-core doctor\n' "$BACKUP"

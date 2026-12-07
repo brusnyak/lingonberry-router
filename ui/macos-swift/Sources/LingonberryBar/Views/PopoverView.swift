@@ -131,6 +131,7 @@ private struct ClassicDashboardContent: View {
                 JobDetailView(job: job, store: store, onClose: { store.selectedJob = nil })
             }
             SessionsView(store: store)
+            AdoptionView(store: store)
         }
         .padding(14)
     }
@@ -1003,6 +1004,13 @@ struct SessionsView: View {
                 tab("blocked", store.sessions.filter { $0.state == "blocked" || $0.state == "failed" || $0.state == "escalated" || $0.state == "killed" }.count)
                 tab("done", store.sessions.filter { $0.state == "done" || $0.state == "unverified" }.count)
             }
+            Toggle(isOn: $store.showTestRuns) {
+                Text(store.showTestRuns ? "Show test runs" : "Show test runs (\(store.hiddenTestRunCount) hidden)")
+                    .font(mono(10))
+                    .foregroundStyle(theme.textDim)
+            }
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
 
             VStack(spacing: 6) {
                 ForEach(Array(visible.prefix(expanded == nil ? 8 : 20))) { session in
@@ -1049,6 +1057,42 @@ struct SessionsView: View {
         }
         .buttonStyle(.plain)
         .focusable(false)
+    }
+}
+
+// MARK: - Adoption
+
+struct AdoptionView: View {
+    @ObservedObject var store: RouterStore
+    @Environment(\.colorScheme) private var colorScheme
+    private var theme: ThemePalette { ThemePalette(colorScheme: colorScheme) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Adoption · last 7 days")
+                .font(mono(11, .semibold))
+                .foregroundStyle(theme.textMuted)
+            let clients = store.adoption?.sortedClients ?? []
+            if clients.isEmpty {
+                Text("No agent has called the router yet")
+                    .font(mono(10.5))
+                    .foregroundStyle(theme.textDim)
+            } else {
+                ForEach(clients) { c in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(c.client).font(mono(10.5, .medium)).foregroundStyle(theme.text)
+                        Text("\(c.calls) calls").font(mono(10)).monospacedDigit().foregroundStyle(theme.textMuted)
+                        Text(c.toolsSummary).font(mono(10)).foregroundStyle(theme.textDim).lineLimit(1)
+                        Spacer()
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(theme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.border))
     }
 }
 

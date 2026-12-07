@@ -15,7 +15,7 @@ use crate::server::{
     create_and_save_graph, dispatch_fanout_batch, dispatch_run_async, start_graph_execution,
     AppState, DispatchOptions, FanoutRequest,
 };
-use crate::types::{CognitiveMode, GraphEdge, GraphNode, GraphNodeKind, RunState};
+use crate::types::{CognitiveMode, GraphEdge, GraphNode, GraphNodeKind, Run, RunState};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -26,7 +26,8 @@ pub fn mcp_tools_catalog() -> Value {
         "tools": [
             {
                 "name": "lb_brief",
-                "description": "Fast (<1.5 KB) lookup across indexed skills, commands, hooks, loops, and agents plus relevant past failure hints. Local-only SQLite FTS5 by default; rerank=true explicitly approves sending the task and matched asset metadata to NVIDIA NIM. Abstains when no match passes floor.",
+                "annotations": { "title": "Find the right skill or agent", "readOnlyHint": true, "openWorldHint": false },
+                "description": "Call FIRST for any debugging, refactoring, code review, security audit, planning, research, design, testing, deployment or large-sweep task, and before spawning a subagent. Returns the owner's installed skill, command, hook, loop or agent that fits (max 3, under 1.5 KB) with why, or nothing when nothing fits. Local and fast. rerank=true explicitly approves sending the task and matched metadata to NVIDIA NIM.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -38,6 +39,7 @@ pub fn mcp_tools_catalog() -> Value {
             },
             {
                 "name": "lb_skill",
+                "annotations": { "title": "Read a skill on demand", "readOnlyHint": true, "openWorldHint": false },
                 "description": "Lazy skill & prompt manager: search metadata, read one skill/command/hook/loop on demand, list prompts, or render a template.",
                 "inputSchema": {
                     "type": "object",
@@ -58,7 +60,8 @@ pub fn mcp_tools_catalog() -> Value {
             },
             {
                 "name": "lb_run",
-                "description": "Dispatch one coding/audit task through pooled keys/workers with verification gates and git worktree isolation (or pass dry_run=true for routing receipt).",
+                "annotations": { "title": "Delegate a gated task to a worker", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true },
+                "description": "Hand a bounded read-only, bulk or well-specified subtask (code sweep, audit, test generation, summary) to a cheaper worker in an isolated git worktree, with a gate command that decides done vs unverified. Use instead of spawning a generic subagent. dry_run=true returns the routing receipt without running.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -148,16 +151,95 @@ fn string_vec(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+static MCP_CLIENT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// One JSON line per tool call: which client asked for which tool. This is the adoption signal
+/// (per client, no prompt text stored) read by the adoption eval and the menu bar.
+fn observe_mcp_request(req: &Value) {
+    match req["method"].as_str() {
+        Some("initialize") => {
+            let name = req["params"]["clientInfo"]["name"].as_str().unwrap_or("unknown");
+            if let Ok(mut c) = MCP_CLIENT.lock() {
+                *c = name.to_string();
+            }
+        }
+        Some("tools/call") => {
+            log_mcp_call(req["params"]["name"].as_str().unwrap_or(""), &req["params"]["arguments"]);
+        }
+        _ => {}
+    }
+}
+
+fn log_mcp_call(tool: &str, args: &Value) {
+    use std::io::Write;
+    let client = MCP_CLIENT.lock().map(|c| c.clone()).unwrap_or_default();
+    let line = json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "client": client,
+        "tool": tool,
+        "has_gate": args.get("gate").and_then(|g| g.as_str()).map(|g| !g.is_empty()),
+        "worker": args.get("worker"),
+    });
+    let dir = crate::config::lingonberry_home().join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("mcp-calls.jsonl")) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Shown to the model at session start (Claude Code loads at most 4,096 chars; key facts first).
+/// Says what category of task this server handles, when to call it, and what it returns.
+pub const MCP_INSTRUCTIONS: &str = "Lingonberry Router picks the right skill, command, hook, loop, subagent, worker and model for a task, then delegates it with proof.\n\
+BEFORE you start any debugging, refactoring, code review, security audit, planning, research, design, testing, deployment or large read-only sweep, call lb_brief once with the task in your own words. It is local, fast and returns at most 3 matches under 1.5 KB: the owner's installed playbooks for exactly this kind of work. If it names a skill, read it (lb_skill) and follow it; if it returns nothing, proceed normally.\n\
+BEFORE you spawn a generic subagent, check lb_brief for a specialist and consider lb_run: bounded read-only or bulk work goes to a cheaper worker in an isolated git worktree with a gate command (test, build or your own); without a gate the result is only 'unverified'. Keep judgement and edits in your own session. Use lb_fanout for 2+ independent subtasks and lb_status for workers, key headroom and health.\n\
+Skip it for chat, questions, one-line edits and arithmetic. Always re-run the gate yourself before reporting done.";
+
+/// High-signal run summary for agents: the full record (cooked prompt, steps, raw prompt echoed
+/// three times) was ~22 KB. Anything larger stays available through `inspect <run-id>`.
+pub fn compact_run(run: &Run) -> Value {
+    let tail = |t: &Option<String>, n: usize| -> Value {
+        match t {
+            Some(s) if !s.is_empty() => {
+                let chars: Vec<char> = s.chars().collect();
+                json!(chars[chars.len().saturating_sub(n)..].iter().collect::<String>())
+            }
+            _ => Value::Null,
+        }
+    };
+    json!({
+        "id": run.id,
+        "state": run.state.as_str(),
+        "worker": run.worker,
+        "model": run.model,
+        "gate": run.gate,
+        "gate_status": run.gate_status,
+        "gate_passed": run.gate_passed,
+        "elapsed_ms": run.elapsed_ms,
+        "error": tail(&run.error, 400),
+        "output_tail": tail(&run.output, 1200),
+        "worktree_path": run.worktree_path,
+        "worktree_status": run.worktree_status,
+        "log_path": run.log_path,
+        "pid": run.pid,
+        "execution_timeout_s": run.execution_timeout_s,
+        "failure_class": run.failure_class,
+        "inspect": format!("lingonberry-core inspect {}", run.id),
+    })
+}
+
 pub async fn handle_mcp_request(req: &Value, state: &AppState) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req["method"].as_str().unwrap_or("");
 
     let result = match method {
-        "initialize" => json!({
+        "initialize" => {
+            json!({
             "protocolVersion": "2024-11-05",
             "serverInfo": { "name": "lingonberry-core", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": { "tools": {} }
-        }),
+            "capabilities": { "tools": {} },
+            "instructions": MCP_INSTRUCTIONS
+            })
+        }
         "tools/list" => mcp_tools_catalog(),
         "tools/call" => {
             let tool_name = req["params"]["name"].as_str().unwrap_or("");
@@ -499,7 +581,8 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                 "error": if ok { Value::Null } else { json!(final_run.error.clone().unwrap_or_else(|| format!("run finished in state {}", final_run.state.as_str()))) },
                 "status": if running { "running" } else { final_run.state.as_str() },
                 "failure_class": final_run.failure_class,
-                "run": final_run,
+                "run": compact_run(&final_run),
+                "next": if running { "poll with lb_status (snapshot); do not resend this task" } else { "re-run the gate yourself before reporting done" },
             })
         }
         "lb_fanout" => {
@@ -815,6 +898,7 @@ pub async fn run_mcp_stdio(state: AppState) -> anyhow::Result<()> {
         if req.get("id").is_none() {
             continue;
         }
+        observe_mcp_request(&req);
         let resp = handle_mcp_request(&req, &state).await;
         let serialized = format!("{resp}\n");
         stdout.write_all(serialized.as_bytes()).await?;
@@ -843,6 +927,7 @@ pub async fn proxy_mcp_stdio_to_daemon(cfg: &Config) -> anyhow::Result<()> {
         if req.get("id").is_none() {
             continue;
         }
+        observe_mcp_request(&req);
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let resp_val = match client
             .post(&url)

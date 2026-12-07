@@ -1,44 +1,56 @@
-# Studio handoff: next work (5 Dec 2026)
+# Studio handoff: make Lingonberry Router great (7 Dec 2026)
 
-**Read [VISION.md](./VISION.md) and [DELIVERY.md](./DELIVERY.md) first.** Studio may make design decisions inside it. This replaces the earlier hold.
+Read [VISION.md](./VISION.md), then "Build plan v3" in [DELIVERY.md](./DELIVERY.md).
+VISION wins on direction; this file wins on order of work.
 
-Builds on [STUDIO-HANDOFF.md](./STUDIO-HANDOFF.md) (delegation reliability). PR #10 is merged; start from `main`.
+## Check before starting
+The 6 Dec work was on branch `fix/router-v2`, uncommitted at the time of writing.
+If `core/src/lint.rs` and `evals/adoption_eval.py` are absent from your checkout,
+**stop and say so**. Do not rebuild them.
+
+## Parent objective: GitHub issue #16
+Issue #16 (task compiler, dry-run `lb_plan`) is the spec: its scope, safety rules,
+phases and acceptance criteria apply. This file adds the local state it does not know.
+
+- #16 audits `main` at `0c80730`. Re-audit after the 6 Dec work is merged:
+  it changed `agents.rs`, `mcp.rs`, `library.rs`, `storage.rs` and others.
+- Start with Phase 0 (design note), then one PR per phase.
+- #16 forbids dispatch from plans. Existing `lb_run` and `lb_fanout` stay as they are.
 
 ## Goal
-Lingonberry governs the assets of existing harnesses (Claude, Codex, OpenCode, OMP, ECC and others).
-It picks the right skill, command, hook or loop at the right time. It does not copy their catalogs.
-Limit: each client still chooses natively. Control is through what is enabled, hooks, and evidence.
+At the right moment, an agent gets the right skill, command, hook, loop or worker,
+uses it, and the result is proven. Today it mostly suggests and is ignored.
 
-## What "great" means (acceptance; numeric targets are proposed)
-1. Discussion or mixed prompts get no suggestion.
-2. Task prompts can return suitable assets of several kinds: skill, command, hook, loop, agent.
-3. Ranking uses recent work in the project.
-4. A per-project profile trims the active set; trimmed assets stay findable on explicit request.
-5. Disabled assets (for example anything under `agents.off/`) are never suggested.
-6. Every suggestion is tracked: suggested, loaded, followed, passed, or unknown.
-7. Proof: five real gated tasks on the owner's Mac, plus an eval built from real prompts.
+## Baseline (recorded 6 Dec in DELIVERY.md, not re-run on 7 Dec)
+| Area | Result |
+|---|---|
+| Adoption telemetry | 499 suggested, 1 read |
+| Selection, real catalog | 17/18 tuned, 5/10 unseen paraphrases |
+| Adoption passing | Claude Code 5/5, opencode 5/5 (validation) |
+| Adoption failing | omp 0/5 (1/5 with skill), Codex 0/5, pi and cline unfinished |
+| Runs | 546; 500 on `pi:nim`; test prompts counted as real sessions |
 
-## Measured on the installed build (0.1.1, may be older than this branch)
-- `brief "what do you think about our direction, just discussing"`: abstained. Correct.
-- `brief "why do we even care about ubuntu for this project"`: suggested a career-coach skill
-  from an `agents.off/` folder, matched on "care, project". Fails 1 and 5. Add as a failing test first.
-- `brief "the rust CI test fails on ubuntu, fix it"`: first hit `rust-build`. Reasonable.
-- `doctor`: ok, 1103 external skills indexed. `pi:nim` 58 ok / 18 failed in 24h (76%), still `healthy: true`.
-  Top error: empty content at `max_tokens=8192`. Other workers had no runs, so their health is untested.
-- `evals/fts_eval.py` uses a fixture catalog, so a pass there says little about the real catalog.
+## Gaps from local evidence, mapped onto #16
+A plan nobody reads is worthless: 1 and 2 feed Phase 2, and 3 must pass before
+Phase 5's comparative benchmark means anything.
 
-## Order
-1. Failing tests, then fixes: discussion prompt gets a suggestion; assets under `*.off` folders are indexed.
-   A local fix may arrive as a separate PR; check open PRs first.
-2. One design page for the VISION loop: data sources, core-set scoring, bundle format, adaptation,
-   how each client is changed and restored. Record decisions and why.
-3. First slice, read only: scan plus recent logs produce a proposed core set with a reason per asset.
-4. Bundles, then apply with preview and restore, then evidence per session.
-5. CLI entry, then the app changes.
-6. Install on the Mac and run the five gated tasks.
+1. **Selection that generalises.** Build 60+ real prompts split train/validation/holdout.
+   No more hand-written aliases per case. Gate: holdout top-3 >= 80%, false hits <= 10%.
+2. **Suggestions get used.** Find why 499 suggestions led to 1 read. First check that
+   reads are actually recorded. Shorten answers, give the reason, abstain when unsure.
+   Gate: reads or follows measured per client, before and after.
+3. **Failing clients.** Codex: trace MCP startup with `RUST_LOG` (approval gating,
+   annotations and server name are already ruled out). Then omp, pi, cline.
+   Gate: should-trigger >= 80%, false calls <= 10%.
+4. **Delegation.** Classify the main errors (approval refusals, stalls, empty output).
+   Keep test runs out of session counts. Gate: five real gated tasks pass.
+5. **Clean install.** Clean Linux container and macOS: install, then `doctor` green.
+
+No core-set curation, new UI views or site work under this handoff.
 
 ## Rules
-- One deliverable at a time. Smallest change that works.
-- Do not weaken sandboxing to get tests green.
-- Ask the owner before spend, install, release, deploy or merge.
-- Mole (GPL-3.0) is a source of ideas only. Copy no code.
+- Verify with `./scripts/check.sh`; paste the command and result in each PR.
+- Report holdout numbers even when they fail. Never tune on the holdout.
+- No spend, release, deploy, merge or local install without the owner.
+- Self-config writes no global instruction files. Do not weaken sandboxing.
+- The owner runs the Mac-only checks (real catalog, client adoption). Give exact commands.

@@ -1,4 +1,4 @@
-use crate::config::{ensure_api_token, ensure_proxy_token, load_config};
+use crate::config::{ensure_proxy_token, load_config};
 use crate::harness::{ensure_mini_harness, infer_cost_tier, mini_harness_skills_dir};
 use crate::keychain::{load_keychain_index, resolve_keychain_secret};
 use crate::types::{Agent, DiscoveredWorker, DiscoveryData, KeyCostTier, Provider};
@@ -357,15 +357,11 @@ pub fn redact_secrets(text: &str) -> String {
     let secret_prefixes = ["nvapi-", "sk-", "pk-", "ghp_"];
     let mut redacted = String::with_capacity(out.len());
     let mut current_word: Vec<char> = Vec::new();
-    let mut word_start = 0usize;
     let chars: Vec<char> = out.chars().collect();
     let mut pos = 0;
     while pos < chars.len() {
         let c = chars[pos];
         if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-            if current_word.is_empty() {
-                word_start = pos;
-            }
             current_word.push(c);
         } else {
             if !current_word.is_empty() {

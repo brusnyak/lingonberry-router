@@ -134,9 +134,14 @@ actor RouterClient {
         return try JSONDecoder().decode([KeyStatus].self, from: data)
     }
 
-    func runs() async throws -> [RunRow] {
-        let data = try await perform(method: "GET", path: "/api/runs")
+    func runs(realOnly: Bool = false) async throws -> [RunRow] {
+        let data = try await perform(method: "GET", path: realOnly ? "/api/runs?real=1" : "/api/runs")
         return try JSONDecoder().decode([RunRow].self, from: data)
+    }
+
+    func adoption(days: Int = 7) async throws -> AdoptionResponse {
+        let data = try await perform(method: "GET", path: "/api/adoption?days=\(days)")
+        return try JSONDecoder().decode(AdoptionResponse.self, from: data)
     }
 
     func readiness() async throws -> ReadinessEndpointResponse {

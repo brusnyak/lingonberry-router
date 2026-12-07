@@ -1,0 +1,259 @@
+[
+ {
+  "q": "write a cold email to a dental clinic owner",
+  "ok": [
+   "copy",
+   "cold-outreach",
+   "cold-email"
+  ]
+ },
+ {
+  "q": "draft an upwork proposal for this job post",
+  "ok": [
+   "proposals"
+  ]
+ },
+ {
+  "q": "write this outreach in slovak so it sounds native",
+  "ok": [
+   "slovak-writing"
+  ]
+ },
+ {
+  "q": "is this really fixed? prove it",
+  "ok": [
+   "reproduce",
+   "verification-before-completion"
+  ]
+ },
+ {
+  "q": "research which tools exist for this before we build",
+  "ok": [
+   "research",
+   "search-first",
+   "deep-research"
+  ]
+ },
+ {
+  "q": "redesign this landing page, it looks bad",
+  "ok": [
+   "impeccable",
+   "frontend-design",
+   "build-business-site"
+  ]
+ },
+ {
+  "q": "what price should I charge for this offer",
+  "ok": [
+   "founder-pricing",
+   "pricing-strategy",
+   "offer-design",
+   "hormozi-offer"
+  ]
+ },
+ {
+  "q": "fill the form on this logged in website",
+  "ok": [
+   "ego-browser"
+  ]
+ },
+ {
+  "q": "tear apart this plan, find what kills it",
+  "ok": [
+   "roast",
+   "critique"
+  ]
+ },
+ {
+  "q": "remove the ai sounding phrases from this text",
+  "ok": [
+   "unslop",
+   "li-human",
+   "writing-quality"
+  ]
+ },
+ {
+  "q": "review my code changes for bugs",
+  "ok": [
+   "code-review",
+   "review",
+   "requesting-code-review"
+  ]
+ },
+ {
+  "q": "tear apart this PR diff and tell me everything wrong with it",
+  "ok": [
+   "requesting-code-review",
+   "roast",
+   "code-review"
+  ]
+ },
+ {
+  "q": "my tests are flaky on CI, trace why",
+  "ok": [
+   "systematic-debugging"
+  ]
+ },
+ {
+  "q": "write the failing test first",
+  "ok": [
+   "test-driven-development",
+   "tdd-workflow"
+  ]
+ },
+ {
+  "q": "make the website look less generic, design pass",
+  "ok": [
+   "frontend-design",
+   "impeccable"
+  ]
+ },
+ {
+  "q": "extract tables from these invoice pdfs",
+  "ok": [
+   "pdf-processing",
+   "pdf"
+  ]
+ },
+ {
+  "q": "deploy this to vercel and check health",
+  "ok": [
+   "deployment-patterns"
+  ]
+ },
+ {
+  "q": "audit the repo for leaked api keys",
+  "ok": [
+   "security-review",
+   "security-gitleaks-audit",
+   "security-reviewer",
+   "secure-review-constitution",
+   "repo-scan"
+  ]
+ },
+ {
+  "q": "what do you think about my pricing?",
+  "ok": []
+ },
+ {
+  "q": "thanks, looks good",
+  "ok": []
+ },
+ {
+  "q": "yes go ahead",
+  "ok": []
+ },
+ {
+  "q": "why did that fail?",
+  "ok": []
+ },
+ {
+  "q": "hello",
+  "ok": []
+ },
+ {
+  "q": "ok continue",
+  "ok": []
+ },
+ {
+  "q": "what is the time in Kyiv",
+  "ok": []
+ },
+ {
+  "q": "summarise what we just did",
+  "ok": []
+ },
+ {
+  "q": "no",
+  "ok": []
+ },
+ {
+  "q": "hello there",
+  "ok": []
+ },
+ {
+  "q": "can you go through my pull request and find the problems",
+  "ok": [
+   "requesting-code-review",
+   "code-review",
+   "review",
+   "roast"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "sqlite test passes locally but randomly fails in CI",
+  "ok": [
+   "systematic-debugging"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "I want tests written before the implementation",
+  "ok": [
+   "test-driven-development",
+   "tdd-workflow"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "the page looks like every other AI site, make it distinctive",
+  "ok": [
+   "frontend-design",
+   "impeccable",
+   "unslop"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "pull the line items out of this scanned invoice",
+  "ok": [
+   "pdf",
+   "pdf-processing"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "make sure no passwords or tokens are committed",
+  "ok": [
+   "security-review",
+   "security-gitleaks-audit",
+   "secure-review-constitution",
+   "repo-scan"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "set up github actions to ship this docker app",
+  "ok": [
+   "deployment-patterns"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "should I use postgres or sqlite for this, compare options",
+  "ok": [
+   "brainstorming",
+   "postgres-patterns",
+   "deep-research",
+   "research"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "write a prd for the onboarding flow",
+  "ok": [
+   "plan",
+   "writing-plans",
+   "plan-prd"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "run this in a throwaway worktree so main stays clean",
+  "ok": [
+   "using-git-worktrees"
+  ],
+  "holdout": true
+ }
+]

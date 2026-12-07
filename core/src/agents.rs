@@ -80,6 +80,7 @@ struct DiscoveredSkill {
     name: String,
     description: String,
     path: String,
+    #[allow(dead_code)]
     body: String,
 }
 
@@ -1274,9 +1275,19 @@ pub fn is_output_truncated(text: &str, finish_reason: Option<&str>) -> bool {
 fn resolve_lingonberry_bin() -> String {
     if let Ok(exe) = std::env::current_exe() {
         let s = exe.to_string_lossy().into_owned();
-        if !s.contains("deps/") && exe.exists() {
+        // Never wire hooks or MCP to a build-tree binary: a rebuild would silently disable them.
+        if !s.contains("deps/") && !s.contains("/target/") && exe.exists() {
             return s;
         }
+    }
+    let stable = [
+        "/Applications/Lingonberry Router.app/Contents/MacOS/lingonberry-core".to_string(),
+        dirs::home_dir()
+            .map(|h| h.join(".local/bin/lingonberry-core").to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    ];
+    if let Some(found) = stable.iter().find(|p| !p.is_empty() && Path::new(p.as_str()).exists()) {
+        return found.clone();
     }
     which::which("lingonberry-core")
         .map(|p| p.to_string_lossy().into_owned())
@@ -1306,7 +1317,10 @@ pub fn build_self_config_plan(
         .cloned()
         .unwrap_or_else(|| home.join(".agent-skills").to_string_lossy().into_owned());
 
-    let global_skill_path = PathBuf::from(&global_dir)
+    // Cross-client Agent Skills location (agentskills.io client guide): read by many harnesses.
+    let global_skill_path = home
+        .join(".agents")
+        .join("skills")
         .join("lingonberry-router")
         .join("SKILL.md")
         .to_string_lossy()
@@ -1332,6 +1346,12 @@ pub fn build_self_config_plan(
         .join("user-prompt-brief.sh")
         .to_string_lossy()
         .into_owned();
+    let gate_hook_path = home
+        .join(".lingonberry")
+        .join("hooks")
+        .join("delegate-gate.sh")
+        .to_string_lossy()
+        .into_owned();
     let claude_settings_path = home
         .join(".claude")
         .join("settings.json")
@@ -1350,6 +1370,19 @@ pub fn build_self_config_plan(
         .join("config.toml")
         .to_string_lossy()
         .into_owned();
+
+    let pi_mcp_path = home.join(".pi").join("agent").join("mcp.json").to_string_lossy().into_owned();
+    let omp_mcp_path = home.join(".omp").join("agent").join("mcp.json").to_string_lossy().into_owned();
+    let cline_mcp_path = home
+        .join(".cline").join("data").join("settings").join("cline_mcp_settings.json")
+        .to_string_lossy()
+        .into_owned();
+    let cline_snippet = serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": { "lingonberry-router": {
+            "transport": { "type": "stdio", "command": exe_bin, "args": ["mcp"] }
+        } }
+    }))
+    .unwrap_or_default();
 
     let mcp_snippet = serde_json::to_string_pretty(&serde_json::json!({
         "mcpServers": {
@@ -1392,20 +1425,11 @@ pub fn build_self_config_plan(
     }))
     .unwrap_or_default();
 
-    let skill_body = "---\n\
-name: lingonberry-router\n\
-description: Lightweight MCP & FTS5 brief router for lazy skill/command/hook/loop selection, pooled key fanout, and verification gates.\n\
----\n\
-# Lingonberry Router Usage\n\
-1. Start multi-step or unfamiliar tasks with `lb_brief` (or `lingonberry-core brief \"<task>\"`) to surface matching skills, commands, hooks, loops, and past failure hints in <1.5 KB.\n\
-2. Read full skill bodies only on demand with `lb_skill` (`action: \"read\"`) so session context stays minimal.\n\
-3. Offload 2+ independent subtasks concurrently across pooled workers via `lb_fanout` (pass `--worktree` or disjoint `path_globs` for edits), or single tasks via `lb_run`.\n\
-4. Inspect live workers, key headroom, and workspace trust via `lb_status` before assuming flags or model IDs.\n\
-5. Always verify code edits with a real gate (`--gate test|build|gitleaks`) before reporting completion.\n";
+    let skill_body = include_str!("../../packaging/skills/lingonberry-router/SKILL.md");
 
     let mut targets = vec![
         SelfConfigTarget {
-            target: "Global Router Skill (~/.agent-skills/lingonberry-router/SKILL.md)".into(),
+            target: "Router Agent Skill (~/.agents/skills/lingonberry-router/SKILL.md)".into(),
             scope: "global".into(),
             path: global_skill_path.clone(),
             status: if applied.contains(&global_skill_path) || PathBuf::from(&global_skill_path).exists() {
@@ -1414,7 +1438,7 @@ description: Lightweight MCP & FTS5 brief router for lazy skill/command/hook/loo
                 "ready".into()
             },
             reason: "Documents compact `lb_brief`, lazy `lb_skill`, pooled `lb_fanout`, and `lb_status` workflows.".into(),
-            snippet: skill_body.into(),
+            snippet: skill_body.to_string(),
         },
         SelfConfigTarget {
             target: "Shared Router Reference".into(),
@@ -1455,6 +1479,36 @@ description: Lightweight MCP & FTS5 brief router for lazy skill/command/hook/loo
             },
             reason: "Safely merges `lingonberry-router` into Claude Code's MCP registry without clobbering existing servers.".into(),
             snippet: mcp_snippet.clone(),
+        },
+        SelfConfigTarget {
+            target: "Pi Native MCP (~/.pi/agent/mcp.json)".into(),
+            scope: "json-mcp".into(),
+            path: pi_mcp_path.clone(),
+            status: if applied.contains(&pi_mcp_path)
+                || fs::read_to_string(&pi_mcp_path).map(|s| s.contains("lingonberry-router")).unwrap_or(false)
+            { "applied".into() } else { "ready".into() },
+            reason: "Registers the router in pi; `pi mcp list` verifies it.".into(),
+            snippet: mcp_snippet.clone(),
+        },
+        SelfConfigTarget {
+            target: "omp Native MCP (~/.omp/agent/mcp.json)".into(),
+            scope: "json-mcp".into(),
+            path: omp_mcp_path.clone(),
+            status: if applied.contains(&omp_mcp_path)
+                || fs::read_to_string(&omp_mcp_path).map(|s| s.contains("lingonberry-router")).unwrap_or(false)
+            { "applied".into() } else { "ready".into() },
+            reason: "Registers the router in omp.".into(),
+            snippet: mcp_snippet.clone(),
+        },
+        SelfConfigTarget {
+            target: "Cline Native MCP (~/.cline/data/settings/cline_mcp_settings.json)".into(),
+            scope: "cline-mcp".into(),
+            path: cline_mcp_path.clone(),
+            status: if applied.contains(&cline_mcp_path)
+                || fs::read_to_string(&cline_mcp_path).map(|s| s.contains("lingonberry-router")).unwrap_or(false)
+            { "applied".into() } else { "ready".into() },
+            reason: "Registers the router in Cline (stdio transport block).".into(),
+            snippet: cline_snippet.clone(),
         },
         SelfConfigTarget {
             target: "Codex CLI Native MCP (~/.codex/config.toml)".into(),
@@ -1499,7 +1553,21 @@ description: Lightweight MCP & FTS5 brief router for lazy skill/command/hook/loo
             },
             reason: "Outputs a compact (<1.5 KB) `[lingonberry brief]` on matching prompts and prints nothing when no asset matches.".into(),
             snippet: format!(
-                "#!/usr/bin/env sh\nexec \"{exe_bin}\" brief --hook 2>/dev/null || true\n"
+                "#!/usr/bin/env sh\nmkdir -p \"$HOME/.lingonberry/logs\"\n\"{exe_bin}\" brief --hook 2>>\"$HOME/.lingonberry/logs/hook.log\" || echo \"$(date) brief hook failed\" >> \"$HOME/.lingonberry/logs/hook.log\"\nexit 0\n"
+            ),
+        },
+        SelfConfigTarget {
+            target: "PreToolUse Delegation Gate Script".into(),
+            scope: "script".into(),
+            path: gate_hook_path.clone(),
+            status: if applied.contains(&gate_hook_path) || PathBuf::from(&gate_hook_path).exists() {
+                "applied".into()
+            } else {
+                "ready".into()
+            },
+            reason: "Before a generic subagent spawns, shows the router's specialist/worker pick (config delegation_mode: off|advise|enforce).".into(),
+            snippet: format!(
+                "#!/usr/bin/env sh\nmkdir -p \"$HOME/.lingonberry/logs\"\n\"{exe_bin}\" delegate-gate 2>>\"$HOME/.lingonberry/logs/hook.log\" || echo \"$(date) delegate-gate failed\" >> \"$HOME/.lingonberry/logs/hook.log\"\nexit 0\n"
             ),
         },
         SelfConfigTarget {
@@ -1556,6 +1624,11 @@ description: Lightweight MCP & FTS5 brief router for lazy skill/command/hook/loo
         let has_block = fs::read_to_string(&p)
             .map(|s| s.contains("<!-- lingonberry:start -->"))
             .unwrap_or(false);
+        // Instruction files belong to the owner. Discovery goes through MCP `instructions` and an
+        // Agent Skill; only legacy blocks are listed here so `--remove` can clean them.
+        if !has_block {
+            continue;
+        }
         targets.push(SelfConfigTarget {
             target: format!("{name} (MCP + brief pointer)"),
             scope: "light-pointer".into(),
@@ -1682,8 +1755,23 @@ fn merge_claude_hook(path: &PathBuf, hook_cmd: &str) -> bool {
         arr.push(serde_json::json!({
             "hooks": [{
                 "type": "command",
-                "command": hook_cmd
+                "command": hook_cmd,
+                "timeout": 10
             }]
+        }));
+    }
+    let gate_cmd = hook_cmd.replace("user-prompt-brief.sh", "delegate-gate.sh");
+    let pre = hooks_obj
+        .entry("PreToolUse".to_string())
+        .or_insert_with(|| serde_json::json!([]));
+    if !pre.is_array() {
+        *pre = serde_json::json!([]);
+    }
+    let pre_arr = pre.as_array_mut().unwrap();
+    if !pre_arr.iter().any(|item| item.to_string().contains("delegate-gate.sh")) {
+        pre_arr.push(serde_json::json!({
+            "matcher": "Agent|Task",
+            "hooks": [{ "type": "command", "command": gate_cmd, "timeout": 10 }]
         }));
     }
     serde_json::to_string_pretty(&root)
@@ -1718,16 +1806,19 @@ fn remove_claude_hook(path: &PathBuf) -> bool {
     let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return false;
     };
-    let Some(arr) = root
-        .get_mut("hooks")
-        .and_then(|h| h.get_mut("UserPromptSubmit"))
-        .and_then(|u| u.as_array_mut())
-    else {
-        return false;
-    };
-    let before = arr.len();
-    arr.retain(|item| !item.to_string().contains("user-prompt-brief.sh"));
-    if arr.len() == before {
+    let mut changed = false;
+    for (event, marker) in [("UserPromptSubmit", "user-prompt-brief.sh"), ("PreToolUse", "delegate-gate.sh")] {
+        if let Some(arr) = root
+            .get_mut("hooks")
+            .and_then(|h| h.get_mut(event))
+            .and_then(|u| u.as_array_mut())
+        {
+            let before = arr.len();
+            arr.retain(|item| !item.to_string().contains(marker));
+            changed |= arr.len() != before;
+        }
+    }
+    if !changed {
         return false;
     }
     serde_json::to_string_pretty(&root)
@@ -1760,6 +1851,8 @@ pub fn apply_self_config_targets(plan: &SelfConfigPlan, chosen: &BTreeSet<String
                 }
             }
             "light-pointer" => {
+                continue; // legacy: never write instruction files (removal only)
+                #[allow(unreachable_code)]
                 let Some(parent) = path.parent() else {
                     continue;
                 };
@@ -1796,6 +1889,11 @@ pub fn apply_self_config_targets(plan: &SelfConfigPlan, chosen: &BTreeSet<String
                 }
             }
             "json-mcp" => {
+                if merge_json_mcp(&path, "mcpServers", &target.snippet) {
+                    applied.push(target.path.clone());
+                }
+            }
+            "cline-mcp" => {
                 if merge_json_mcp(&path, "mcpServers", &target.snippet) {
                     applied.push(target.path.clone());
                 }
@@ -1861,6 +1959,11 @@ pub fn remove_self_config_targets(plan: &SelfConfigPlan) -> Vec<String> {
                 }
             }
             "json-mcp" => {
+                if remove_json_mcp_key(&path, "mcpServers", "lingonberry-router") {
+                    removed.push(target.path.clone());
+                }
+            }
+            "cline-mcp" => {
                 if remove_json_mcp_key(&path, "mcpServers", "lingonberry-router") {
                     removed.push(target.path.clone());
                 }
@@ -2947,7 +3050,7 @@ mod tests {
     }
 
     #[test]
-    fn self_config_light_pointer_is_idempotent() {
+    fn self_config_never_writes_instruction_files_but_removes_legacy_blocks() {
         let dir = std::env::temp_dir().join(format!("lbr-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let target_file = dir.join("CLAUDE.md");
@@ -2969,11 +3072,20 @@ mod tests {
         let mut chosen = BTreeSet::new();
         chosen.insert(target_str.clone());
         apply_self_config_targets(&plan, &chosen);
-        apply_self_config_targets(&plan, &chosen);
-        let final_text = fs::read_to_string(&target_file).unwrap();
-        assert!(final_text.contains("# Existing User Rules"));
-        assert_eq!(final_text.matches("<!-- lingonberry:start -->").count(), 1);
+        let text = fs::read_to_string(&target_file).unwrap();
+        assert!(!text.contains("lingonberry:start"), "owner instruction files must stay untouched");
+        // A block left by an older installer is still removable.
+        fs::write(&target_file, "# Rules\n<!-- lingonberry:start -->\nold\n<!-- lingonberry:end -->\n").unwrap();
+        remove_self_config_targets(&plan);
+        assert!(!fs::read_to_string(&target_file).unwrap().contains("lingonberry:start"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_instructions_fit_claude_code_cap_and_lead_with_the_trigger() {
+        assert!(crate::mcp::MCP_INSTRUCTIONS.len() <= 4096);
+        let i = crate::mcp::MCP_INSTRUCTIONS.find("call lb_brief once").expect("trigger sentence");
+        assert!(i < 700, "the trigger must come early; clients may truncate");
     }
 
     #[test]
@@ -3217,4 +3329,60 @@ mod reference_tests {
         assert!(reference_data(&vec![file; 9], true).is_err());
         assert!(reference_data(&[], false).unwrap().is_empty());
     }
+}
+
+
+/// Decision for a PreToolUse hook on the subagent (Agent/Task) tool.
+/// Returns the Claude Code hook JSON to print, or None to stay silent.
+/// `seen` says whether an identical spawn was already challenged (enforce mode lets the retry pass).
+pub fn delegate_gate_decision(
+    mode: &str,
+    tool_input: &serde_json::Value,
+    resp: &BriefResponse,
+    seen: bool,
+) -> Option<serde_json::Value> {
+    if mode == "off" {
+        return None;
+    }
+    let sub = tool_input
+        .get("subagent_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let generic = matches!(sub.as_str(), "" | "general-purpose" | "general" | "claude");
+    if !generic {
+        return None; // already a typed specialist: the caller did the thinking
+    }
+    let mut picks: Vec<String> = Vec::new();
+    for h in resp.hits.iter().take(3) {
+        picks.push(format!("{} {}", h.kind, h.name));
+    }
+    let pick_line = if picks.is_empty() {
+        "no matching specialist asset".to_string()
+    } else {
+        picks.join("; ")
+    };
+    let guidance = format!(
+        "[lingonberry delegate] Generic subagent requested. Router pick: {pick_line}. \
+Before spawning: (1) if an agent/skill above fits, set subagent_type to it or load that skill first; \
+(2) bulk, read-only or cheap work goes to a free worker via lb_run (gate it); \
+(3) keep judgement and edits in this session. Only spawn generic when none of these apply."
+    );
+    if mode == "enforce" && !seen {
+        return Some(serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": format!("{guidance} Retry the identical call to override.")
+            }
+        }));
+    }
+    Some(serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "hookEventName": "PreToolUse",
+            "additionalContext": guidance
+        }
+    }))
 }
