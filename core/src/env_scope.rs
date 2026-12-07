@@ -30,8 +30,17 @@ fn sha256_file(path: &Path) -> Option<String> {
 pub fn compute_workspace_digests(dir: &Path) -> (Option<String>, Option<String>) {
     let fnox_toml = dir.join("fnox.toml");
     let fnox_sha = sha256_file(&fnox_toml);
-    let manifest_sha = sha256_file(&dir.join(".lingonberry").join("config.json"))
-        .or_else(|| sha256_file(&dir.join(".env")));
+    // One framed digest covers every implicit workspace credential source, including
+    // absence (adding/removing a source must also invalidate trust).
+    let mut hasher = Sha256::new();
+    for source in [".lingonberry/config.json", ".env", ".lingonberry/env"] {
+        hasher.update(source.as_bytes());
+        match sha256_file(&dir.join(source)) {
+            Some(digest) => { hasher.update([1]); hasher.update(digest.as_bytes()); }
+            None => hasher.update([0]),
+        }
+    }
+    let manifest_sha = Some(format!("{:x}", hasher.finalize()));
     (fnox_sha, manifest_sha)
 }
 
@@ -327,6 +336,24 @@ mod tests {
                 "NIM_1"
             ]
         );
+    }
+
+    #[test]
+    fn security_trust_covers_all_workspace_credentials() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".lingonberry")).unwrap();
+        let sources = [".env", ".lingonberry/env", ".lingonberry/config.json", "fnox.toml"];
+        for source in sources {
+            fs::write(tmp.path().join(source), "fixture").unwrap();
+        }
+        for source in sources {
+            trust_workspace_dir(tmp.path(), vec![], &store).unwrap();
+            assert!(check_workspace_trust(tmp.path(), &store).trusted);
+            fs::write(tmp.path().join(source), "changed").unwrap();
+            assert_eq!(check_workspace_trust(tmp.path(), &store).status, "digest_changed", "{source}");
+            fs::write(tmp.path().join(source), "fixture").unwrap();
+        }
     }
 
     #[test]

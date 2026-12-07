@@ -99,10 +99,27 @@ pub fn probe_sandbox_health() -> SandboxHealth {
 
 /// Builds a strict macOS Seatbelt SBPL profile confining file writes strictly to `worktree_path`
 /// and scratch `/tmp`, while denying reads across SSH/cloud/Keychain/token directories.
+pub(crate) fn credential_read_paths(home: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = [".ssh", ".aws", ".gnupg", ".config/gh", "Library/Keychains",
+        ".env", ".codex/auth.json", ".claude.json", ".claude/.credentials.json",
+        ".lingonberry/api.token", ".lingonberry/secrets.env", ".lingonberry/secrets"]
+        .iter().map(|p| home.join(p)).collect();
+    let router = lingonberry_home();
+    paths.extend([router.join("api.token"), router.join("secrets.env"), router.join("secrets")]);
+    // Include aliases for custom router homes and credential symlinks.
+    let resolved: Vec<_> = paths.iter().filter_map(|p| p.canonicalize().ok()).collect();
+    paths.extend(resolved);
+    paths
+}
+
 pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only: bool) -> String {
     let home_s = home.to_string_lossy().replace('"', "\\\"");
     let pi_s = crate::discovery::pi_agent_dir(home).to_string_lossy().replace('"', "\\\"");
     let wt_s = worktree_path.to_string_lossy().replace('"', "\\\"");
+    let credential_rules = credential_read_paths(home).iter().map(|p| {
+        let p = p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        format!("  (subpath \"{p}\")")
+    }).collect::<Vec<_>>().join("\n");
     let worktree_rule = if worktree_path.is_absolute() && worktree_path.components().count() > 1 {
         format!("  (subpath \"{wt_s}\")")
     } else {
@@ -119,16 +136,9 @@ pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only
   (subpath "/var/folders")
   (literal "/dev/null"))
 (deny file-read*
-  (subpath "{home_s}/.ssh")
-  (subpath "{home_s}/.aws")
-  (subpath "{home_s}/.gnupg")
-  (subpath "{home_s}/.config/gh")
-  (subpath "{home_s}/Library/Keychains")
-  (literal "{home_s}/.env")
-  (literal "{home_s}/.lingonberry/api.token")
-  (literal "{home_s}/.lingonberry/secrets.env")
-  (subpath "{home_s}/.lingonberry/secrets"))
+{credential_rules})
 (deny file-write* (subpath "{home_s}/.pi/agent") (subpath "{pi_s}"))
+(allow file-write* (subpath "{home_s}/.pi/agent/settings.json.lock") (subpath "{pi_s}/settings.json.lock"))
 (allow file-write* (subpath "{pi_s}/sessions"))
 "#
     );
@@ -145,7 +155,7 @@ pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only
 fn codex_state_rules(home: &Path) -> String {
     let c = format!("{}/.codex", home.to_string_lossy().replace('"', "\\\""));
     format!(
-        "(allow file-write* (subpath \"{c}\"))\n(deny file-write* (literal \"{c}/config.toml\") (literal \"{c}/AGENTS.md\") (literal \"{c}/hooks.json\") (subpath \"{c}/hooks\"))\n"
+        "(allow file-read* (literal \"{c}/auth.json\"))\n(allow file-write* (subpath \"{c}\"))\n(deny file-write* (literal \"{c}/config.toml\") (literal \"{c}/AGENTS.md\") (literal \"{c}/hooks.json\") (subpath \"{c}/hooks\"))\n"
     )
 }
 
@@ -286,6 +296,23 @@ pub fn select_sandbox_tier(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn security_seatbelt_worker_credentials() {
+        let home = Path::new("/Users/fixture");
+        let wt = tempfile::tempdir().unwrap();
+        let (path, _) = write_seatbelt_profile("pi", "credential-test", home, wt.path(), true).unwrap();
+        let p = fs::read_to_string(path).unwrap();
+        for path in [home.join(".codex/auth.json"), home.join(".claude.json"),
+            home.join(".claude/.credentials.json"), lingonberry_home().join("api.token"),
+            lingonberry_home().join("secrets.env"), lingonberry_home().join("secrets")] {
+            assert!(p.contains(&format!("\"{}\"", path.display())), "credential denial missing: {}", path.display());
+        }
+        assert!(!p.contains(&format!("(literal \"{}\")", lingonberry_home().join("proxy.token").display())));
+        let (path, _) = write_seatbelt_profile("codex", "credential-test", home, wt.path(), true).unwrap();
+        let p = fs::read_to_string(path).unwrap();
+        assert!(p.contains("(allow file-read* (literal \"/Users/fixture/.codex/auth.json\"))"));
+    }
 
     #[test]
     fn security_pi_writes_only_router_sessions() {

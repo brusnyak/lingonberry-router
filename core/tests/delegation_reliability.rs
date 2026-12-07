@@ -466,10 +466,16 @@ fn apply_never_hangs() {
         stub(dir.path(), "printf 'after\\n' > result\nprintf 'complete\\n'");
         let router = dir.path().join("router");
         let start = std::time::Instant::now();
-        let out = reliability_cli(dir.path(), &router, subcommand, false)
-            .args(["--worktree", "--cwd", repo.to_str().unwrap()]).output().unwrap();
+        let mut cmd = reliability_cli(dir.path(), &router, subcommand, false);
+        // 1s expired on slow macOS runners before Git ever reached the hanging hook.
+        let config = router.join("config.json");
+        let mut cfg: Config = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        cfg.cli_timeout_s = 5;
+        fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let out = cmd.args(["--worktree", "--cwd", repo.to_str().unwrap()]).output().unwrap();
         assert!(!out.status.success(), "{subcommand} accepted hanging apply");
-        assert!(start.elapsed().as_secs_f32() < 10.0, "{subcommand}/{stage}: apply deadline was not enforced");
+        // The hook sleeps 30s, so anything under 25s proves the deadline fired.
+        assert!(start.elapsed().as_secs_f32() < 25.0, "{subcommand}/{stage}: apply deadline was not enforced");
         let pid = fs::read_to_string(pid_file).unwrap_or_else(|e| panic!(
             "{subcommand}/{stage} hook never ran: {e}; stderr={}", String::from_utf8_lossy(&out.stderr)));
         assert!(!Command::new("/bin/kill").args(["-0", pid.trim()]).output().unwrap().status.success(),
