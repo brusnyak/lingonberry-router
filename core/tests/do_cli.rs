@@ -18,6 +18,21 @@ fn plan(manifest: bool, extra: &[&str]) -> serde_json::Value {
 }
 
 #[test]
+fn do_without_cwd_gates_the_current_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join("Cargo.toml"), "[package]").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_lingonberry-core"))
+        .env("LINGONBERRY_HOME", home.path())
+        .current_dir(repo.path())
+        .args(["do", "fix it", "--dry-run"])
+        .output()
+        .unwrap();
+    let plan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(plan["gate"], "test");
+}
+
+#[test]
 fn do_fills_worker_worktree_and_gate() {
     let p = plan(true, &[]);
     assert_eq!(p["worker"], "pi:nim");

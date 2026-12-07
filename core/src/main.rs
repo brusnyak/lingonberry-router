@@ -823,7 +823,7 @@ async fn main() -> Result<()> {
 
             let worker = worker.unwrap_or_else(|| "pi:nim".to_string());
             let worktree = !read_only;
-            let gate = gate.or_else(|| default_gate(cwd_path.as_deref(), read_only));
+            let gate = gate.or_else(|| default_gate(Some(cwd_path.as_deref().unwrap_or(Path::new("."))), read_only));
 
             let resp = build_brief_response(&task, false, &cfg, &store).await;
             let mut prompt = task;

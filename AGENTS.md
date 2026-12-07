@@ -25,6 +25,7 @@ lingonberry-core run "Review auth guard" --worker pi:nim --model nvidia/nemotron
 | `discover` | Print discovered agents, keys, providers, and workers |
 | `route "<prompt>" [--read-only]` | Compute routing receipt (dry-run) |
 | `run "<prompt>" [--worker] [--model] [--gate]` | Execute task (`done` requires passing gate; ungated finishes as `unverified`) |
+| `do "<task>" [--read-only] [--gate] [--dry-run]` | Plain delegation: fills worker (`pi:nim`), isolated worktree, `test` gate, playbook |
 | `fanout "<p1>" "<p2>" [--worker] [--model]` | Parallel dispatch honoring explicit `--worker`/`--model` |
 | `inspect <run-id>` / `kill <id\|pid>` | Inspect full logs/diff or terminate active run (`killed`) |
 | `serve [addr]` | Loopback HTTP daemon (`127.0.0.1:8799`, bearer-protected `/api/*`) |

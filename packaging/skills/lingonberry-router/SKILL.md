@@ -11,3 +11,8 @@ Two MCP tools from the `lingonberry-router` server do the work.
 2. For bounded, read-only or bulk subtasks, call `lb_run` with a gate command (a test, a build, or your own check). The worker runs in an isolated git worktree. Without a gate the result is only `unverified`, so re-run the gate yourself before reporting done.
 
 Use `lb_fanout` for two or more independent subtasks and `lb_status` to see workers and key headroom. Keep judgement and edits in your own session.
+
+## Delegating and being blocked
+- Delegate with `lingonberry-core do "<task>"`; add `--read-only` for work that only reads.
+- A block is an answer, not an obstacle: do not rephrase or reroute to get the same effect.
+- Say what fired, give the exact command, propose a narrower rule, and continue independent work.
