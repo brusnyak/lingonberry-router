@@ -1329,6 +1329,23 @@ mod tests {
     }
 
     #[test]
+    fn configured_off_root_is_indexed_but_nested_off_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("skills.off");
+        for (dir, name) in [("kept", "kept-skill"), ("old.off/gone", "gone-skill")] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("SKILL.md"), format!("---\nname: {name}\ndescription: d\n---\n")).unwrap();
+        }
+        let mut cfg = crate::config::Config::default();
+        cfg.user_asset_roots = vec![root.to_string_lossy().into_owned()];
+        let store = SqliteStore::open_in_memory().unwrap();
+        let disc = crate::discovery::scan_discovery();
+        let indexed = index_skill_catalog_with_archive(&cfg, &disc, None, &store, &tmp.path().join("no-archive"));
+        assert!(indexed.iter().any(|e| e.name == "kept-skill"), "configured .off root must be indexed");
+        assert!(!indexed.iter().any(|e| e.name == "gone-skill"), "nested .off stays disabled");
+    }
+
+    #[test]
     fn disabled_off_directories_are_not_indexed() {
         let tmp = tempfile::tempdir().unwrap();
         for dir in ["agents", "agents.off"] {
