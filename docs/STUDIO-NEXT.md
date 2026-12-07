@@ -3,17 +3,17 @@
 Read [VISION.md](./VISION.md), then "Build plan v3" in [DELIVERY.md](./DELIVERY.md).
 VISION wins on direction; this file wins on order of work.
 
-## Check before starting
-The 6 Dec work was on branch `fix/router-v2`, uncommitted at the time of writing.
-If `core/src/lint.rs` and `evals/adoption_eval.py` are absent from your checkout,
-**stop and say so**. Do not rebuild them.
+## Starting point
+Start from `main` (the 6 Dec work is merged, PR #17).
+Two CI/local tests have failed once and passed on rerun: `apply_never_hangs` (macOS)
+and `restart_reaps_orphaned_worker_but_leaves_supervised_one`. Treat both as flaky bugs.
 
 ## Parent objective: GitHub issue #16
 Issue #16 (task compiler, dry-run `lb_plan`) is the spec: its scope, safety rules,
 phases and acceptance criteria apply. This file adds the local state it does not know.
 
-- #16 audits `main` at `0c80730`. Re-audit after the 6 Dec work is merged:
-  it changed `agents.rs`, `mcp.rs`, `library.rs`, `storage.rs` and others.
+- #16 audits `main` at `0c80730`. Re-audit current `main`:
+  the 6 Dec work changed `agents.rs`, `mcp.rs`, `library.rs`, `storage.rs` and others.
 - Start with Phase 0 (design note), then one PR per phase.
 - #16 forbids dispatch from plans. Existing `lb_run` and `lb_fanout` stay as they are.
 
