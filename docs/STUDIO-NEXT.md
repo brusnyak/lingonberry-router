@@ -31,7 +31,13 @@ The cloud Studio environment where the Priority 1 & Analytics backend edits belo
 - `real_catalog_eval.py` FAILS: top-3 79% (target 90%), false 4/16, holdout 8/18.
 - Stack-aware scoring showed no measured gain: results equal `1b38b76` on old and new cases.
 - MCP `initialize` and `tools/list` answered in 15 ms; first `lb_brief` call took 1.6 s.
-- Steps 3 and 4 below (adoption, gated runs) have not run.
+- Step 3 (adoption) has not run.
+- Discovery now skips `docs/<locale>/` and `backups/`: catalog 2104 -> 1072; scores flat (top-3 21/28, holdout 9/18).
+- NIM reranker (`brief --rerank`) changed no count on the 62 cases.
+- Lexical shortlist ceiling (recall@30): 24/28, holdout 12/18. Retrieval is the bottleneck.
+- Model picking from that shortlist (`evals/llm_pick_eval.py`): 21/28, holdout 11/18, false 3/16, p50 6.2 s.
+- One gated `pi:nim` worktree run (0d0a82a8) passed and auto-applied its diff, 289 s.
+- Worker reported: sandbox `TMPDIR` not writable, so `cargo` builds need `TMPDIR=/tmp`.
 
 ---
 
