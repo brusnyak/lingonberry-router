@@ -389,9 +389,13 @@ fn default_aliases_for_name(name: &str) -> &'static [&'static str] {
     }
 }
 
+/// A directory named *.off is how a client user disables assets.
+pub(crate) fn is_disabled_asset_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "off")
+}
+
 fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    // A directory named *.off is how a client user disables assets.
-    if depth > 6 || !root.exists() || root.extension().is_some_and(|e| e == "off") {
+    if depth > 6 || !root.exists() || is_disabled_asset_path(root) {
         return;
     }
     let Ok(entries) = fs::read_dir(root) else {

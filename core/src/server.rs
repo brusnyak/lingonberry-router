@@ -7665,10 +7665,10 @@ mod tests {
             st.store.insert_run(&run).unwrap();
         }
         st.store
-            .record_skill_telemetry("suggested", Some("systematic-debugging"), Some("s-dbg"), "trace flaky failure")
+            .log_skill_event("suggested", Some("trace flaky failure"), Some("s-dbg"), Some("systematic-debugging"))
             .unwrap();
         st.store
-            .record_skill_telemetry("read", Some("systematic-debugging"), Some("s-dbg"), "lb_skill:read")
+            .log_skill_event("read", Some("lb_skill:read"), Some("s-dbg"), Some("systematic-debugging"))
             .unwrap();
 
         let snap = st.build_snapshot();

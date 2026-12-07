@@ -18,6 +18,21 @@ The cloud Studio environment where the Priority 1 & Analytics backend edits belo
 - **What has NOT compiled or executed yet:** Any Rust (`core/`) crate build, `cargo test`, `./scripts/linux_smoke.sh`, `./scripts/check.sh`, `evals/real_catalog_eval.py`, or `evals/adoption_eval.py`.
 - Your **first step** locally (or with your local coding agent) is to run the compilation & test gates below on macOS (or Linux/Docker).
 
+### How Studio delivers from now on (CI is its compiler)
+- Push a branch and open a PR. Never push `main`.
+- One logic change per PR, with its test. Done means every CI job is green.
+- On a red job, read `gh run view <id> --log-failed` or the Actions page, then fix.
+- Studio cannot measure real-catalog selection or client adoption; do not claim either.
+
+### Local verification, 7 Dec 2026 (on top of `8f1facb`)
+- `8f1facb` did not compile: `is_disabled_asset_path` missing; a test called `record_skill_telemetry`.
+- After the fix: `cargo test`, `fts_eval.py`, npm test/lint/build, gitleaks pass; Swift app builds.
+- `swift test` did not run locally (no XCTest without Xcode); CI covers it.
+- `real_catalog_eval.py` FAILS: top-3 79% (target 90%), false 4/16, holdout 8/18.
+- Stack-aware scoring showed no measured gain: results equal `1b38b76` on old and new cases.
+- MCP `initialize` and `tools/list` answered in 15 ms; first `lb_brief` call took 1.6 s.
+- Steps 3 and 4 below (adoption, gated runs) have not run.
+
 ---
 
 ## Changes Landed in Backend & Evals (Ready to Compile & Verify)
