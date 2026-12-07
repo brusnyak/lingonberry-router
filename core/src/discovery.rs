@@ -873,19 +873,13 @@ pub fn configure_pi_rust(home: &Path, disc: &DiscoveryData) -> Result<(), Box<dy
 
     let auth_path = pi_agent_dir.join("auth.json");
     let models_path = pi_agent_dir.join("models.json");
-    std::fs::write(&auth_path, serde_json::to_string_pretty(&serde_json::Value::Object(auth))?)?;
-    std::fs::write(
+    crate::config::write_private_file(&auth_path, &serde_json::to_string_pretty(&serde_json::Value::Object(auth))?)?;
+    crate::config::write_private_file(
         &models_path,
-        serde_json::to_string_pretty(&serde_json::json!({
+        &serde_json::to_string_pretty(&serde_json::json!({
             "providers": serde_json::Value::Object(providers)
         }))?,
     )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o600));
-        let _ = std::fs::set_permissions(&models_path, std::fs::Permissions::from_mode(0o600));
-    }
     Ok(())
 }
 

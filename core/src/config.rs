@@ -2,6 +2,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -268,6 +269,38 @@ pub fn proxy_token_path() -> PathBuf {
     lingonberry_home().join("proxy.token")
 }
 
+/// Create with private permissions before exposing contents; never follow a file symlink.
+fn open_private_file(path: &std::path::Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW on the supported Unix platforms (Linux and macOS/BSD).
+        let nofollow = if cfg!(target_os = "linux") { 0x20000 } else { 0x100 };
+        options.mode(0o600).custom_flags(nofollow);
+    }
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::other("credential symlink refused"));
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("credential must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+pub(crate) fn write_private_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    let mut file = open_private_file(path)?;
+    file.set_len(0)?;
+    file.write_all(contents.as_bytes())
+}
+
 /// Ensures an owner-only (`0600`) loopback bearer token exists in `~/.lingonberry/api.token`
 /// (or `$LINGONBERRY_API_TOKEN` when overridden in controlled tests).
 pub fn ensure_api_token() -> Result<String> {
@@ -286,7 +319,9 @@ fn load_api_token() -> Result<String> {
     let home = lingonberry_home();
     fs::create_dir_all(&home)?;
     let path = api_token_path();
-    if let Ok(existing) = fs::read_to_string(&path) {
+    let mut file = open_private_file(&path)?;
+    let mut existing = String::new();
+    if file.read_to_string(&mut existing).is_ok() {
         let trimmed = existing.trim();
         if trimmed.len() >= 16 {
             return Ok(trimmed.to_string());
@@ -297,12 +332,10 @@ fn load_api_token() -> Result<String> {
         Uuid::new_v4().simple(),
         Uuid::new_v4().simple()
     );
-    fs::write(&path, format!("{tok}\n"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    use std::io::{Seek, SeekFrom};
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    writeln!(file, "{tok}")?;
     Ok(tok)
 }
 
@@ -325,7 +358,9 @@ fn load_proxy_token() -> Result<String> {
     let home = lingonberry_home();
     fs::create_dir_all(&home)?;
     let path = proxy_token_path();
-    if let Ok(existing) = fs::read_to_string(&path) {
+    let mut file = open_private_file(&path)?;
+    let mut existing = String::new();
+    if file.read_to_string(&mut existing).is_ok() {
         let trimmed = existing.trim();
         if trimmed.len() >= 16 {
             return Ok(trimmed.to_string());
@@ -336,12 +371,10 @@ fn load_proxy_token() -> Result<String> {
         Uuid::new_v4().simple(),
         Uuid::new_v4().simple()
     );
-    fs::write(&path, format!("{tok}\n"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    use std::io::{Seek, SeekFrom};
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    writeln!(file, "{tok}")?;
     Ok(tok)
 }
 
@@ -424,6 +457,85 @@ pub fn write_default_config(force: bool) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn credential_fixture(name: &str) -> Option<tempfile::TempDir> {
+        if std::env::var("LB_CREDENTIAL_TEST").as_deref() == Ok(name) {
+            return None;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("config::tests::{name}"), "--nocapture"])
+            .env("LB_CREDENTIAL_TEST", name)
+            .env("LINGONBERRY_HOME", tmp.path().join("router"))
+            .env_remove("LINGONBERRY_API_TOKEN")
+            .env_remove("LINGONBERRY_PROXY_TOKEN")
+            .output().unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        Some(tmp)
+    }
+
+    #[cfg(unix)]
+    fn create_fixture_credentials() {
+        ensure_api_token().unwrap();
+        ensure_proxy_token().unwrap();
+        let disc = crate::types::DiscoveryData {
+            agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(),
+            library_dirs: vec![], ssh_hosts: vec![], git_projects: vec![],
+            browsers: vec![], stores: vec![], keychain_slots: vec![],
+        };
+        crate::discovery::configure_pi_rust(&lingonberry_home(), &disc).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn security_credential_modes_created_and_repaired() {
+        use std::os::unix::fs::PermissionsExt;
+        if credential_fixture("security_credential_modes_created_and_repaired").is_some() { return; }
+        create_fixture_credentials();
+        let paths = ["api.token", "proxy.token", "pi/agent/auth.json", "pi/agent/models.json"];
+        for path in paths {
+            let path = lingonberry_home().join(path);
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        create_fixture_credentials();
+        for path in paths {
+            assert_eq!(fs::metadata(lingonberry_home().join(path)).unwrap().permissions().mode() & 0o777,
+                0o600, "loose mode not repaired: {path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn security_credential_symlinks_refused() {
+        use std::os::unix::fs::symlink;
+        if credential_fixture("security_credential_symlinks_refused").is_some() { return; }
+        create_fixture_credentials();
+        let target = lingonberry_home().join("fixture-target");
+        fs::write(&target, "fixture-content-long-enough").unwrap();
+        for name in ["api.token", "proxy.token", "pi/agent/auth.json", "pi/agent/models.json"] {
+            let path = lingonberry_home().join(name);
+            fs::remove_file(&path).unwrap();
+            symlink(&target, &path).unwrap();
+            let rejected = match name {
+                "api.token" => ensure_api_token().is_err(),
+                "proxy.token" => ensure_proxy_token().is_err(),
+                _ => {
+                    let disc = crate::types::DiscoveryData {
+                        agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(),
+                        library_dirs: vec![], ssh_hosts: vec![], git_projects: vec![],
+                        browsers: vec![], stores: vec![], keychain_slots: vec![],
+                    };
+                    crate::discovery::configure_pi_rust(&lingonberry_home(), &disc).is_err()
+                }
+            };
+            assert!(rejected, "symlink accepted: {name}");
+            assert!(fs::read(&target).unwrap() == b"fixture-content-long-enough", "symlink target changed");
+            fs::remove_file(path).unwrap();
+            create_fixture_credentials();
+        }
+    }
 
     #[test]
     fn default_config_is_valid() {
