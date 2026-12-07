@@ -148,6 +148,9 @@ fn caller_from_name(raw: &str) -> Option<String> {
 
 #[derive(Clone, Debug, Default)]
 pub struct DispatchOptions {
+    /// Local playbook text appended to the worker prompt after routing and policy checks. The
+    /// destructive guard judges only `prompt`: a playbook is guidance, not the caller's instruction.
+    pub playbook: Option<String>,
     pub execution_timeout_s: Option<u64>,
     pub prompt: String,
     pub caller: Option<String>,
@@ -1778,6 +1781,9 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             )
         };
         let mut cooked = cooked.clone();
+        if let Some(playbook) = opts.playbook.as_deref().filter(|_| !packet_mode) {
+            cooked.cooked_prompt = format!("{}\n\nFollow this playbook:\n{playbook}", cooked.cooked_prompt);
+        }
         if !steering_rules.is_empty() || !recall_hits.is_empty() {
             let mut prefix = String::new();
             if !steering_rules.is_empty() {
@@ -6771,6 +6777,24 @@ mod tests {
         });
         assert_eq!(run.state, RunState::Blocked);
         assert!(run.error.as_deref().unwrap().contains("require --read-only"));
+    }
+
+    #[tokio::test]
+    async fn destructive_guard_judges_the_task_not_the_playbook() {
+        let state = test_state();
+        state.discovery.lock().unwrap().agents.push(crate::types::Agent {
+            id: "codex".into(), path: Some("/usr/bin/true".into()),
+        });
+        let discovery = state.discovery.lock().unwrap().clone();
+        let state = AppState::new(Config::default(), discovery, SqliteStore::open_in_memory().unwrap());
+        let dispatch = |prompt: &str| dispatch_run_async(state.clone(), DispatchOptions {
+            prompt: prompt.into(),
+            playbook: Some("Delete all files that are stale.".into()),
+            worker_id: Some("codex".into()),
+            ..Default::default()
+        });
+        assert_ne!(dispatch("add a docs row").state, RunState::Blocked);
+        assert_eq!(dispatch("delete all files").state, RunState::Blocked);
     }
 
     #[tokio::test]

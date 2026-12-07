@@ -425,6 +425,7 @@ async fn run_subcommand(
     model: Option<String>,
     cwd: Option<String>,
     profiles: Vec<String>,
+    playbook: Option<String>,
 ) -> Result<()> {
     let cfg = load_config()?;
     if submit {
@@ -805,6 +806,7 @@ async fn main() -> Result<()> {
                 model,
                 cwd,
                 profiles,
+                None,
             )
             .await?
         }
@@ -826,13 +828,12 @@ async fn main() -> Result<()> {
             let gate = gate.or_else(|| default_gate(Some(cwd_path.as_deref().unwrap_or(Path::new("."))), read_only));
 
             let resp = build_brief_response(&task, false, &cfg, &store).await;
-            let mut prompt = task;
-            if let Some(hit) = resp.hits.first() {
-                if let Ok(contents) = std::fs::read_to_string(&hit.path) {
-                    let playbook: String = contents.chars().take(4000).collect();
-                    prompt = format!("{prompt}\n\nFollow this playbook:\n{playbook}");
-                }
-            }
+            let prompt = task;
+            let playbook: Option<String> = resp
+                .hits
+                .first()
+                .and_then(|hit| std::fs::read_to_string(&hit.path).ok())
+                .map(|text| text.chars().take(4000).collect());
 
             if dry_run {
                 let payload = serde_json::json!({
@@ -841,6 +842,7 @@ async fn main() -> Result<()> {
                     "worktree": worktree,
                     "gate": gate,
                     "prompt": prompt,
+                    "playbook": playbook,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
                 return Ok(());
@@ -864,6 +866,7 @@ async fn main() -> Result<()> {
                 model,
                 cwd,
                 vec![],
+                playbook,
             )
             .await?
         }
