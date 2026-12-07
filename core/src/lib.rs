@@ -25,3 +25,7 @@ pub mod stores;
 pub mod swarm;
 pub mod types;
 pub mod watchdog;
+
+/// Tests that change LINGONBERRY_HOME must hold this: the environment is process-wide.
+#[cfg(test)]
+pub(crate) static HOME_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());

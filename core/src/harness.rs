@@ -798,6 +798,7 @@ mod tests {
 
     #[test]
     fn worktree_preview_merge_and_apply_lifecycle() {
+        let _env = crate::HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();

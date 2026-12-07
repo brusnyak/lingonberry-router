@@ -216,6 +216,7 @@ mod tests {
     #[test]
     #[ignore = "writes and deletes one fake item in the real login Keychain"]
     fn keychain_roundtrip_with_fake_value() {
+        let _env = crate::HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("lbr-kc-{}", std::process::id()));
         std::env::set_var("LINGONBERRY_HOME", &dir);
         let slot = "kc:selftest:roundtrip";

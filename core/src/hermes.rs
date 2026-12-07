@@ -500,6 +500,7 @@ mod tests {
 
     #[test]
     fn repeated_failures_generate_and_safely_apply_steering_patch() {
+        let _env = crate::HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         std::env::set_var("LINGONBERRY_HOME", tmp.path());
         let store = SqliteStore::open_in_memory().unwrap();

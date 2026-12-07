@@ -5,8 +5,7 @@ VISION wins on direction; this file wins on order of work.
 
 ## Starting point
 Start from `main` (the 6 Dec work is merged, PR #17).
-Two CI/local tests have failed once and passed on rerun: `apply_never_hangs` (macOS)
-and `restart_reaps_orphaned_worker_but_leaves_supervised_one`. Treat both as flaky bugs.
+Tests that change `LINGONBERRY_HOME` must hold `crate::HOME_ENV`.
 
 ## Parent objective: GitHub issue #16
 Issue #16 (task compiler, dry-run `lb_plan`) is the spec: its scope, safety rules,

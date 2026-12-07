@@ -985,6 +985,7 @@ mod tests {
 
     #[test]
     fn configure_pi_rust_never_writes_raw_provider_secrets() {
+        let _env = crate::HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("lbr-pi-cfg-{}", uuid::Uuid::new_v4()));
         let lb_dir = dir.join(".lingonberry");
         fs::create_dir_all(&lb_dir).unwrap();
