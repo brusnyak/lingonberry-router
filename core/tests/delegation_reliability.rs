@@ -56,7 +56,7 @@ async fn terminal(state: &AppState, id: &str) -> lingonberry_core::types::Run {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apply_before_terminal() {
     isolated_home();
-    for scenario in ["dirty", "merge_conflict", "clean"] {
+    for scenario in ["dirty", "dirty_disjoint", "merge_conflict", "clean"] {
         let dir = tempdir().unwrap();
         let repo = dir.path().join("repo");
         fs::create_dir(&repo).unwrap();
@@ -73,7 +73,11 @@ async fn apply_before_terminal() {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "initial"]);
         let state = state(stub(dir.path(), "printf 'after\\n' > result\nprintf 'worker complete\\n'"));
-        if scenario == "dirty" { fs::write(repo.join("owner-change"), "keep").unwrap(); }
+        if scenario == "dirty" {
+            // The owner is mid-edit on the very file the worker changes: must not clobber, must save a patch.
+            fs::write(repo.join("result"), "owner edit\n").unwrap();
+        }
+        if scenario == "dirty_disjoint" { fs::write(repo.join("owner-change"), "keep").unwrap(); }
         let gate = if scenario == "merge_conflict" {
             // Diverge base HEAD after the worker started, conflicting with its edit.
             format!("printf 'competing\\n' > '{0}/result' && git -C '{0}' add result && git -C '{0}' commit -qm competing", repo.display())
@@ -86,14 +90,21 @@ async fn apply_before_terminal() {
         });
         // Poll the same store exposed to HTTP/MCP/CLI observers.
         let final_run = terminal(&state, &run.id).await;
-        if scenario != "clean" {
+        if scenario == "dirty_disjoint" {
+            // Real work is dirty by default: disjoint edits must apply and the owner file must survive.
+            assert_eq!(final_run.state, RunState::Done, "{:?}", final_run.error);
+            assert_eq!(final_run.worktree_status.as_deref(), Some("applied"));
+            assert_eq!(fs::read_to_string(repo.join("result")).unwrap(), "after\n");
+            assert_eq!(fs::read_to_string(repo.join("owner-change")).unwrap(), "keep");
+        } else if scenario != "clean" {
             assert!(matches!(final_run.state, RunState::Failed | RunState::Blocked), "apply failure published as {:?}", final_run.state);
             assert_eq!(final_run.worktree_status.as_deref(), Some("conflict"), "{:?}", final_run.error);
-            assert!(final_run.error.as_deref().unwrap().contains(if scenario == "dirty" { "uncommitted" } else { "conflict" }));
+            assert!(final_run.error.as_deref().unwrap().contains(if scenario == "dirty" { "overlap" } else { "conflict" }));
             let wt = final_run.worktree_path.as_deref().unwrap();
             assert_eq!(fs::read_to_string(Path::new(wt).join("result")).unwrap(), "after\n");
             if scenario == "dirty" {
-                assert_eq!(fs::read_to_string(repo.join("owner-change")).unwrap(), "keep");
+                assert_eq!(fs::read_to_string(repo.join("result")).unwrap(), "owner edit\n");
+                assert!(final_run.error.as_deref().unwrap().contains(".patch"));
                 let out = cli(dir.path(), "run", &["--worktree", "--gate", "true", "--cwd", repo.to_str().unwrap()]);
                 assert!(!out.status.success(), "CLI accepted apply conflict");
                 assert!(String::from_utf8_lossy(&out.stderr).contains("Worktree apply failed"));

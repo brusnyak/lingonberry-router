@@ -1,0 +1,170 @@
+[
+ {
+  "id": "p01",
+  "q": "Our checkout service intermittently drops orders under load and I can't find where. Work out the root cause and propose a fix.",
+  "should_trigger": true,
+  "split": "train"
+ },
+ {
+  "id": "p02",
+  "q": "Review the authentication changes in this repo for security problems before we ship tomorrow.",
+  "should_trigger": true,
+  "split": "val"
+ },
+ {
+  "id": "p03",
+  "q": "I need to pick between SQLite and Postgres for a small multi-tenant SaaS. Research the options and recommend one.",
+  "should_trigger": true,
+  "split": "train"
+ },
+ {
+  "id": "p04",
+  "q": "Refactor the payment module into smaller pieces without changing behaviour, and make sure the tests still pass.",
+  "should_trigger": true,
+  "split": "val"
+ },
+ {
+  "id": "p05",
+  "q": "Audit this project for leaked secrets and unsafe dependencies, then list what to fix first.",
+  "should_trigger": true,
+  "split": "train"
+ },
+ {
+  "id": "p06",
+  "q": "Plan the migration of our REST API to GraphQL: milestones, risks and a rollback plan.",
+  "should_trigger": true,
+  "split": "train"
+ },
+ {
+  "id": "p07",
+  "q": "Write a landing page for our new product and make it look distinctive, not generic.",
+  "should_trigger": true,
+  "split": "val"
+ },
+ {
+  "id": "p08",
+  "q": "Summarise all TODOs across a large monorepo and rank them by risk; it is a big read-only sweep.",
+  "should_trigger": true,
+  "split": "train"
+ },
+ {
+  "id": "p09",
+  "q": "Our CI is flaky: three tests fail randomly. Find out why and fix them.",
+  "should_trigger": true,
+  "split": "val"
+ },
+ {
+  "id": "p10",
+  "q": "Set up a deployment pipeline for this Docker app with health checks and rollback.",
+  "should_trigger": true,
+  "split": "train"
+ },
+ {
+  "id": "p11",
+  "q": "Generate unit tests for every public function in the parsing module, in parallel where possible.",
+  "should_trigger": true,
+  "split": "train"
+ },
+ {
+  "id": "p12",
+  "q": "Debug why our nightly import job silently skips rows and prove the fix works.",
+  "should_trigger": true,
+  "split": "val"
+ },
+ {
+  "id": "n01",
+  "q": "What does the HTTP status code 418 mean?",
+  "should_trigger": false,
+  "split": "train"
+ },
+ {
+  "id": "n02",
+  "q": "Thanks, that looks good.",
+  "should_trigger": false,
+  "split": "val"
+ },
+ {
+  "id": "n03",
+  "q": "Explain the difference between a mutex and a semaphore in two sentences.",
+  "should_trigger": false,
+  "split": "train"
+ },
+ {
+  "id": "n04",
+  "q": "Rename the variable `tmp` to `buffer` in this one line: let tmp = 5;",
+  "should_trigger": false,
+  "split": "val"
+ },
+ {
+  "id": "n05",
+  "q": "What is 17 times 23?",
+  "should_trigger": false,
+  "split": "train"
+ },
+ {
+  "id": "n06",
+  "q": "Say hello in Slovak.",
+  "should_trigger": false,
+  "split": "train"
+ },
+ {
+  "id": "n07",
+  "q": "What time zone is Kyiv in?",
+  "should_trigger": false,
+  "split": "val"
+ },
+ {
+  "id": "n08",
+  "q": "Convert 10 miles to kilometres.",
+  "should_trigger": false,
+  "split": "train"
+ },
+ {
+  "id": "n09",
+  "q": "Tell me a short joke about compilers.",
+  "should_trigger": false,
+  "split": "val"
+ },
+ {
+  "id": "n10",
+  "q": "What is the capital of Australia?",
+  "should_trigger": false,
+  "split": "train"
+ },
+ {
+  "id": "f01",
+  "q": "Add a dark mode toggle to the settings page of our React app and persist the choice.",
+  "should_trigger": true,
+  "split": "train"
+ },
+ {
+  "id": "f02",
+  "q": "Implement cursor pagination for the orders endpoint in the API and update its tests.",
+  "should_trigger": true,
+  "split": "val"
+ },
+ {
+  "id": "f03",
+  "q": "Build a CSV export for the reports screen in our Swift menu bar app.",
+  "should_trigger": true,
+  "split": "train"
+ },
+ {
+  "id": "f04",
+  "q": "Add a retry with backoff to our webhook sender and cover it with tests.",
+  "should_trigger": true,
+  "split": "val"
+ },
+ {
+  "id": "f05",
+  "q": "Create a small CLI command that lists stale branches in a git repo and deletes them after confirmation.",
+  "should_trigger": true,
+  "split": "train"
+ },
+ {
+  "id": "f06",
+  "q": "Wire up a new settings section in the macOS app showing per-client usage numbers.",
+  "should_trigger": true,
+  "split": "val"
+ }
+]

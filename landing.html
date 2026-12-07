@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Lingonberry Router: the right skill, worker and model, then proof</title>
+<meta name="description" content="A local router for coding agents. Agents discover it through MCP, it picks the skill, worker and model for a task, runs it in a git worktree and calls it done only when a gate passes.">
+<meta property="og:title" content="Lingonberry Router">
+<meta property="og:description" content="The right skill, worker and model. Then proof.">
+<link rel="icon" type="image/svg+xml" href="/assets/lingonberry-mark.svg">
+<link rel="preload" href="/assets/fonts/bricolage-grotesque-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:"Bricolage Grotesque";src:url("/assets/fonts/bricolage-grotesque-latin-wght-normal.woff2") format("woff2");font-weight:200 800;font-display:swap}
+:root{
+  --bg:#fbf8f7;--surface:#f3eeec;--ink:#1d1618;--mute:#5d5256;--line:#ded5d3;--berry:#b81d45;--berry-ink:#fff;--ok:#1f7a4d;--warn:#8a5a00;
+  --display:"Bricolage Grotesque",ui-sans-serif,system-ui,sans-serif;
+  --text:ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+  --code:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#141012;--surface:#1c1618;--ink:#f4ecee;--mute:#b3a6aa;--line:#33292c;--berry:#ff5578;--berry-ink:#1a0a0f;--ok:#6fd3a0;--warn:#e8b45a}}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 var(--text);-webkit-font-smoothing:antialiased}
+a{color:inherit;text-underline-offset:.2em}
+::selection{background:var(--berry);color:var(--berry-ink)}
+:focus-visible{outline:2px solid var(--berry);outline-offset:3px;border-radius:4px}
+.wrap{max-width:1040px;margin:0 auto;padding:0 28px}
+nav{display:flex;justify-content:space-between;align-items:center;padding:22px 0}
+.brand{display:flex;gap:10px;align-items:center;font:650 17px var(--display);text-decoration:none;letter-spacing:-.01em}
+.brand img{width:26px;height:26px}
+.links{display:flex;gap:26px;font-size:15px;color:var(--mute)}.links a{text-decoration:none}.links a:hover{color:var(--ink)}
+h1,h2{font-family:var(--display);letter-spacing:-.03em;text-wrap:balance}
+h1{font-size:clamp(40px,7vw,76px);line-height:1;margin:68px 0 22px;font-weight:700;max-width:13em}
+h1 span{color:var(--berry)}
+.lede{font-size:20px;color:var(--mute);max-width:34em;margin:0 0 32px;text-wrap:pretty}
+.cta{display:flex;flex-wrap:wrap;gap:14px;align-items:center}
+.btn{display:inline-block;padding:13px 22px;border-radius:10px;background:var(--berry);color:var(--berry-ink);font-weight:650;text-decoration:none}
+.btn:hover{filter:brightness(1.08)}
+.cmd{display:flex;gap:12px;align-items:center;max-width:100%;overflow:auto;white-space:nowrap;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:11px 14px;font:13.5px var(--code);color:var(--ink)}
+.cmd button{margin-left:auto;font:12px var(--text);background:none;border:1px solid var(--line);color:var(--mute);border-radius:6px;padding:3px 9px;cursor:pointer}
+.cmd button:hover{color:var(--ink);border-color:var(--mute)}
+.route{margin:72px 0 0;padding:34px 0 8px;border-top:1px solid var(--line)}
+.route svg{display:block;width:100%;height:auto;min-width:820px}
+.scroll{overflow-x:auto}
+.route .n{font:600 14px var(--display);fill:var(--ink)}.route .s{font:12px var(--text);fill:var(--mute)}
+.route .box{fill:var(--surface);stroke:var(--line)}.route .hot{stroke:var(--berry)}
+.route .line{fill:none;stroke:var(--berry);stroke-width:2}.route .thin{fill:none;stroke:var(--mute);stroke-width:1.2;opacity:.6}
+.route .tag-ok{font:600 12px var(--text);fill:var(--ok)}.route .tag-warn{font:600 12px var(--text);fill:var(--warn)}
+section{padding:72px 0;border-top:1px solid var(--line)}
+h2{font-size:clamp(28px,4vw,42px);line-height:1.08;margin:0 0 14px;font-weight:650}
+.sub{color:var(--mute);max-width:36em;margin:0 0 40px}
+dl{margin:0;border-top:1px solid var(--line)}
+.row{display:grid;grid-template-columns:minmax(150px,1fr) 3fr;gap:28px;padding:26px 0;border-bottom:1px solid var(--line)}
+dt{font:650 20px var(--display);letter-spacing:-.015em}
+dd{margin:0;color:var(--mute);max-width:40em}
+dd code,.sub code,.note code{font:14px var(--code);color:var(--ink);background:var(--surface);padding:1px 6px;border-radius:5px}
+@media(max-width:720px){.row{grid-template-columns:1fr;gap:6px}.links{display:none}h1{margin-top:44px}}
+table{width:100%;border-collapse:collapse;font-size:16px}
+th,td{text-align:left;padding:12px 14px 12px 0;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+th{font:650 14px var(--text);color:var(--mute)}
+.steps{display:grid;gap:12px;max-width:780px}
+.note{font-size:15px;color:var(--mute);margin-top:22px;max-width:44em}
+footer{border-top:1px solid var(--line);padding:30px 0 56px;color:var(--mute);font-size:14.5px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav><a class="brand" href="/"><img src="/assets/lingonberry-mark.svg" alt="">Lingonberry Router</a>
+<div class="links"><a href="#route">The route</a><a href="#proof">Measured</a><a href="#install">Install</a><a href="https://github.com/brusnyak/lingonberry-router">Source</a></div></nav>
+
+<header>
+<h1>The right skill, worker and model. <span>Then proof.</span></h1>
+<p class="lede">Lingonberry runs on your machine. Your coding agents find it through MCP, ask it which skill or subagent fits the task, hand bulk work to a cheaper worker in a git worktree, and report done only after a gate passes.</p>
+<div class="cta">
+<a class="btn" href="https://github.com/brusnyak/lingonberry-router/releases/latest/download/Lingonberry-Router.dmg">Download for macOS</a>
+<div class="cmd"><span id="c1">curl -fsSL https://github.com/brusnyak/lingonberry-router/releases/latest/download/get.sh | bash -s -- --wire</span><button data-copy="c1">copy</button></div>
+</div>
+</header>
+
+<div class="route" id="route"><div class="scroll">
+<svg viewBox="0 0 1000 300" role="img" aria-label="A task enters, the router looks up a skill, checks for a generic subagent, routes to a worker and model, runs in a worktree and ends done or unverified depending on a gate.">
+<defs><marker id="a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="var(--berry)"/></marker></defs>
+<g class="line" marker-end="url(#a)"><path d="M118 70H168"/><path d="M308 70H358"/><path d="M498 70H548"/><path d="M688 70H738"/><path d="M878 70H918" /></g>
+<g>
+<rect class="box" x="8" y="40" width="110" height="60" rx="12"/><text class="n" x="63" y="68" text-anchor="middle">Task</text><text class="s" x="63" y="86" text-anchor="middle">from your agent</text>
+<rect class="box hot" x="168" y="40" width="140" height="60" rx="12"/><text class="n" x="238" y="68" text-anchor="middle">Brief</text><text class="s" x="238" y="86" text-anchor="middle">3 matches, or none</text>
+<rect class="box hot" x="358" y="40" width="140" height="60" rx="12"/><text class="n" x="428" y="68" text-anchor="middle">Delegate</text><text class="s" x="428" y="86" text-anchor="middle">typed, not generic</text>
+<rect class="box hot" x="548" y="40" width="140" height="60" rx="12"/><text class="n" x="618" y="68" text-anchor="middle">Route</text><text class="s" x="618" y="86" text-anchor="middle">worker and model</text>
+<rect class="box hot" x="738" y="40" width="140" height="60" rx="12"/><text class="n" x="808" y="68" text-anchor="middle">Run</text><text class="s" x="808" y="86" text-anchor="middle">in a git worktree</text>
+<rect class="box hot" x="918" y="40" width="76" height="60" rx="12"/><text class="n" x="956" y="68" text-anchor="middle">Gate</text><text class="s" x="956" y="86" text-anchor="middle">you choose</text>
+</g>
+<g class="thin"><path d="M956 100V160"/><path d="M618 100V150C618 200 330 190 250 238"/><path d="M618 100V150C618 200 480 200 450 238"/><path d="M618 100V150C618 200 640 200 650 238"/><path d="M618 100V150C618 200 800 200 850 238"/></g>
+<text class="tag-ok" x="994" y="182" text-anchor="end">pass: done</text>
+<text class="tag-warn" x="994" y="204" text-anchor="end">no gate: unverified</text>
+<g>
+<rect class="box" x="170" y="238" width="160" height="50" rx="12"/><text class="n" x="250" y="260" text-anchor="middle">Free API pool</text><text class="s" x="250" y="277" text-anchor="middle">NIM · Google · Groq</text>
+<rect class="box" x="370" y="238" width="160" height="50" rx="12"/><text class="n" x="450" y="260" text-anchor="middle">Local CLIs</text><text class="s" x="450" y="277" text-anchor="middle">Codex · opencode · omp</text>
+<rect class="box" x="570" y="238" width="160" height="50" rx="12"/><text class="n" x="650" y="260" text-anchor="middle">Typed subagent</text><text class="s" x="650" y="277" text-anchor="middle">inside your session</text>
+<rect class="box" x="770" y="238" width="160" height="50" rx="12"/><text class="n" x="850" y="260" text-anchor="middle">Paid models</text><text class="s" x="850" y="277" text-anchor="middle">only with your approval</text>
+</g>
+</svg></div></div>
+</div>
+
+<section id="why"><div class="wrap">
+<h2>Agents choose it themselves</h2>
+<p class="sub">No prompt injection, no instruction files rewritten. Setup registers an MCP server whose description tells the agent when to call it.</p>
+<dl>
+<div class="row"><dt>Discovery</dt><dd>The MCP <code>instructions</code> field and tool descriptions say what the router is for. Agents read that at session start and decide for themselves, the same way they pick any tool.</dd></div>
+<div class="row"><dt>Selection</dt><dd><code>lb_brief</code> returns at most three installed skills, commands, hooks, loops or agents in under 1.5 KB, with the reason. When nothing fits it returns nothing and the agent carries on.</dd></div>
+<div class="row"><dt>Delegation</dt><dd><code>lb_run</code> sends bounded or bulk work to a cheaper worker in an isolated worktree. Your uncommitted edits are never overwritten: overlapping changes become a saved patch.</dd></div>
+<div class="row"><dt>Proof</dt><dd>A run is <code>done</code> only when its gate command exits zero. Without a gate it finishes as <code>unverified</code>, and the receipt names the worker, model and reason.</dd></div>
+</dl>
+</div></section>
+
+<section id="proof"><div class="wrap">
+<h2>Measured, per client</h2>
+<p class="sub">Fresh headless sessions, router registered only through MCP, prompts that never mention it. Each case counts as a trigger when the router logs a call. Run it yourself: <code>python3 evals/adoption_eval.py --client claude</code>.</p>
+<div class="scroll"><table id="adoption">
+<thead><tr><th>Client</th><th>Called on tasks that need it</th><th>Called on chat and one-liners</th></tr></thead>
+<tbody><tr><td>Claude Code</td><td>5 of 5</td><td>0 of 4</td></tr><tr><td>opencode</td><td>5 of 5</td><td>0 of 4</td></tr></tbody>
+</table></div>
+<p class="note">Validation set of 9 prompts, one run each. Clients are listed here once they pass the same gate; results for the rest are in the repository.</p>
+</div></section>
+
+<section id="install"><div class="wrap">
+<h2>Install</h2>
+<p class="sub">macOS, Apple Silicon or Intel. The installer checks the download checksum and the bundle signature, and keeps your settings, keys and database on upgrade. The app is not notarized: the first launch needs a right-click and Open.</p>
+<div class="steps">
+<div class="cmd"><span id="c2">curl -fsSL https://github.com/brusnyak/lingonberry-router/releases/latest/download/get.sh | bash -s -- --wire</span><button data-copy="c2">copy</button></div>
+<div class="cmd"><span id="c3">lingonberry-core doctor</span><button data-copy="c3">copy</button></div>
+<div class="cmd"><span id="c4">lingonberry-core brief "fix flaky sqlite test"</span><button data-copy="c4">copy</button></div>
+</div>
+<p class="note"><code>--wire</code> registers the MCP server in your agents, reversibly with <code>self-config --remove</code>. Prefer the app? <a href="https://github.com/brusnyak/lingonberry-router/releases/latest/download/Lingonberry-Router.dmg">Download the disk image</a> and drag it to Applications.</p>
+</div></section>
+
+<div class="wrap"><footer><span>Lingonberry Router · MIT · loopback only, bearer-token API</span><span><a href="https://github.com/brusnyak/lingonberry-router">Source</a> · <a href="/index.html">Dashboard</a></span></footer></div>
+<script>document.querySelectorAll('[data-copy]').forEach(function(b){b.addEventListener('click',function(){var t=document.getElementById(b.dataset.copy).textContent;if(navigator.clipboard){navigator.clipboard.writeText(t).then(function(){b.textContent='copied';setTimeout(function(){b.textContent='copy'},1200)})}})})</script>
+</body>
+</html>

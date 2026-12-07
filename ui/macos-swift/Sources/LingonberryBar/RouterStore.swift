@@ -34,6 +34,11 @@ final class RouterStore: ObservableObject {
     @Published var expandedSession: String?
     @Published var runLogsById: [String: RunLogResponse] = [:]
     @Published var sessionFilter: String = "all"
+    @Published var showTestRuns: Bool = false {
+        didSet { if showTestRuns != oldValue { Task { await refreshRunFilter() } } }
+    }
+    @Published var realRunIDs: Set<String>?
+    @Published var adoption: AdoptionResponse?
     @Published var showSetup: Bool = false
     @Published var setupTab: SetupTab = .keys
     let menuBarLayout: MenuBarLayoutMode = .classic
@@ -138,6 +143,15 @@ final class RouterStore: ObservableObject {
         await refresh()
     }
 
+    /// Loads the real-run id set (skipped when test runs are shown).
+    @MainActor
+    func refreshRunFilter() async {
+        guard !showTestRuns else { return }
+        if let real = try? await client.runs(realOnly: true) {
+            realRunIDs = Set(real.map(\.id))
+        }
+    }
+
     @MainActor
     func refresh() async {
         guard !isRefreshing else { return }
@@ -152,6 +166,8 @@ final class RouterStore: ObservableObject {
             self.retryCount = 0
             self.isInitialStartup = false
             self.notifyNewOvernightTickets(snap.overnight?.tickets ?? [])
+            await refreshRunFilter()
+            if let a = try? await client.adoption(days: 7) { self.adoption = a }
             let activeOrWaiting = !snap.workers_live.isEmpty || !(snap.graph_executions?.filter { $0.status == "waiting_human" }.isEmpty ?? true)
             let desired = (isPopoverVisible || activeOrWaiting) ? activePollInterval : idlePollInterval
             self.rescheduleTimer(interval: desired)
@@ -913,7 +929,10 @@ final class RouterStore: ObservableObject {
     var overview: Overview? { snapshot?.overview }
     var workers: [WorkerStatus] { snapshot?.workers ?? [] }
     var liveWorkers: [LiveWorker] { snapshot?.workers_live ?? [] }
-    var sessions: [SessionRow] { snapshot?.sessions ?? [] }
+    var sessions: [SessionRow] {
+        SessionFiltering.visible(snapshot?.sessions ?? [], realIDs: realRunIDs, showTests: showTestRuns)
+    }
+    var hiddenTestRunCount: Int { (snapshot?.sessions.count ?? 0) - sessions.count }
     var jobs: [JobRow] { snapshot?.jobs ?? [] }
     var managedJobs: [JobRow] { jobs.filter { !$0.isReadOnly } }
     var discoveredJobs: [JobRow] { jobs.filter { $0.isReadOnly } }

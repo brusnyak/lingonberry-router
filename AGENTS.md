@@ -28,6 +28,7 @@ lingonberry-core run "Review auth guard" --worker pi:nim --model nvidia/nemotron
 | `fanout "<p1>" "<p2>" [--worker] [--model]` | Parallel dispatch honoring explicit `--worker`/`--model` |
 | `inspect <run-id>` / `kill <id\|pid>` | Inspect full logs/diff or terminate active run (`killed`) |
 | `serve [addr]` | Loopback HTTP daemon (`127.0.0.1:8799`, bearer-protected `/api/*`) |
+| `delegate-gate` | PreToolUse hook for the subagent tool: shows the router pick; `delegation_mode` in config = `off`/`advise` (default)/`enforce` (deny first generic spawn, identical retry passes) |
 | `self-config [--apply \| --remove]` | Inspect, apply, or remove reversible MCP + hook wiring |
 | `mcp` | Lean JSON-RPC 2.0 stdio MCP bridge (`5` tools) |
 
@@ -50,7 +51,10 @@ Exposes 5 compact tools (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_stat
 
 ## Configuration & Evals
 - State: `~/.lingonberry/` (`LINGONBERRY_HOME`), token `~/.lingonberry/api.token` (`0600`), Keychain `lingonberry-router`
-- Selection evals: `python3 evals/fts_eval.py` or `bash evals/run_promptfoo.sh`
+- Selection evals: `python3 evals/fts_eval.py` (fixture), `python3 evals/real_catalog_eval.py` (real catalog; needs your own installed skills), `bash evals/run_promptfoo.sh`
+- Adoption (do agents call the router unprompted): `python3 evals/adoption_eval.py --client claude|codex|opencode|omp|pi|cline [--split val] [--skill]`; gate: >=0.8 trigger, <=0.1 false
+- Skill hygiene: `lingonberry-core skills lint [PATHS]` (Agent Skills rules; fails on unquoted colons)
+- Raw Linux check: `./scripts/linux_smoke.sh` (or `--docker` from a Mac)
 
 ## Development
 ```bash

@@ -140,6 +140,10 @@ pub struct Config {
     /// Owner natural-language phrase aliases per skill/command/hook/loop/agent id or name.
     #[serde(default)]
     pub skill_aliases: BTreeMap<String, Vec<String>>,
+    /// Subagent delegation gate (PreToolUse on Agent/Task): "off" | "advise" | "enforce".
+    /// advise = inject the router's pick as context; enforce = deny the first generic spawn.
+    #[serde(default = "default_delegation_mode")]
+    pub delegation_mode: String,
     /// Legacy UI preference, retained for config compatibility. Selection still requires
     /// explicit per-request egress approval; this flag alone cannot enable NIM calls.
     #[serde(default)]
@@ -174,6 +178,9 @@ fn default_user_asset_roots() -> Vec<String> {
         "~/.config/opencode/skills".into(),
         "~/.config/opencode/commands".into(),
         "~/.agent-skills".into(),
+        // Agent Skills cross-client directory (agentskills.io client guide) and plugin-provided skills.
+        "~/.agents/skills".into(),
+        "~/.claude/plugins/cache".into(),
     ]
 }
 
@@ -217,10 +224,15 @@ impl Default for Config {
             auto_promote_dag: false,
             user_asset_roots: default_user_asset_roots(),
             skill_aliases: BTreeMap::new(),
+            delegation_mode: default_delegation_mode(),
             rerank_enabled: false,
             rerank_model: default_rerank_model(),
         }
     }
+}
+
+fn default_delegation_mode() -> String {
+    "advise".to_string()
 }
 
 pub fn lingonberry_home() -> PathBuf {

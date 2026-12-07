@@ -12,7 +12,6 @@ use crate::server::{
     FanoutRequest, GraphResumeBody,
 };
 use crate::storage::SqliteStore;
-use crate::types::RunState;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

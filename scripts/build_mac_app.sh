@@ -34,13 +34,22 @@ EOF
   esac
 done
 
+# Output policy: one line per step; full tool output only on failure or with VERBOSE=1.
+step() { printf '  \033[38;5;161m●\033[0m %s\n' "$1"; }
+quiet() {
+  if [[ "${VERBOSE:-0}" == "1" ]]; then "$@"; return; fi
+  local log; log="$(mktemp)"
+  if ! "$@" >"$log" 2>&1; then cat "$log" >&2; echo "error: step failed (log above)" >&2; return 1; fi
+  rm -f "$log"
+}
+
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 if [[ "$SKIP_CORE" -eq 0 ]]; then
   if command -v cargo >/dev/null 2>&1; then
-    echo "==> Building lingonberry-core release binary..."
-    cargo build --release --locked --manifest-path "$CORE_DIR/Cargo.toml"
+    step "Building core (release)"
+    quiet cargo build --release --locked --manifest-path "$CORE_DIR/Cargo.toml"
   else
     echo "warn: cargo not found; attempting to bundle prebuilt lingonberry-core..." >&2
   fi
@@ -52,10 +61,10 @@ if [[ ! -x "$CORE_BIN" ]]; then
   exit 1
 fi
 
-echo "==> Building SwiftUI menu bar release binary..."
+step "Building menu bar app"
 (
   cd "$SWIFT_DIR"
-  swift build -c release --jobs "${SWIFT_BUILD_JOBS:-2}"
+  quiet swift build -c release --jobs "${SWIFT_BUILD_JOBS:-2}"
 )
 
 TRAY_BIN="$(cd "$SWIFT_DIR" && swift build -c release --jobs "${SWIFT_BUILD_JOBS:-2}" --show-bin-path)/lingonberry-tray"
@@ -103,7 +112,8 @@ fi
 
 if command -v codesign >/dev/null 2>&1; then
   SIGN_ID="${CODESIGN_IDENTITY:--}"
-  codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+  step "Signing"
+  quiet codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
   codesign --verify --deep --strict "$APP_DIR"
 fi
 
@@ -116,17 +126,10 @@ if [[ "$CREATE_DMG" -eq 1 ]]; then
     echo "error: hdiutil is required on macOS to package .dmg" >&2
     exit 1
   fi
-  DMG_STAGE="$(mktemp -d)"
-  cp -R "$APP_DIR" "$DMG_STAGE/$APP_NAME"
-  ln -s /Applications "$DMG_STAGE/Applications"
+  step "Packaging installer"
   if [[ -e "$DMG_PATH" ]]; then mv "$DMG_PATH" "$DMG_PATH.previous-$$"; fi
-  hdiutil create \
-    -volname "Lingonberry Router" \
-    -srcfolder "$DMG_STAGE" \
-    -ov -format UDZO \
-    "$DMG_PATH" >/dev/null
-  mv "$DMG_STAGE" "$ROOT_DIR/dist/dmg-stage-$$"
-  echo "Created $DMG_PATH"
+  quiet /bin/bash "$ROOT_DIR/scripts/make_dmg.sh" "$APP_DIR" "$DMG_PATH"
 fi
 
-echo "Done: $APP_DIR (tray + lingonberry-core + lingonberry bundled inside Contents/MacOS/)"
+printf "\n  Built %s\n" "$APP_DIR"
+if [[ "$CREATE_DMG" -eq 1 ]]; then printf "  Installer %s\n" "$DMG_PATH"; fi

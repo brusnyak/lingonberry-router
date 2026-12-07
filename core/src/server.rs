@@ -54,7 +54,7 @@ use crate::spec_engine::{
 use crate::storage::SqliteStore;
 use crate::swarm::SwarmCoordinator;
 use crate::types::{
-    DiscoveryData, DispatchEvent, EdgeCondition, GateResultArtifact, GraphEdge, GraphExecutionState,
+    DiscoveryData, DispatchEvent, EdgeCondition, GraphEdge, GraphExecutionState,
     GraphExecutionStatus, GraphNode, GraphNodeKind, GraphNodeResult, GraphSpec,
     HumanCheckpointPrompt, JobRow, KeyCostTier, KeychainSlotMeta, LiveWorker, OvernightSummary,
     OvernightTicket, Overview, RouterState, Run, RunState, SelfConfigPlan, SessionRow,
@@ -812,7 +812,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     };
     receipt.dependencies.parent_run_id = opts.parent_run_id.clone();
     receipt.dependencies.fanout_group = opts.fanout_group.clone();
-    state.store.insert_receipt(&receipt);
+    let _ = state.store.insert_receipt(&receipt);
 
     let mut cooked = receipt.cooked.clone().unwrap_or_else(|| {
         cook_prompt_with_catalog(
@@ -2984,6 +2984,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/keys/:name/rpm", post(post_key_rpm))
         .route("/runs", get(get_runs))
         .route("/api/runs", get(get_runs))
+        .route("/api/adoption", get(get_adoption))
         .route("/runs/:id", get(get_run_by_id))
         .route("/api/runs/:id", get(get_run_by_id))
         .route("/api/runs/:id/log", get(get_run_log))
@@ -3096,8 +3097,72 @@ async fn get_load(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
-async fn get_runs(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.store.list_runs())
+/// Prompts written by tests, evals and smoke checks. They are real runs in the database but must
+/// not read as real work in the menu bar (T-20261205-39: 61 of 546 runs were of this kind).
+pub fn is_synthetic_prompt(prompt: &str) -> bool {
+    let p = prompt.trim();
+    const MARKERS: [&str; 7] = [
+        "Reply with exactly", "Generic public task", "gate-ok", "hello.txt",
+        "Respond with exactly", "simple task", "health check",
+    ];
+    MARKERS.iter().any(|m| p.contains(m)) || p.len() < 12
+}
+
+#[derive(Deserialize, Default)]
+struct RunsQuery {
+    /// `real=1` hides synthetic test runs; the default keeps the full list for existing callers.
+    real: Option<u8>,
+}
+
+async fn get_runs(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<RunsQuery>,
+) -> impl IntoResponse {
+    let mut runs = state.store.list_runs();
+    if q.real == Some(1) {
+        runs.retain(|r| !is_synthetic_prompt(&r.prompt));
+    }
+    Json(runs)
+}
+
+/// Per-client router usage from the MCP bridge call log (`logs/mcp-calls.jsonl`), last N days.
+async fn get_adoption(
+    axum::extract::Query(q): axum::extract::Query<AdoptionQuery>,
+) -> impl IntoResponse {
+    Json(adoption_summary(q.days.unwrap_or(7)))
+}
+
+#[derive(Deserialize, Default)]
+struct AdoptionQuery {
+    days: Option<i64>,
+}
+
+pub fn adoption_summary(days: i64) -> serde_json::Value {
+    use std::collections::BTreeMap;
+    let path = crate::config::lingonberry_home().join("logs").join("mcp-calls.jsonl");
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(days.max(1));
+    let mut by_client: BTreeMap<String, (u64, BTreeMap<String, u64>, String)> = BTreeMap::new();
+    for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let ts = v["ts"].as_str().unwrap_or("");
+        let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(ts) else { continue };
+        if parsed.with_timezone(&chrono::Utc) < cutoff {
+            continue;
+        }
+        let client = v["client"].as_str().filter(|c| !c.is_empty()).unwrap_or("unknown").to_string();
+        let tool = v["tool"].as_str().unwrap_or("").to_string();
+        let e = by_client.entry(client).or_insert((0, BTreeMap::new(), String::new()));
+        e.0 += 1;
+        *e.1.entry(tool).or_insert(0) += 1;
+        if ts > e.2.as_str() {
+            e.2 = ts.to_string();
+        }
+    }
+    let clients: Vec<_> = by_client
+        .into_iter()
+        .map(|(client, (calls, tools, last))| serde_json::json!({"client": client, "calls": calls, "tools": tools, "last_call": last}))
+        .collect();
+    serde_json::json!({ "days": days, "clients": clients })
 }
 
 async fn get_run_by_id(
@@ -6335,6 +6400,15 @@ pub async fn serve(addr: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_prompts_are_hidden_but_real_work_is_not() {
+        assert!(is_synthetic_prompt("Generic public task, no files attached. Reply with exactly: ok"));
+        assert!(is_synthetic_prompt("Create a file named hello.txt containing gate-ok"));
+        assert!(is_synthetic_prompt("hi"));
+        assert!(!is_synthetic_prompt("Review the authentication changes in this repo for security problems"));
+        assert!(!is_synthetic_prompt("Add per-client adoption to the menu bar Sessions view"));
+    }
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
