@@ -1297,4 +1297,24 @@ mod tests {
         assert!(!files.is_empty());
         assert!(files.iter().all(|f| !f.to_string_lossy().contains(".off")), "{files:?}");
     }
+
+    #[test]
+    fn translated_docs_and_backups_are_not_indexed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = ["plugin/skills/a", "plugin/docs/guides/b"];
+        let skip = ["plugin/docs/ja-JP/skills/c", "plugin/docs/es/skills/d", "backups/dedupe-1/e"];
+        for dir in keep.iter().chain(skip.iter()) {
+            fs::create_dir_all(tmp.path().join(dir)).unwrap();
+            fs::write(tmp.path().join(dir).join("SKILL.md"), "# s").unwrap();
+        }
+        let mut files = Vec::new();
+        super::collect_skill_files(tmp.path(), 0, &mut files);
+        let found: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        for dir in keep {
+            assert!(found.iter().any(|f| f.contains(dir)), "missing {dir}: {found:?}");
+        }
+        for dir in skip {
+            assert!(!found.iter().any(|f| f.contains(dir)), "indexed {dir}: {found:?}");
+        }
+    }
 }
