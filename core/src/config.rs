@@ -156,6 +156,10 @@ pub struct Config {
     /// outputs may be private and the prompt goes to an external provider.
     #[serde(default)]
     pub recall_injection: bool,
+    /// Let NVIDIA NIM models choose skills in `brief`. Off by default: the task text and asset
+    /// descriptions leave the machine.
+    #[serde(default)]
+    pub smart_select: bool,
 }
 
 fn default_hygiene_retention_days() -> u64 {
@@ -233,6 +237,7 @@ impl Default for Config {
             rerank_enabled: false,
             rerank_model: default_rerank_model(),
             recall_injection: false,
+            smart_select: false,
         }
     }
 }

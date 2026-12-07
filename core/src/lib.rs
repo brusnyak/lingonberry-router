@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod registry;
 pub mod sandbox;
 pub mod server;
+pub mod smart;
 pub mod spec_engine;
 pub mod storage;
 pub mod stores;

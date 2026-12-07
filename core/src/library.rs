@@ -437,7 +437,16 @@ fn path_has_component(path: &Path, wanted: &str) -> bool {
 }
 
 fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 6 || !root.exists() || is_disabled_asset_path(root) {
+    collect_skill_files_with_policy(root, depth, out, false)
+}
+
+fn collect_skill_files_with_policy(
+    root: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    allow_off_root: bool,
+) {
+    if depth > 6 || !root.exists() || (is_disabled_asset_path(root) && !allow_off_root) {
         return;
     }
     let Ok(entries) = fs::read_dir(root) else {
@@ -463,7 +472,7 @@ fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             if skill_md.is_file() {
                 out.push(skill_md);
             } else {
-                collect_skill_files(&path, depth + 1, out);
+                collect_skill_files_with_policy(&path, depth + 1, out, false);
             }
         } else if path.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -611,35 +620,35 @@ pub fn index_skill_catalog_with_archive(
     store: &SqliteStore,
     cold_archive_root: &Path,
 ) -> Vec<SkillIndexEntry> {
-    let mut roots: Vec<(PathBuf, &str)> = Vec::new();
+    let mut roots: Vec<(PathBuf, &str, bool)> = Vec::new();
     for vault in &cfg.skill_vault_paths {
         let p = expand_tilde(vault);
         if p.exists() {
-            roots.push((p, "cold_vault"));
+            roots.push((p, "cold_vault", false));
         }
     }
     if let Some(cwd) = trusted_cwd {
         for sub in ["skills", "commands", "hooks", "loops", "agents"] {
             let local_dir = cwd.join(".lingonberry").join(sub);
             if local_dir.exists() {
-                roots.push((local_dir, "workspace"));
+                roots.push((local_dir, "workspace", false));
             }
         }
         for sub in ["skills", "commands", "agents"] {
             let local_claude = cwd.join(".claude").join(sub);
             if local_claude.exists() {
-                roots.push((local_claude, "workspace"));
+                roots.push((local_claude, "workspace", false));
             }
         }
         let local_agents_skills = cwd.join(".agents").join("skills");
         if local_agents_skills.exists() {
-            roots.push((local_agents_skills, "workspace"));
+            roots.push((local_agents_skills, "workspace", false));
         }
     }
     for root in &cfg.user_asset_roots {
         let p = expand_tilde(root);
         if p.exists() {
-            roots.push((p, "global"));
+            roots.push((p, "global", true));
         }
     }
     for lib in &disc.library_dirs {
@@ -650,19 +659,19 @@ pub fn index_skill_catalog_with_archive(
             } else {
                 "global"
             };
-            roots.push((p, kind));
+            roots.push((p, kind, false));
         }
     }
     if cold_archive_root.exists() {
-        roots.push((cold_archive_root.to_path_buf(), "cold_archive"));
+        roots.push((cold_archive_root.to_path_buf(), "cold_archive", false));
     }
 
     let mut seen_paths = BTreeSet::new();
     let mut seen_ids = BTreeSet::new();
     let mut entries = Vec::new();
-    for (vault_root, source_kind) in roots {
+    for (vault_root, source_kind, allow_off_root) in roots {
         let mut files = Vec::new();
-        collect_skill_files(&vault_root, 0, &mut files);
+        collect_skill_files_with_policy(&vault_root, 0, &mut files, allow_off_root);
         for file_path in files {
             let canonical_str = file_path.to_string_lossy().into_owned();
             if !seen_paths.insert(canonical_str.clone()) {

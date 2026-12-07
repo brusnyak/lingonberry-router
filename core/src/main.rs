@@ -40,12 +40,12 @@ use lingonberry_core::storage::SqliteStore;
 use lingonberry_core::types::RunState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const HELP_COMMANDS: &str = "Commands by task:
 
  - Choose:     brief, skills, prompts, route
- - Run:        run, fanout, inspect, kill
+ - Run:        run, fanout, inspect, kill, do
  - Wire up:    init, self-config, delegate-gate, mcp, serve, trust
  - Diagnose:   doctor, discover, check, hygiene
  - Improve:    hermes, graph, eval-chop";
@@ -231,6 +231,29 @@ enum Commands {
         #[arg(long = "profile")]
         profiles: Vec<String>,
     },
+    /// Delegate a task to a worker: plan via brief, then run through the normal dispatch path
+    Do {
+        /// Task description to delegate to the worker
+        task: String,
+        /// Enforce read-only / non-mutating intent (no worktree and no default gate)
+        #[arg(long)]
+        read_only: bool,
+        /// Verification gate command/preset (defaults to test when a manifest is present and not read-only)
+        #[arg(long)]
+        gate: Option<String>,
+        /// Worker id to pin (default pi:nim)
+        #[arg(long)]
+        worker: Option<String>,
+        /// Model id for pi or CLI workers
+        #[arg(long)]
+        model: Option<String>,
+        /// Workspace path for scoped git/fnox/skill resolution
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Print the resolved plan as JSON and exit without running anything
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Dispatch multiple prompts in parallel across pooled keys/workers
     Fanout {
         prompts: Vec<String>,
@@ -367,6 +390,154 @@ fn prompt_line(label: &str) -> String {
     let mut buf = String::new();
     let _ = io::stdin().read_line(&mut buf);
     buf.trim().to_string()
+}
+
+fn default_gate(cwd: Option<&Path>, read_only: bool) -> Option<String> {
+    if read_only {
+        return None;
+    }
+    let Some(cwd) = cwd else {
+        return None;
+    };
+    for name in ["Cargo.toml", "core/Cargo.toml", "package.json", "Package.swift"] {
+        if cwd.join(name).is_file() {
+            return Some("test".to_string());
+        }
+    }
+    None
+}
+
+async fn run_subcommand(
+    submit: bool,
+    execution_timeout_s: Option<u64>,
+    prompt: String,
+    worker: Option<String>,
+    caller: Option<String>,
+    worktree: bool,
+    live_api: bool,
+    gate: Option<String>,
+    approve: bool,
+    accept_unverified: bool,
+    read_only: bool,
+    reference_files: Vec<PathBuf>,
+    spec: Option<String>,
+    sandbox: Option<String>,
+    model: Option<String>,
+    cwd: Option<String>,
+    profiles: Vec<String>,
+) -> Result<()> {
+    let cfg = load_config()?;
+    if submit {
+        // The daemon owns the runtime/process. Never spawn locally as a fallback.
+        anyhow::ensure!(reference_files.is_empty(), "--submit does not support --reference-file");
+        let cwd = std::fs::canonicalize(cwd.as_deref().unwrap_or("."))?;
+        let token = std::fs::read_to_string(api_token_path())?;
+        let response = shared_http_client()
+            .post(format!("http://127.0.0.1:{}/api/run", cfg.port))
+            .bearer_auth(token.trim())
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&serde_json::json!({
+                "prompt": prompt, "caller": caller, "worker": worker, "model": model,
+                "worktree": worktree && !read_only, "live_api": live_api, "gate": gate,
+                "approve": approve, "read_only": read_only, "spec_id": spec,
+                "sandbox_tier": sandbox, "cwd": cwd, "fnox_profiles": profiles,
+                "execution_timeout_s": execution_timeout_s, "auto_promote": false,
+            })).send().await?.error_for_status()?;
+        let result: serde_json::Value = response.json().await?;
+        let run: lingonberry_core::types::Run = serde_json::from_value(result["run"].clone())?;
+        anyhow::ensure!(matches!(run.state, RunState::Running | RunState::Leased),
+            "submission rejected: {}", run.error.as_deref().unwrap_or(run.state.as_str()));
+        println!("{}", run.id);
+        return Ok(());
+    }
+    let store = SqliteStore::open_default()?;
+    let cwd_path = cwd.as_deref().map(PathBuf::from);
+    let scope = resolve_env_scope(cwd_path.as_deref(), &profiles, None, &[], &cfg, &store);
+    let disc = if scope.trusted && (cwd_path.is_some() || !profiles.is_empty()) {
+        scan_discovery_with_scope(Some(&scope))
+    } else {
+        scan_discovery()
+    };
+    let wait_s = execution_timeout_s.unwrap_or(cfg.cli_timeout_s).clamp(5, 3600) + 5;
+    let state = AppState::new(cfg, disc, store);
+    let _ = build_router(state.clone());
+    let run = dispatch_run_async(
+        state.clone(),
+        DispatchOptions {
+            execution_timeout_s,
+            prompt,
+            caller,
+            worker_id: worker,
+            model_override: model,
+            phase: "execute".into(),
+            use_worktree: worktree && !read_only,
+            simulate_fault: None,
+            live_api,
+            fanout_group: None,
+            allow_keys: true,
+            allow_paid: approve,
+            gate_cmd: gate,
+            read_only,
+            reference_files,
+            path_globs: None,
+            sandbox_tier: sandbox,
+            spec_id: spec,
+            parent_run_id: None,
+            cwd,
+            fnox_profiles: profiles,
+            ..Default::default()
+        },
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_s);
+    while state
+        .store
+        .get_run(&run.id)
+        .map(|r| r.state == RunState::Running || r.state == RunState::Leased)
+        .unwrap_or(true)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    let final_run = state.store.get_run(&run.id).unwrap_or(run);
+    match final_run.state {
+        RunState::Done => {
+            if let Some(output) = &final_run.output {
+                print!("{output}");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&final_run)?);
+            }
+        }
+        RunState::Unverified => {
+            if let Some(output) = &final_run.output {
+                print!("{output}");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&final_run)?);
+            }
+            eprintln!("[unverified] no verification gate passed");
+            if !accept_unverified {
+                std::process::exit(1);
+            }
+        }
+        RunState::Killed => {
+            eprintln!(
+                "killed: {}",
+                final_run.error.unwrap_or_else(|| "interrupted".to_string())
+            );
+            std::process::exit(130);
+        }
+        RunState::Failed | RunState::Escalated | RunState::Blocked => {
+            eprintln!(
+                "{}",
+                final_run.error.unwrap_or_else(|| "run failed".to_string())
+            );
+            std::process::exit(1);
+        }
+        _ => {
+            eprintln!("run timed out waiting for completion");
+            std::process::exit(1);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -616,117 +787,85 @@ async fn main() -> Result<()> {
             cwd,
             profiles,
         } => {
+            run_subcommand(
+                submit,
+                execution_timeout_s,
+                prompt,
+                worker,
+                caller,
+                worktree,
+                live_api,
+                gate,
+                approve,
+                accept_unverified,
+                read_only,
+                reference_files,
+                spec,
+                sandbox,
+                model,
+                cwd,
+                profiles,
+            )
+            .await?
+        }
+        Commands::Do {
+            task,
+            read_only,
+            gate,
+            worker,
+            model,
+            cwd,
+            dry_run,
+        } => {
             let cfg = load_config()?;
-            if submit {
-                // The daemon owns the runtime/process. Never spawn locally as a fallback.
-                anyhow::ensure!(reference_files.is_empty(), "--submit does not support --reference-file");
-                let cwd = std::fs::canonicalize(cwd.as_deref().unwrap_or("."))?;
-                let token = std::fs::read_to_string(api_token_path())?;
-                let response = shared_http_client()
-                    .post(format!("http://127.0.0.1:{}/api/run", cfg.port))
-                    .bearer_auth(token.trim())
-                    .timeout(std::time::Duration::from_secs(10))
-                    .json(&serde_json::json!({
-                        "prompt": prompt, "caller": caller, "worker": worker, "model": model,
-                        "worktree": worktree && !read_only, "live_api": live_api, "gate": gate,
-                        "approve": approve, "read_only": read_only, "spec_id": spec,
-                        "sandbox_tier": sandbox, "cwd": cwd, "fnox_profiles": profiles,
-                        "execution_timeout_s": execution_timeout_s, "auto_promote": false,
-                    })).send().await?.error_for_status()?;
-                let result: serde_json::Value = response.json().await?;
-                let run: lingonberry_core::types::Run = serde_json::from_value(result["run"].clone())?;
-                anyhow::ensure!(matches!(run.state, RunState::Running | RunState::Leased),
-                    "submission rejected: {}", run.error.as_deref().unwrap_or(run.state.as_str()));
-                println!("{}", run.id);
+            let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
+            let cwd_path = cwd.as_deref().map(PathBuf::from);
+
+            let worker = worker.unwrap_or_else(|| "pi:nim".to_string());
+            let worktree = !read_only;
+            let gate = gate.or_else(|| default_gate(cwd_path.as_deref(), read_only));
+
+            let resp = build_brief_response(&task, false, &cfg, &store).await;
+            let mut prompt = task;
+            if let Some(hit) = resp.hits.first() {
+                if let Ok(contents) = std::fs::read_to_string(&hit.path) {
+                    let playbook: String = contents.chars().take(4000).collect();
+                    prompt = format!("{prompt}\n\nFollow this playbook:\n{playbook}");
+                }
+            }
+
+            if dry_run {
+                let payload = serde_json::json!({
+                    "worker": worker,
+                    "model": model,
+                    "worktree": worktree,
+                    "gate": gate,
+                    "prompt": prompt,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
                 return Ok(());
             }
-            let store = SqliteStore::open_default()?;
-            let cwd_path = cwd.as_deref().map(PathBuf::from);
-            let scope = resolve_env_scope(cwd_path.as_deref(), &profiles, None, &[], &cfg, &store);
-            let disc = if scope.trusted && (cwd_path.is_some() || !profiles.is_empty()) {
-                scan_discovery_with_scope(Some(&scope))
-            } else {
-                scan_discovery()
-            };
-            let wait_s = execution_timeout_s.unwrap_or(cfg.cli_timeout_s).clamp(5, 3600) + 5;
-            let state = AppState::new(cfg, disc, store);
-            let _ = build_router(state.clone());
-            let run = dispatch_run_async(
-                state.clone(),
-                DispatchOptions {
-                    execution_timeout_s,
-                    prompt,
-                    caller,
-                    worker_id: worker,
-                    model_override: model,
-                    phase: "execute".into(),
-                    use_worktree: worktree && !read_only,
-                    simulate_fault: None,
-                    live_api,
-                    fanout_group: None,
-                    allow_keys: true,
-                    allow_paid: approve,
-                    gate_cmd: gate,
-                    read_only,
-                    reference_files,
-                    path_globs: None,
-                    sandbox_tier: sandbox,
-                    spec_id: spec,
-                    parent_run_id: None,
-                    cwd,
-                    fnox_profiles: profiles,
-                    ..Default::default()
-                },
-            );
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_s);
-            while state
-                .store
-                .get_run(&run.id)
-                .map(|r| r.state == RunState::Running || r.state == RunState::Leased)
-                .unwrap_or(true)
-                && std::time::Instant::now() < deadline
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            }
-            let final_run = state.store.get_run(&run.id).unwrap_or(run);
-            match final_run.state {
-                RunState::Done => {
-                    if let Some(output) = &final_run.output {
-                        print!("{output}");
-                    } else {
-                        println!("{}", serde_json::to_string_pretty(&final_run)?);
-                    }
-                }
-                RunState::Unverified => {
-                    if let Some(output) = &final_run.output {
-                        print!("{output}");
-                    } else {
-                        println!("{}", serde_json::to_string_pretty(&final_run)?);
-                    }
-                    eprintln!("[unverified] no verification gate passed");
-                    if !accept_unverified {
-                        std::process::exit(1);
-                    }
-                }
-                RunState::Killed => {
-                    eprintln!(
-                        "killed: {}",
-                        final_run.error.unwrap_or_else(|| "interrupted".to_string())
-                    );
-                    std::process::exit(130);
-                }
-                RunState::Failed | RunState::Escalated | RunState::Blocked => {
-                    eprintln!(
-                        "{}",
-                        final_run.error.unwrap_or_else(|| "run failed".to_string())
-                    );
-                    std::process::exit(1);
-                }
-                _ => {
-                    eprintln!("run timed out waiting for completion");
-                    std::process::exit(1);
-                }
-            }
+
+            run_subcommand(
+                false,
+                None,
+                prompt,
+                Some(worker),
+                None,
+                worktree,
+                false,
+                gate,
+                false,
+                false,
+                read_only,
+                vec![],
+                None,
+                None,
+                model,
+                cwd,
+                vec![],
+            )
+            .await?
         }
         Commands::Fanout {
             worker,
@@ -976,10 +1115,18 @@ async fn main() -> Result<()> {
                         .map(PathBuf::from)
                         .filter(|p| check_workspace_trust(p, &store).trusted);
                     let entries = index_skill_catalog(&cfg, &disc, cwd_path.as_deref(), &store);
+                    let vectors = match cfg.smart_select.then(lingonberry_core::smart::Nim::from_env).flatten() {
+                        Some(nim) => {
+                            let (added, failed) = lingonberry_core::smart::index_vectors(&nim, &store).await;
+                            serde_json::json!({"added": added, "failed": failed})
+                        }
+                        None => serde_json::Value::Null,
+                    };
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "ok": true,
+                            "vectors": vectors,
                             "indexed": entries.len(),
                             "entries": entries,
                         }))?

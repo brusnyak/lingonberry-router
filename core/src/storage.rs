@@ -648,6 +648,10 @@ impl SqliteStore {
                 trigger_signature TEXT NOT NULL,
                 payload_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS asset_vectors (
+                key TEXT PRIMARY KEY,
+                vec BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS skill_telemetry (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts REAL NOT NULL,
@@ -1893,6 +1897,29 @@ impl SqliteStore {
         )
         .map(|n| n > 0)
         .unwrap_or(false)
+    }
+
+    pub fn asset_vectors(&self) -> std::collections::HashMap<String, Vec<f32>> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT key, vec FROM asset_vectors") else {
+            return Default::default();
+        };
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)));
+        let Ok(rows) = rows else {
+            return Default::default();
+        };
+        rows.flatten()
+            .map(|(k, b)| (k, b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()))
+            .collect()
+    }
+
+    pub fn put_asset_vector(&self, key: &str, vector: &[f32]) -> Result<()> {
+        let blob: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("INSERT OR REPLACE INTO asset_vectors (key, vec) VALUES (?1, ?2)", params![key, blob])?;
+        Ok(())
     }
 
     pub fn replace_skills_catalog(&self, entries: &[SkillIndexEntry]) -> Result<()> {

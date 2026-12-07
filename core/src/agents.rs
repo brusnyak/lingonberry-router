@@ -672,7 +672,7 @@ pub fn validate_explicit_worker_policy_with_mode(
         return Err(ReceiptExclusion {
             candidate_id: worker.id.clone(),
             code: "DESTRUCTIVE_NEEDS_APPROVAL".into(),
-            evidence: "destructive prompt requires owner approval (--approve)".into(),
+            evidence: "destructive prompt requires owner approval (--approve) next: do not rephrase to evade this guard; if the work only reads, rerun with --read-only; otherwise report the exact command to the owner and ask, or propose a rule change; continue independent work meanwhile.".into(),
         });
     }
     if destructive && !worker.write_access {
@@ -2156,13 +2156,26 @@ pub async fn build_brief_response_with_options(
     let disc = crate::discovery::scan_discovery();
     crate::library::refresh_skill_catalog_if_stale(cfg, &disc, trusted_cwd, store);
 
-    let candidate_limit = if force_rerank { 8 } else { 3 };
-    let mut matched = store.search_skills_brief(task, candidate_limit);
     let mut reranked = false;
-    if let Some(reordered) = nim_rerank_candidates(task, &matched, cfg, force_rerank).await {
-        matched = reordered;
-        reranked = true;
-    }
+    let smart = match cfg.smart_select.then(crate::smart::Nim::from_env).flatten() {
+        Some(nim) => crate::smart::select(&nim, task, store).await,
+        None => None,
+    };
+    let mut matched = match smart {
+        Some(picked) => {
+            reranked = true;
+            picked
+        }
+        None => {
+            let candidate_limit = if force_rerank { 8 } else { 3 };
+            let mut lexical = store.search_skills_brief(task, candidate_limit);
+            if let Some(reordered) = nim_rerank_candidates(task, &lexical, cfg, force_rerank).await {
+                lexical = reordered;
+                reranked = true;
+            }
+            lexical
+        }
+    };
     matched.truncate(3);
 
     let hits: Vec<BriefHit> = matched
