@@ -6787,6 +6787,11 @@ mod tests {
         reconcile_orphaned_runs(&st.store).await;
         let state_of = |id: &str| st.store.get_run(id).unwrap().state;
         let (orph, kept) = (state_of("orph"), state_of("kept"));
+        // A killed process stays visible until init reaps it.
+        for _ in 0..100 {
+            if !is_os_pid_alive(orphan) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         let orphan_alive = is_os_pid_alive(orphan);
         let _ = supervised.kill();
         let _ = supervised.wait();
