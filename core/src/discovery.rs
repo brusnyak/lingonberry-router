@@ -547,6 +547,7 @@ pub fn scan_discovery_with_scope(scope: Option<&crate::types::EnvScope>) -> Disc
     let mut library_dirs: Vec<String> = [
         home.join(".claude").join("skills"),
         home.join(".agent-skills"),
+        home.join(".agents").join("skills"),
         home.join(".codex").join("skills"),
         home.join(".config").join("opencode").join("skills"),
     ]

@@ -7,9 +7,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("LB_BIN") or os.path.join(ROOT, "core/target/debug/lingonberry-core")
 cases = json.load(open(os.path.join(ROOT, "evals/real_cases.json")))
 pos = neg = h1 = h3 = fp = hp = hh = 0; miss = []; t0 = time.time(); worst = 0
+eval_env = {**os.environ, "LINGONBERRY_NO_TELEMETRY": "1"}
 for c in cases:
     t = time.time()
-    o = subprocess.run([BIN, "brief", c["q"]], capture_output=True, text=True, timeout=60).stdout
+    o = subprocess.run([BIN, "brief", c["q"]], capture_output=True, text=True, timeout=60, env=eval_env).stdout
     worst = max(worst, time.time() - t)
     try: hits = [h["name"] for h in json.loads(o).get("hits", [])]
     except Exception: hits = []

@@ -290,6 +290,12 @@ impl AppState {
 
     pub fn build_status_heartbeat(&self) -> StatusHeartbeat {
         let now = now_sec();
+        let cutoff_24h = now - 86_400.0;
+        let parse_epoch = |iso: &str| -> f64 {
+            DateTime::parse_from_rfc3339(iso)
+                .map(|dt| dt.timestamp_millis() as f64 / 1000.0)
+                .unwrap_or(now)
+        };
         let runs = self.store.list_runs_summary(100);
         let running = runs
             .iter()
@@ -297,15 +303,21 @@ impl AppState {
             .count();
         let completed_24h = runs
             .iter()
-            .filter(|r| matches!(r.state, RunState::Done | RunState::Unverified))
+            .filter(|r| {
+                !is_synthetic_prompt(&r.prompt)
+                    && parse_epoch(&r.created_at) >= cutoff_24h
+                    && matches!(r.state, RunState::Done | RunState::Unverified)
+            })
             .count();
         let failed_24h = runs
             .iter()
             .filter(|r| {
-                matches!(
-                    r.state,
-                    RunState::Failed | RunState::Escalated | RunState::Blocked | RunState::Killed
-                )
+                !is_synthetic_prompt(&r.prompt)
+                    && parse_epoch(&r.created_at) >= cutoff_24h
+                    && matches!(
+                        r.state,
+                        RunState::Failed | RunState::Escalated | RunState::Blocked | RunState::Killed
+                    )
             })
             .count();
         let waiting_checkpoints = self
@@ -403,21 +415,31 @@ impl AppState {
             })
             .collect();
 
+        let cutoff_24h = now - 86_400.0;
         let completed_24h = runs
             .iter()
-            .filter(|r| matches!(r.state, RunState::Done | RunState::Unverified))
+            .filter(|r| {
+                !is_synthetic_prompt(&r.prompt)
+                    && parse_epoch(&r.created_at) >= cutoff_24h
+                    && matches!(r.state, RunState::Done | RunState::Unverified)
+            })
             .count();
         let failed_24h = runs
             .iter()
             .filter(|r| {
-                matches!(
-                    r.state,
-                    RunState::Failed | RunState::Escalated | RunState::Blocked | RunState::Killed
-                )
+                !is_synthetic_prompt(&r.prompt)
+                    && parse_epoch(&r.created_at) >= cutoff_24h
+                    && matches!(
+                        r.state,
+                        RunState::Failed | RunState::Escalated | RunState::Blocked | RunState::Killed
+                    )
             })
             .count();
         let finished: Vec<f64> = runs
             .iter()
+            .filter(|r| {
+                !is_synthetic_prompt(&r.prompt) && parse_epoch(&r.created_at) >= cutoff_24h
+            })
             .filter_map(|r| r.elapsed_ms.map(|m| m as f64 / 1000.0))
             .collect();
         let avg_duration_s = if finished.is_empty() {
@@ -533,6 +555,7 @@ impl AppState {
             trusted_workspaces,
             indexed_skills_count,
             prompt_templates_count,
+            selection_summary: Some(self.store.selection_summary(prompt_templates_count)),
             hermes,
         }
     }
@@ -610,21 +633,31 @@ impl AppState {
             })
             .collect();
 
+        let cutoff_24h = now - 86_400.0;
         let completed_24h = runs
             .iter()
-            .filter(|r| matches!(r.state, RunState::Done | RunState::Unverified))
+            .filter(|r| {
+                !is_synthetic_prompt(&r.prompt)
+                    && parse_epoch(&r.created_at) >= cutoff_24h
+                    && matches!(r.state, RunState::Done | RunState::Unverified)
+            })
             .count();
         let failed_24h = runs
             .iter()
             .filter(|r| {
-                matches!(
-                    r.state,
-                    RunState::Failed | RunState::Escalated | RunState::Blocked | RunState::Killed
-                )
+                !is_synthetic_prompt(&r.prompt)
+                    && parse_epoch(&r.created_at) >= cutoff_24h
+                    && matches!(
+                        r.state,
+                        RunState::Failed | RunState::Escalated | RunState::Blocked | RunState::Killed
+                    )
             })
             .count();
         let finished: Vec<f64> = runs
             .iter()
+            .filter(|r| {
+                !is_synthetic_prompt(&r.prompt) && parse_epoch(&r.created_at) >= cutoff_24h
+            })
             .filter_map(|r| r.elapsed_ms.map(|m| m as f64 / 1000.0))
             .collect();
         let avg_duration_s = if finished.is_empty() {
@@ -732,6 +765,7 @@ impl AppState {
             trusted_workspaces: Vec::new(),
             indexed_skills_count: 0,
             prompt_templates_count: 0,
+            selection_summary: None,
             hermes: None,
         }
     }
@@ -7590,5 +7624,67 @@ mod tests {
         assert_eq!(json["ok"], false);
         assert_eq!(json["all_workers_can_answer"], false);
         assert_eq!(json["worker_health"][0]["success_rate_24h"], 1.0);
+    }
+
+    #[test]
+    fn snapshot_overview_filters_synthetic_and_old_runs_and_includes_selection_summary() {
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys: std::collections::BTreeMap::new(),
+            providers: std::collections::BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        let st = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+        let now = chrono::Utc::now();
+        let old = (now - chrono::Duration::hours(48)).to_rfc3339();
+        let recent = now.to_rfc3339();
+
+        for (id, prompt, state, created_at) in [
+            ("s1", "Create a file named hello.txt containing gate-ok", "done", recent.clone()),
+            ("s2", "hi", "failed", recent.clone()),
+            ("s3", "Generic public task, no files attached. Reply with exactly: ok", "done", recent.clone()),
+            ("r-old", "Investigate database lock timeout in background indexer", "done", old),
+            ("r1", "Review the authentication changes in this repo for security problems", "done", recent.clone()),
+            ("r2", "Trace flaky sqlite concurrency failure across test workers", "failed", recent),
+        ] {
+            let run: Run = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "worker": "pi:nim",
+                "prompt": prompt,
+                "state": state,
+                "elapsed_ms": 2000,
+                "created_at": created_at,
+                "steps": []
+            }))
+            .unwrap();
+            st.store.insert_run(&run).unwrap();
+        }
+        st.store
+            .record_skill_telemetry("suggested", Some("systematic-debugging"), Some("s-dbg"), "trace flaky failure")
+            .unwrap();
+        st.store
+            .record_skill_telemetry("read", Some("systematic-debugging"), Some("s-dbg"), "lb_skill:read")
+            .unwrap();
+
+        let snap = st.build_snapshot();
+        assert_eq!(snap.overview.completed_24h, 1);
+        assert_eq!(snap.overview.failed_24h, 1);
+        let sel = snap.selection_summary.expect("full snapshot should include selection_summary");
+        assert_eq!(sel.suggested_total, 1);
+        assert_eq!(sel.read_total, 1);
+
+        let compact = st.build_compact_snapshot();
+        assert_eq!(compact.overview.completed_24h, 1);
+        assert_eq!(compact.overview.failed_24h, 1);
+        assert!(compact.selection_summary.is_none(), "compact snapshot should omit selection_summary");
+
+        let hb = st.build_status_heartbeat();
+        assert_eq!(hb.completed_24h, 1);
+        assert_eq!(hb.failed_24h, 1);
     }
 }

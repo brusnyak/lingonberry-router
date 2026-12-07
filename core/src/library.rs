@@ -391,7 +391,7 @@ fn default_aliases_for_name(name: &str) -> &'static [&'static str] {
 
 fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     // A directory named *.off is how a client user disables assets.
-    if depth > 4 || !root.exists() || root.extension().is_some_and(|e| e == "off") {
+    if depth > 6 || !root.exists() || root.extension().is_some_and(|e| e == "off") {
         return;
     }
     let Ok(entries) = fs::read_dir(root) else {
@@ -582,6 +582,10 @@ pub fn index_skill_catalog_with_archive(
                 roots.push((local_claude, "workspace"));
             }
         }
+        let local_agents_skills = cwd.join(".agents").join("skills");
+        if local_agents_skills.exists() {
+            roots.push((local_agents_skills, "workspace"));
+        }
     }
     for root in &cfg.user_asset_roots {
         let p = expand_tilde(root);
@@ -708,7 +712,7 @@ pub fn index_skill_catalog_with_archive(
 }
 
 fn max_dir_mtime_secs(root: &Path, depth: usize) -> f64 {
-    if depth > 3 || !root.exists() {
+    if depth > 5 || !root.exists() {
         return 0.0;
     }
     let mut best = fs::metadata(root)
@@ -757,6 +761,7 @@ pub fn refresh_skill_catalog_if_stale(
     if let Some(cwd) = trusted_cwd {
         roots.push(cwd.join(".lingonberry"));
         roots.push(cwd.join(".claude"));
+        roots.push(cwd.join(".agents").join("skills"));
     }
     roots.push(archive_skills_root());
 

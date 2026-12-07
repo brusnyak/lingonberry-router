@@ -1,10 +1,9 @@
 use crate::config::lingonberry_home;
 use crate::cron::{scan_live_cron_processes, scan_os_cron_jobs};
 use crate::types::{
-    DispatchEvent, GraphExecutionState, GraphSpec, JobRow, LiveCronProcess, OvernightTicket,
-    GateResultArtifact,
-    Receipt, RoutingPrior, Run, RunState, SessionStep, SkillIndexEntry,
-    SkillPatchProposal, TrustedWorkspace,
+    DispatchEvent, GateResultArtifact, GraphExecutionState, GraphSpec, JobRow, LiveCronProcess,
+    OvernightTicket, Receipt, RoutingPrior, Run, RunState, SelectionEventRow, SelectionSummary,
+    SessionStep, SkillIndexEntry, SkillPatchProposal, TrustedWorkspace,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::BTreeMap;
@@ -293,6 +292,150 @@ fn extract_slash_command_slug(query: &str) -> Option<String> {
     } else {
         Some(slug)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EcosystemTag {
+    Rust,
+    TypeScriptJs,
+    React,
+    NextJs,
+    Angular,
+    Vue,
+    Svelte,
+    Python,
+    Django,
+    FastApi,
+    Flask,
+    Go,
+    Swift,
+    KotlinAndroid,
+    Flutter,
+    RubyRails,
+    PhpLaravel,
+    JavaSpring,
+    CSharpDotNet,
+    ElixirPhoenix,
+    Sql,
+    Postgres,
+    Sqlite,
+    DockerK8s,
+    Terraform,
+}
+
+fn ecosystem_from_token(tok: &str, allow_short_ambiguous: bool) -> Option<EcosystemTag> {
+    match tok {
+        "rust" | "cargo" | "crate" | "crates" | "axum" | "tokio" | "actix" | "serde" | "clippy"
+        | "rustc" => Some(EcosystemTag::Rust),
+        "typescript" | "javascript" | "nodejs" | "npm" | "pnpm" | "bun" | "deno" | "vitest"
+        | "jest" | "eslint" => Some(EcosystemTag::TypeScriptJs),
+        "node" | "ts" | "js" if allow_short_ambiguous => Some(EcosystemTag::TypeScriptJs),
+        "react" | "jsx" | "tsx" | "redux" | "zustand" => Some(EcosystemTag::React),
+        "nextjs" | "rsc" => Some(EcosystemTag::NextJs),
+        "next" if allow_short_ambiguous => Some(EcosystemTag::NextJs),
+        "angular" | "ngrx" | "rxjs" | "ngmodule" => Some(EcosystemTag::Angular),
+        "vue" | "vuejs" | "nuxt" | "pinia" => Some(EcosystemTag::Vue),
+        "svelte" | "sveltekit" => Some(EcosystemTag::Svelte),
+        "python" | "pytest" | "uv" | "ruff" | "mypy" | "pydantic" | "poetry" | "venv" => {
+            Some(EcosystemTag::Python)
+        }
+        "pip" if allow_short_ambiguous => Some(EcosystemTag::Python),
+        "django" | "drf" | "celery" => Some(EcosystemTag::Django),
+        "fastapi" | "starlette" | "uvicorn" => Some(EcosystemTag::FastApi),
+        "flask" | "werkzeug" | "jinja" => Some(EcosystemTag::Flask),
+        "golang" | "goroutine" | "goroutines" | "cobra" => Some(EcosystemTag::Go),
+        "go" if allow_short_ambiguous => Some(EcosystemTag::Go),
+        "swift" | "swiftui" | "xcode" | "macos" | "ios" | "uikit" | "appkit" | "xctest"
+        | "swiftpm" => Some(EcosystemTag::Swift),
+        "kotlin" | "android" | "jetpack" | "gradle" => Some(EcosystemTag::KotlinAndroid),
+        "flutter" | "dart" | "pubspec" => Some(EcosystemTag::Flutter),
+        "ruby" | "rails" | "rspec" | "bundler" | "activerecord" => Some(EcosystemTag::RubyRails),
+        "php" | "laravel" | "composer" | "artisan" | "symfony" => Some(EcosystemTag::PhpLaravel),
+        "java" | "spring" | "springboot" | "maven" | "hibernate" => Some(EcosystemTag::JavaSpring),
+        "csharp" | "dotnet" | "aspnet" | "blazor" | "nuget" | "efcore" => {
+            Some(EcosystemTag::CSharpDotNet)
+        }
+        "elixir" | "phoenix" | "ecto" | "otp" => Some(EcosystemTag::ElixirPhoenix),
+        "postgres" | "postgresql" | "psql" | "pgvector" => Some(EcosystemTag::Postgres),
+        "sqlite" | "sqlite3" | "rusqlite" | "fts5" => Some(EcosystemTag::Sqlite),
+        "sql" | "mysql" | "mariadb" | "duckdb" => Some(EcosystemTag::Sql),
+        "docker" | "dockerfile" | "kubernetes" | "k8s" | "helm" | "kubectl" => {
+            Some(EcosystemTag::DockerK8s)
+        }
+        "terraform" | "opentofu" | "hcl" | "tfstate" => Some(EcosystemTag::Terraform),
+        _ => None,
+    }
+}
+
+fn expand_implied_ecosystems(set: &mut std::collections::BTreeSet<EcosystemTag>) {
+    if set.contains(&EcosystemTag::Postgres) || set.contains(&EcosystemTag::Sqlite) {
+        set.insert(EcosystemTag::Sql);
+    }
+    if set.contains(&EcosystemTag::NextJs) {
+        set.insert(EcosystemTag::React);
+        set.insert(EcosystemTag::TypeScriptJs);
+    }
+    if set.contains(&EcosystemTag::React)
+        || set.contains(&EcosystemTag::Angular)
+        || set.contains(&EcosystemTag::Vue)
+        || set.contains(&EcosystemTag::Svelte)
+    {
+        set.insert(EcosystemTag::TypeScriptJs);
+    }
+    if set.contains(&EcosystemTag::Django)
+        || set.contains(&EcosystemTag::FastApi)
+        || set.contains(&EcosystemTag::Flask)
+    {
+        set.insert(EcosystemTag::Python);
+    }
+}
+
+fn ecosystem_groups_for_name(name: &str) -> std::collections::BTreeSet<EcosystemTag> {
+    let mut set = std::collections::BTreeSet::new();
+    for tok in tokenize_alnum(name) {
+        if let Some(eco) = ecosystem_from_token(&tok, true) {
+            set.insert(eco);
+        }
+    }
+    set
+}
+
+fn ecosystem_groups_for_query(
+    raw_padded: &str,
+    terms: &[String],
+) -> std::collections::BTreeSet<EcosystemTag> {
+    let mut set = std::collections::BTreeSet::new();
+    let raw_tokens = tokenize_alnum(raw_padded);
+    for tok in terms.iter().chain(raw_tokens.iter()) {
+        if let Some(eco) = ecosystem_from_token(tok, false) {
+            set.insert(eco);
+        }
+    }
+    for (phrase, eco) in [
+        ("app router", EcosystemTag::NextJs),
+        ("next js", EcosystemTag::NextJs),
+        ("node js", EcosystemTag::TypeScriptJs),
+        ("go mod", EcosystemTag::Go),
+        ("spring boot", EcosystemTag::JavaSpring),
+        ("ruby on rails", EcosystemTag::RubyRails),
+        ("c sharp", EcosystemTag::CSharpDotNet),
+    ] {
+        if raw_padded.contains(&format!(" {phrase} ")) {
+            set.insert(eco);
+        }
+    }
+    expand_implied_ecosystems(&mut set);
+    set
+}
+
+fn ecosystems_compatible(
+    query_ecos: &std::collections::BTreeSet<EcosystemTag>,
+    skill_ecos: &std::collections::BTreeSet<EcosystemTag>,
+) -> bool {
+    if skill_ecos.is_empty() {
+        return true;
+    }
+    skill_ecos.iter().any(|e| query_ecos.contains(e))
 }
 
 pub(crate) fn shape_query_terms(query: &str) -> (String, Vec<String>) {
@@ -1956,6 +2099,49 @@ impl SqliteStore {
         (suggested, read)
     }
 
+    pub fn selection_summary(&self, prompts_count: usize) -> SelectionSummary {
+        let mut summary = SelectionSummary {
+            prompts: prompts_count,
+            ..Default::default()
+        };
+        let (suggested_total, read_total) = self.skill_telemetry_counts();
+        summary.suggested_total = suggested_total;
+        summary.read_total = read_total;
+
+        for entry in self.list_skills_catalog() {
+            if entry.source_kind == "cold_archive" {
+                continue;
+            }
+            match entry.kind.as_str() {
+                "command" => summary.commands += 1,
+                "hook" => summary.hooks += 1,
+                "loop" => summary.loops += 1,
+                "agent" => summary.agents += 1,
+                _ => summary.skills += 1,
+            }
+        }
+
+        let conn = self.conn.lock().unwrap();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT ts, event_kind, skill_name, skill_id, query_text FROM skill_telemetry ORDER BY ts DESC LIMIT 12",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(SelectionEventRow {
+                    ts: r.get(0)?,
+                    event_kind: r.get(1)?,
+                    skill_name: r.get(2)?,
+                    skill_id: r.get(3)?,
+                    query_preview: r
+                        .get::<_, Option<String>>(4)?
+                        .map(|q| truncate_chars(q.trim(), 80)),
+                })
+            }) {
+                summary.recent_events = rows.flatten().collect();
+            }
+        }
+        summary
+    }
+
     pub fn search_skills_fts(&self, query: &str, limit: usize) -> Vec<SkillIndexEntry> {
         self.search_skills_scored(query, limit, false, true)
             .into_iter()
@@ -2055,6 +2241,7 @@ impl SqliteStore {
 
         let slash_cmd_slug = extract_slash_command_slug(query);
         let query_concepts = extract_phrase_concepts(&raw_padded);
+        let query_ecosystems = ecosystem_groups_for_query(&raw_padded, &terms);
         let (usage_by_id, usage_by_name) = self.skill_usage_rollup();
 
         let wants_hook = raw_padded.contains(" hook ")
@@ -2302,6 +2489,21 @@ impl SqliteStore {
                 if neg_penalty > 0.0 {
                     score -= neg_penalty;
                     why_parts.push("anti-trigger".into());
+                }
+            }
+
+            // Stack / ecosystem compatibility guard: never let unrelated framework specialists
+            // hijack explicit stack queries (e.g. angular-architect on a Rust/axum query) or
+            // beat generic cross-cutting skills when no framework was asked for.
+            if !explicit_named {
+                let skill_ecos = ecosystem_groups_for_name(&entry.name);
+                if !skill_ecos.is_empty() && !ecosystems_compatible(&query_ecosystems, &skill_ecos) {
+                    if !query_ecosystems.is_empty() {
+                        score -= 3.5;
+                        why_parts.push("stack-mismatch".into());
+                    } else {
+                        score -= 1.4;
+                    }
                 }
             }
 
@@ -3256,6 +3458,77 @@ mod tests {
         assert!(!super::shape_query_terms("fix flaky sqlite concurrency test").1.is_empty());
         assert!(!super::shape_query_terms("find why the sqlite test is flaky").1.is_empty());
         assert!(!super::shape_query_terms("/discuss sqlite locking").1.is_empty());
+    }
+
+    #[test]
+    fn brief_filters_cross_stack_framework_skills_on_rust_query() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mk = |name: &str, desc: &str, tags: &[&str]| SkillIndexEntry {
+            id: format!("{name}:test"),
+            kind: "skill".into(),
+            name: name.into(),
+            aliases: vec![],
+            description: desc.into(),
+            tags: tags.iter().map(|s| (*s).to_string()).collect(),
+            negative_triggers: vec![],
+            use_case: None,
+            vault_path: "v".into(),
+            skill_path: format!("skills/{name}/SKILL.md"),
+            est_tokens: 100,
+            sha256: "deadbeef".into(),
+            source_kind: "cold_vault".into(),
+            invocation: None,
+            gate: None,
+            score: 1.0,
+        };
+        store
+            .replace_skills_catalog(&[
+                mk(
+                    "rust-engineer",
+                    "Write idiomatic Rust modules, axum routes, and verify cargo build and tests.",
+                    &["rust", "axum", "cargo"],
+                ),
+                mk(
+                    "angular-architect",
+                    "Refactor Angular routes, NgModules, server builds, and verify tests pass.",
+                    &["angular", "routes", "modules", "server"],
+                ),
+                mk(
+                    "nextjs-developer",
+                    "Build Next.js app router routes, server components, and verify build and tests pass.",
+                    &["nextjs", "routes", "server", "build"],
+                ),
+                mk(
+                    "verification-before-completion",
+                    "Verify build and tests pass before claiming completion.",
+                    &["verify", "build", "tests"],
+                ),
+            ])
+            .unwrap();
+
+        let hits = store.search_skills_brief(
+            "remove dead Rust modules and routes from an axum server, verify build and tests pass",
+            3,
+        );
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].0.name, "rust-engineer");
+        assert!(
+            hits.iter()
+                .all(|(e, _)| e.name != "angular-architect" && e.name != "nextjs-developer"),
+            "cross-stack specialists leaked into Rust brief: {:?}",
+            hits.iter().map(|(e, _)| &e.name).collect::<Vec<_>>()
+        );
+
+        // Unrequested framework specialists also do not hijack generic route/module reviews.
+        let generic_hits = store.search_skills_brief("verify build and tests pass after cleanup", 3);
+        assert!(
+            generic_hits
+                .first()
+                .map(|(e, _)| e.name == "verification-before-completion")
+                .unwrap_or(false),
+            "expected generic verification skill first, got {:?}",
+            generic_hits.iter().map(|(e, _)| &e.name).collect::<Vec<_>>()
+        );
     }
 
 }

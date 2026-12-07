@@ -276,12 +276,16 @@ pub fn preference_score(w: &DiscoveredWorker) -> f64 {
 fn scan_local_skills(library_dirs: &[String]) -> Vec<DiscoveredSkill> {
     let mut skills = Vec::new();
     for dir in library_dirs {
-        let Ok(entries) = fs::read_dir(dir) else {
+        let dir_path = Path::new(dir);
+        if crate::library::is_disabled_asset_path(dir_path) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir_path) else {
             continue;
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            if !p.is_dir() {
+            if !p.is_dir() || crate::library::is_disabled_asset_path(&p) {
                 continue;
             }
             let skill_file = p.join("SKILL.md");
@@ -1409,7 +1413,7 @@ pub fn build_self_config_plan(
     .unwrap_or_default();
 
     let codex_toml_block = format!(
-        "# lingonberry:start\n[mcp_servers.lingonberry_router]\ncommand = \"{exe_bin}\"\nargs = [\"mcp\"]\n# lingonberry:end"
+        "# lingonberry:start\n[mcp_servers.lingonberry_router]\ncommand = \"{exe_bin}\"\nargs = [\"mcp\"]\nstartup_timeout_sec = 10\ndefault_tools_approval_mode = \"approve\"\n# lingonberry:end"
     );
 
     let claude_hook_snippet = serde_json::to_string_pretty(&serde_json::json!({
@@ -2137,6 +2141,18 @@ pub async fn build_brief_response_with_cwd(
     store: &SqliteStore,
     trusted_cwd: Option<&Path>,
 ) -> BriefResponse {
+    let record_telemetry = std::env::var("LINGONBERRY_NO_TELEMETRY").as_deref() != Ok("1");
+    build_brief_response_with_options(task, force_rerank, cfg, store, trusted_cwd, record_telemetry).await
+}
+
+pub async fn build_brief_response_with_options(
+    task: &str,
+    force_rerank: bool,
+    cfg: &Config,
+    store: &SqliteStore,
+    trusted_cwd: Option<&Path>,
+    record_telemetry: bool,
+) -> BriefResponse {
     let disc = crate::discovery::scan_discovery();
     crate::library::refresh_skill_catalog_if_stale(cfg, &disc, trusted_cwd, store);
 
@@ -2168,8 +2184,10 @@ pub async fn build_brief_response_with_cwd(
         })
         .collect();
 
-    if let Some(top) = hits.first() {
-        let _ = store.log_skill_event("suggested", Some(&take_chars(task, 160)), Some(&top.id), Some(&top.name));
+    if record_telemetry {
+        if let Some(top) = hits.first() {
+            let _ = store.log_skill_event("suggested", Some(&take_chars(task, 160)), Some(&top.id), Some(&top.name));
+        }
     }
 
     let past_failures: Vec<BriefFailureHint> = store
@@ -2277,11 +2295,10 @@ pub fn format_brief_hook_text(resp: &BriefResponse) -> Option<String> {
             format!(" [{}]", meta.join("; "))
         };
         lines.push(format!(
-            "- {}: {} — {} ({}){}",
+            "- {}: {} — {}{}",
             hit.kind,
             hit.name,
-            take_chars(&hit.one_line, 88),
-            hit.path,
+            take_chars(&hit.one_line, 96),
             meta_part
         ));
     }
@@ -2294,31 +2311,22 @@ pub fn format_brief_hook_text(resp: &BriefResponse) -> Option<String> {
         ));
     }
     if let Some(top) = resp.hits.first() {
+        let load_cmd = format!(
+            "lb_skill(action=\"read\", skill=\"{}\") or `lingonberry-core skills read {} --max-bytes 12000`",
+            top.name, top.name
+        );
         if top.kind == "command" {
             if let Some(ref inv) = top.invocation {
                 if inv.trim().starts_with('/') {
-                    lines.push(format!(
-                        "Invoke: {} | Read: lingonberry-core skills read {} --max-bytes 12000",
-                        inv.trim(),
-                        top.name
-                    ));
+                    lines.push(format!("Invoke: {} | Load: {load_cmd}", inv.trim()));
                 } else {
-                    lines.push(format!(
-                        "Read full: lingonberry-core skills read {} --max-bytes 12000",
-                        top.name
-                    ));
+                    lines.push(format!("Load: {load_cmd}"));
                 }
             } else {
-                lines.push(format!(
-                    "Read full: lingonberry-core skills read {} --max-bytes 12000",
-                    top.name
-                ));
+                lines.push(format!("Load: {load_cmd}"));
             }
         } else {
-            lines.push(format!(
-                "Read full: lingonberry-core skills read {} --max-bytes 12000",
-                top.name
-            ));
+            lines.push(format!("Load: {load_cmd}"));
         }
     }
     let mut joined = lines.join("\n");
@@ -3295,7 +3303,32 @@ mod tests {
         let txt = format_brief_hook_text(&resp).unwrap();
         assert!(txt.contains("run: /commit-push-pr"));
         assert!(txt.contains("Invoke: /commit-push-pr"));
+        assert!(txt.contains("lb_skill"));
+        assert!(!txt.contains("commands/commit-push-pr.md"), "raw path in hook lets native Read bypass telemetry");
         assert!(txt.len() <= 1450);
+    }
+
+    #[test]
+    fn codex_self_config_snippet_sets_timeout_and_approve_mode() {
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        let plan = build_self_config_plan(&disc, &Config::default(), &BTreeSet::new());
+        let codex = plan
+            .targets
+            .iter()
+            .find(|t| t.scope == "toml-mcp")
+            .expect("codex target present");
+        assert!(codex.snippet.contains("default_tools_approval_mode = \"approve\""));
+        assert!(codex.snippet.contains("startup_timeout_sec = 10"));
     }
 }
 
@@ -3383,7 +3416,6 @@ Before spawning: (1) if an agent/skill above fits, set subagent_type to it or lo
     }
     Some(serde_json::json!({
         "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
             "hookEventName": "PreToolUse",
             "additionalContext": guidance
         }

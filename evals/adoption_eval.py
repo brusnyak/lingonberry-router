@@ -41,7 +41,16 @@ def cmd_for(client: str, prompt: str, work: Path, env: dict) -> list[str]:
         ch = work / "codex-home"; ch.mkdir()
         auth = HOME / ".codex" / "auth.json"
         if auth.exists(): (ch / "auth.json").symlink_to(auth)
-        (ch / "config.toml").write_text(f'[mcp_servers.lingonberry_router]\ncommand = "{BIN}"\nargs = ["mcp"]\nenv = {{ LINGONBERRY_HOME = "{LB_HOME}" }}\n')
+        if SKILL:
+            shutil.copytree(SKILL_SRC, work / ".agents" / "skills" / "lingonberry-router")
+        (ch / "config.toml").write_text(
+            'mcp_optional_startup_grace_ms = 5000\n\n'
+            '[mcp_servers.lingonberry_router]\n'
+            f'command = "{BIN}"\n'
+            'args = ["mcp"]\n'
+            'default_tools_approval_mode = "approve"\n'
+            f'env = {{ LINGONBERRY_HOME = "{LB_HOME}" }}\n'
+        )
         env["CODEX_HOME"] = str(ch)
         return ["codex", "exec", "-c", 'approval_policy="never"', "--skip-git-repo-check", "-s", "read-only", "-C", str(work), prompt]
     # The remaining clients are isolated with a throwaway HOME (or XDG dir): real auth/provider

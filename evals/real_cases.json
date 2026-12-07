@@ -132,6 +132,89 @@
   ]
  },
  {
+  "q": "verify the Rust cargo build and axum tests before saying it is fixed",
+  "ok": [
+   "verification-before-completion",
+   "reproduce",
+   "systematic-debugging"
+  ],
+  "kind": "stack-rust"
+ },
+ {
+  "q": "brainstorm architecture options before writing the implementation plan",
+  "ok": [
+   "brainstorming",
+   "writing-plans",
+   "plan"
+  ]
+ },
+ {
+  "q": "write a step by step implementation plan for adding OAuth",
+  "ok": [
+   "writing-plans",
+   "plan",
+   "plan-prd"
+  ]
+ },
+ {
+  "q": "execute these independent tasks in parallel with subagents",
+  "ok": [
+   "subagent-driven-development",
+   "dispatching-parallel-agents"
+  ]
+ },
+ {
+  "q": "optimize postgres query indexes and connection pooling",
+  "ok": [
+   "postgres-patterns",
+   "database-migrations"
+  ],
+  "kind": "stack-postgres"
+ },
+ {
+  "q": "run code review feedback fixes cleanly and verify tests",
+  "ok": [
+   "receiving-code-review",
+   "requesting-code-review",
+   "code-review"
+  ]
+ },
+ {
+  "q": "finish this feature branch and decide whether to merge or open a PR",
+  "ok": [
+   "finishing-a-development-branch",
+   "using-git-worktrees"
+  ]
+ },
+ {
+  "q": "debug this FastAPI pydantic validation error on startup",
+  "ok": [
+   "systematic-debugging",
+   "python-patterns",
+   "fastapi"
+  ],
+  "kind": "stack-python"
+ },
+ {
+  "q": "build an interactive React NextJS dashboard page with clean typography",
+  "ok": [
+   "frontend-design",
+   "frontend-patterns",
+   "impeccable",
+   "nextjs-developer"
+  ],
+  "kind": "stack-nextjs"
+ },
+ {
+  "q": "check SwiftUI macOS menu bar state updates and test decoding",
+  "ok": [
+   "systematic-debugging",
+   "verification-before-completion",
+   "swiftui-expert-skill"
+  ],
+  "kind": "stack-swift"
+ },
+ {
   "q": "what do you think about my pricing?",
   "ok": []
  },
@@ -169,6 +252,30 @@
  },
  {
   "q": "hello there",
+  "ok": []
+ },
+ {
+  "q": "what does git rebase --onto mean",
+  "ok": []
+ },
+ {
+  "q": "explain the difference between Mutex and RwLock in Rust",
+  "ok": []
+ },
+ {
+  "q": "sounds good, ship it",
+  "ok": []
+ },
+ {
+  "q": "how many lines are in README.md",
+  "ok": []
+ },
+ {
+  "q": "can you rename that local variable to user_id",
+  "ok": []
+ },
+ {
+  "q": "good morning",
   "ok": []
  },
  {
@@ -253,6 +360,77 @@
   "q": "run this in a throwaway worktree so main stays clean",
   "ok": [
    "using-git-worktrees"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "cargo test fails intermittently on our axum sqlite handler, check before claiming fixed",
+  "ok": [
+   "systematic-debugging",
+   "verification-before-completion",
+   "reproduce"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "compare three libraries before we pick one for PDF table extraction",
+  "ok": [
+   "search-first",
+   "research",
+   "deep-research",
+   "brainstorming"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "polish the visual hierarchy and spacing of our marketing hero",
+  "ok": [
+   "frontend-design",
+   "impeccable"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "split these two independent refactoring chores across separate workers",
+  "ok": [
+   "dispatching-parallel-agents",
+   "subagent-driven-development"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "address the reviewer comments on our PR and run the checks again",
+  "ok": [
+   "receiving-code-review",
+   "verification-before-completion",
+   "requesting-code-review"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "design the schema migration and indexes for a high-write postgres table",
+  "ok": [
+   "postgres-patterns",
+   "database-migrations"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "prove the race condition is gone by running the full suite five times",
+  "ok": [
+   "verification-before-completion",
+   "reproduce",
+   "systematic-debugging"
+  ],
+  "holdout": true
+ },
+ {
+  "q": "check if any AWS keys or bearer tokens leaked in git history",
+  "ok": [
+   "security-gitleaks-audit",
+   "security-review",
+   "secure-review-constitution",
+   "repo-scan"
   ],
   "holdout": true
  }

@@ -1,4 +1,4 @@
-use crate::agents::build_brief_response;
+use crate::agents::build_brief_response_with_options;
 use crate::config::{lingonberry_home, Config};
 use crate::discovery::redact_secrets;
 use crate::library::{expand_tilde, index_skill_catalog_with_archive};
@@ -476,7 +476,7 @@ pub async fn run_check_audit_in(
     });
 
     let brief = if let Some(t) = task.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(build_brief_response(t, false, cfg, store).await)
+        Some(build_brief_response_with_options(t, false, cfg, store, cwd, false).await)
     } else {
         None
     };

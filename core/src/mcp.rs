@@ -191,7 +191,7 @@ fn log_mcp_call(tool: &str, args: &Value) {
 /// Shown to the model at session start (Claude Code loads at most 4,096 chars; key facts first).
 /// Says what category of task this server handles, when to call it, and what it returns.
 pub const MCP_INSTRUCTIONS: &str = "Lingonberry Router picks the right skill, command, hook, loop, subagent, worker and model for a task, then delegates it with proof.\n\
-BEFORE you start any debugging, refactoring, code review, security audit, planning, research, design, testing, deployment or large read-only sweep, call lb_brief once with the task in your own words. It is local, fast and returns at most 3 matches under 1.5 KB: the owner's installed playbooks for exactly this kind of work. If it names a skill, read it (lb_skill) and follow it; if it returns nothing, proceed normally.\n\
+BEFORE you start any debugging, refactoring, code review, security audit, planning, research, design, testing, deployment or large read-only sweep, call lb_brief once with the task in your own words. It is local, fast and returns at most 3 matches under 1.5 KB: the owner's installed playbooks for exactly this kind of work. Always load matched skills with lb_skill (never raw file Read) so secret redaction and read telemetry apply; if lb_brief returns nothing, proceed normally.\n\
 BEFORE you spawn a generic subagent, check lb_brief for a specialist and consider lb_run: bounded read-only or bulk work goes to a cheaper worker in an isolated git worktree with a gate command (test, build or your own); without a gate the result is only 'unverified'. Keep judgement and edits in your own session. Use lb_fanout for 2+ independent subtasks and lb_status for workers, key headroom and health.\n\
 Skip it for chat, questions, one-line edits and arithmetic. Always re-run the gate yourself before reporting done.";
 
@@ -228,35 +228,44 @@ pub fn compact_run(run: &Run) -> Value {
     })
 }
 
-pub async fn handle_mcp_request(req: &Value, state: &AppState) -> Value {
+/// Handles fast, zero-state MCP protocol methods (`initialize`, `tools/list`, `ping`, etc.)
+/// immediately without waiting for SQLite or daemon boot so clients like Codex never hit
+/// startup timeouts. Returns `None` for `tools/call`.
+pub fn handle_mcp_static_method(req: &Value) -> Option<Value> {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req["method"].as_str().unwrap_or("");
-
     let result = match method {
-        "initialize" => {
-            json!({
+        "initialize" => json!({
             "protocolVersion": "2024-11-05",
             "serverInfo": { "name": "lingonberry-core", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": { "tools": {} },
             "instructions": MCP_INSTRUCTIONS
-            })
-        }
+        }),
         "tools/list" => mcp_tools_catalog(),
-        "tools/call" => {
-            let tool_name = req["params"]["name"].as_str().unwrap_or("");
-            let args = &req["params"]["arguments"];
-            let payload = call_mcp_tool(tool_name, args, state).await;
-            json!({
-                "content": [{
-                    "type": "text",
-                    "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                }]
-            })
-        }
+        "tools/call" => return None,
         _ => json!({ "ok": true }),
     };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
 
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+pub async fn handle_mcp_request(req: &Value, state: &AppState) -> Value {
+    if let Some(static_resp) = handle_mcp_static_method(req) {
+        return static_resp;
+    }
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let tool_name = req["params"]["name"].as_str().unwrap_or("");
+    let args = &req["params"]["arguments"];
+    let payload = call_mcp_tool(tool_name, args, state).await;
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+            }]
+        }
+    })
 }
 
 async fn wait_for_runs(state: &AppState, run_ids: &[String], wait_ms: u64) -> Vec<crate::types::Run> {
@@ -915,15 +924,72 @@ pub async fn run_mcp_stdio(state: AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn probe_daemon_health(port: u16, timeout_ms: u64) -> bool {
+    let url = format!("http://127.0.0.1:{port}/health");
+    tokio::time::timeout(
+        std::time::Duration::from_millis(timeout_ms),
+        shared_http_client().get(&url).send(),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .map(|resp| resp.status().is_success())
+    .unwrap_or(false)
+}
+
+fn spawn_daemon_background(port: u16) {
+    if let Ok(exe) = std::env::current_exe() {
+        let addr = format!("127.0.0.1:{port}");
+        if let Ok(mut child) = std::process::Command::new(exe)
+            .args(["serve", &addr])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+async fn wait_for_daemon_if_needed(port: u16, spawned: &mut bool) -> bool {
+    if probe_daemon_health(port, 150).await {
+        return true;
+    }
+    if !*spawned {
+        spawn_daemon_background(port);
+        *spawned = true;
+    }
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if probe_daemon_health(port, 150).await {
+            return true;
+        }
+    }
+    false
+}
+
 /// Thin stdio-to-daemon JSON-RPC 2.0 proxy so Claude/Codex/OpenCode MCP sessions do not
 /// duplicate `AppState`, SQLite connections, `sysinfo`, or discovery caches in RAM.
+/// Answers `initialize` and `tools/list` immediately (<1ms) while warming the daemon in the
+/// background, and falls back to an in-process `AppState` if the daemon is unreachable.
 pub async fn proxy_mcp_stdio_to_daemon(cfg: &Config) -> anyhow::Result<()> {
-    let token = ensure_api_token()?;
-    let url = format!("http://127.0.0.1:{}/api/mcp", cfg.port);
+    let port = cfg.port;
+    let mut daemon_spawned = false;
+    if !probe_daemon_health(port, 100).await {
+        spawn_daemon_background(port);
+        daemon_spawned = true;
+    }
+
+    let token = ensure_api_token().ok();
+    let url = format!("http://127.0.0.1:{port}/api/mcp");
     let client = shared_http_client();
     let stdin = BufReader::new(tokio::io::stdin());
     let mut lines = stdin.lines();
     let mut stdout = tokio::io::stdout();
+    let mut local_fallback: Option<AppState> = None;
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
@@ -936,38 +1002,46 @@ pub async fn proxy_mcp_stdio_to_daemon(cfg: &Config) -> anyhow::Result<()> {
             continue;
         }
         observe_mcp_request(&req);
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let resp_val = match client
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&req)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.unwrap_or_else(|e| {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": format!("Invalid daemon MCP JSON: {e}") }
-                })
-            }),
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                let txt = resp.text().await.unwrap_or_default();
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": format!("Daemon HTTP {code}: {txt}") }
-                })
-            }
-            Err(e) => {
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32000, "message": format!("Daemon MCP proxy error: {e}") }
-                })
+
+        let resp_val = if let Some(static_resp) = handle_mcp_static_method(&req) {
+            static_resp
+        } else {
+            let daemon_up = token.is_some() && wait_for_daemon_if_needed(port, &mut daemon_spawned).await;
+            let proxied = if daemon_up {
+                let tok = token.as_deref().unwrap_or("");
+                match client.post(&url).bearer_auth(tok).json(&req).send().await {
+                    Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            match proxied {
+                Some(v) => v,
+                None => {
+                    if local_fallback.is_none() {
+                        let disc = crate::discovery::scan_discovery();
+                        if let Ok(store) = crate::storage::SqliteStore::open_default()
+                            .or_else(|_| crate::storage::SqliteStore::open_in_memory())
+                        {
+                            local_fallback = Some(AppState::new(cfg.clone(), disc, store));
+                        }
+                    }
+                    if let Some(ref st) = local_fallback {
+                        handle_mcp_request(&req, st).await
+                    } else {
+                        let id = req.get("id").cloned().unwrap_or(Value::Null);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "Daemon unreachable and local fallback failed" }
+                        })
+                    }
+                }
             }
         };
+
         let serialized = format!("{resp_val}\n");
         stdout.write_all(serialized.as_bytes()).await?;
         stdout.flush().await?;
@@ -1054,6 +1128,12 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "lb_run"));
         assert!(tools.iter().any(|t| t["name"] == "lb_fanout"));
         assert!(tools.iter().any(|t| t["name"] == "lb_status"));
+
+        // Static handshake helper answers initialize & tools/list without AppState or SQLite.
+        let static_init = handle_mcp_static_method(&json!({ "jsonrpc": "2.0", "id": 9, "method": "initialize" })).unwrap();
+        assert_eq!(static_init["result"]["protocolVersion"], "2024-11-05");
+        assert!(handle_mcp_static_method(&json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" })).is_some());
+        assert!(handle_mcp_static_method(&json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/call" })).is_none());
     }
 
     #[tokio::test]

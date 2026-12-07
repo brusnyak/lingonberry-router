@@ -420,6 +420,32 @@ pub struct OvernightSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectionEventRow {
+    pub ts: f64,
+    pub event_kind: String, // "suggested" | "read"
+    #[serde(default)]
+    pub skill_name: Option<String>,
+    #[serde(default)]
+    pub skill_id: Option<String>,
+    #[serde(default)]
+    pub query_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SelectionSummary {
+    pub skills: usize,
+    pub commands: usize,
+    pub hooks: usize,
+    pub loops: usize,
+    pub agents: usize,
+    pub prompts: usize,
+    pub suggested_total: usize,
+    pub read_total: usize,
+    #[serde(default)]
+    pub recent_events: Vec<SelectionEventRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub ts: f64,
     pub overview: Overview,
@@ -457,6 +483,8 @@ pub struct Snapshot {
     pub indexed_skills_count: usize,
     #[serde(default)]
     pub prompt_templates_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_summary: Option<SelectionSummary>,
     #[serde(default)]
     pub hermes: Option<HermesLearningSummary>,
 }

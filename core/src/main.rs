@@ -1,9 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use lingonberry_core::agents::{
-    apply_self_config_targets, build_brief_response, build_self_config_plan,
-    format_brief_hook_text, remove_self_config_targets, route_prompt_with_context_mode,
-    serialize_brief_under_limit, shared_http_client,
+    apply_self_config_targets, build_brief_response, build_brief_response_with_options,
+    build_self_config_plan, format_brief_hook_text, remove_self_config_targets,
+    route_prompt_with_context_mode, serialize_brief_under_limit, shared_http_client,
 };
 use lingonberry_core::check::{
     archive_skills_to_cold_vault, format_check_human_summary, restore_archived_skill,
@@ -41,7 +41,6 @@ use lingonberry_core::types::RunState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::Stdio;
 
 const HELP_COMMANDS: &str = "Commands by task:
 
@@ -1175,7 +1174,7 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
-            let resp = build_brief_response(&task, false, &cfg, &store).await;
+            let resp = build_brief_response_with_options(&task, false, &cfg, &store, None, false).await;
             let marker = lingonberry_core::config::lingonberry_home().join("gate-seen");
             let key = format!("{:x}\n", {
                 use std::hash::{Hash, Hasher};
@@ -1382,7 +1381,7 @@ async fn main() -> Result<()> {
         Commands::Mcp => {
             let cfg = load_config().unwrap_or_default();
             let force_local = std::env::var("LINGONBERRY_MCP_LOCAL").as_deref() == Ok("1");
-            if !force_local && ensure_daemon_running_for_mcp(&cfg).await {
+            if !force_local {
                 if let Err(err) = proxy_mcp_stdio_to_daemon(&cfg).await {
                     eprintln!("MCP daemon proxy terminated ({err}); shutting down stdio bridge");
                 }
@@ -1396,47 +1395,6 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
-}
-
-async fn ensure_daemon_running_for_mcp(cfg: &lingonberry_core::config::Config) -> bool {
-    let client = shared_http_client();
-    let health_url = format!("http://127.0.0.1:{}/health", cfg.port);
-    let check_alive = || async {
-        tokio::time::timeout(
-            std::time::Duration::from_millis(400),
-            client.get(&health_url).send(),
-        )
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .map(|resp| resp.status().is_success())
-        .unwrap_or(false)
-    };
-
-    if check_alive().await {
-        return true;
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        let addr = format!("127.0.0.1:{}", cfg.port);
-        if let Ok(mut child) = std::process::Command::new(exe)
-            .args(["serve", &addr])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            // Reap the daemon when it exits, so it never lingers as a zombie.
-            std::thread::spawn(move || child.wait());
-            for _ in 0..20 {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                if check_alive().await {
-                    return true;
-                }
-            }
-        }
-    }
-    false
 }
 
 
