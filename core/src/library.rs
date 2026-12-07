@@ -394,6 +394,48 @@ pub(crate) fn is_disabled_asset_path(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "off")
 }
 
+/// Directories that must never be descended into for skill discovery:
+/// `backups/*` and translated-docs locales like `docs/ja-JP/`, `docs/es/`.
+fn is_skipped_asset_dir(path: &Path) -> bool {
+    let name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n,
+        None => return false,
+    };
+    if name.eq_ignore_ascii_case("backups") {
+        return true;
+    }
+    if is_locale_dir(name) && path_has_component(path, "docs") {
+        return true;
+    }
+    false
+}
+
+/// Matches language tags such as "es", "ja", "ja-JP", "pt-BR".
+fn is_locale_dir(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != 2 && bytes.len() != 5 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() || !bytes[1].is_ascii_lowercase() {
+        return false;
+    }
+    if bytes.len() == 2 {
+        return true;
+    }
+    bytes[2] == b'-' && bytes[3].is_ascii_uppercase() && bytes[4].is_ascii_uppercase()
+}
+
+fn path_has_component(path: &Path, wanted: &str) -> bool {
+    let wanted = wanted.to_ascii_lowercase();
+    path.components().any(|c| {
+        if let std::path::Component::Normal(s) = c {
+            s.to_string_lossy().to_ascii_lowercase() == wanted
+        } else {
+            false
+        }
+    })
+}
+
 fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > 6 || !root.exists() || is_disabled_asset_path(root) {
         return;
@@ -414,6 +456,9 @@ fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             continue;
         }
         if path.is_dir() {
+            if is_skipped_asset_dir(&path) {
+                continue;
+            }
             let skill_md = path.join("SKILL.md");
             if skill_md.is_file() {
                 out.push(skill_md);
