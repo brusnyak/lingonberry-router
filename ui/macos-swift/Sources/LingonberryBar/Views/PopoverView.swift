@@ -13,16 +13,16 @@ struct ThemePalette {
         self.isDark = (colorScheme == .dark)
     }
 
-    var bg: Color        { isDark ? Color(0x09090B) : Color(0xFAFAFA) }
-    var card: Color      { isDark ? Color(0x111114) : Color.white }
-    var card2: Color     { isDark ? Color(0x18181B) : Color(0xF4F4F5) }
-    var text: Color      { isDark ? Color(0xFAFAFA) : Color(0x09090B) }
-    var textMuted: Color { isDark ? Color(0xA1A1AA) : Color(0x52525B) }
-    var textDim: Color   { isDark ? Color(0x71717A) : Color(0xA1A1AA) }
-    var accent: Color    { isDark ? Color(0x6366F1) : Color(0x4F46E5) }
-    var ok: Color        { isDark ? Color(0x34D399) : Color(0x059669) }
-    var warn: Color      { isDark ? Color(0xF59E0B) : Color(0xD97706) }
-    var err: Color       { isDark ? Color(0xF87171) : Color(0xDC2626) }
+    var bg: Color        { isDark ? Color(0x141012) : Color(0xFBF8F7) }
+    var card: Color      { isDark ? Color(0x1C1618) : Color(0xFFFFFF) }
+    var card2: Color     { isDark ? Color(0x251D20) : Color(0xF3EEEC) }
+    var text: Color      { isDark ? Color(0xF4ECEE) : Color(0x1D1618) }
+    var textMuted: Color { isDark ? Color(0xB3A6AA) : Color(0x5D5256) }
+    var textDim: Color   { isDark ? Color(0x8C7F83) : Color(0x8A7E82) }
+    var accent: Color    { isDark ? Color(0xFF5578) : Color(0xB81D45) }
+    var ok: Color        { isDark ? Color(0x6FD3A0) : Color(0x1F7A4D) }
+    var warn: Color      { isDark ? Color(0xE8B45A) : Color(0x8A5A00) }
+    var err: Color       { isDark ? Color(0xFF8A65) : Color(0xB3261E) }
     var border: Color     { isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.08) }
     var borderSoft: Color { isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.04) }
     var accentWash: Color { accent.opacity(isDark ? 0.16 : 0.08) }

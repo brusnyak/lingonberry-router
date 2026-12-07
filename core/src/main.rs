@@ -39,7 +39,7 @@ use lingonberry_core::server::{
 use lingonberry_core::storage::SqliteStore;
 use lingonberry_core::types::RunState;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
 const HELP_COMMANDS: &str = "Commands by task:
@@ -1152,7 +1152,12 @@ async fn main() -> Result<()> {
                     println!("{txt}");
                 }
             } else {
-                println!("{}", serialize_brief_under_limit(&resp, 1500));
+                let color = std::env::var_os("NO_COLOR").is_none();
+                if std::io::stdout().is_terminal() {
+                    print!("{}", lingonberry_core::style::render_brief(&resp, color));
+                } else {
+                    println!("{}", serialize_brief_under_limit(&resp, 1500));
+                }
             }
         }
         Commands::DelegateGate => {

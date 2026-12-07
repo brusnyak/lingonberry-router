@@ -22,6 +22,7 @@ pub mod server;
 pub mod spec_engine;
 pub mod storage;
 pub mod stores;
+pub mod style;
 pub mod swarm;
 pub mod types;
 pub mod watchdog;

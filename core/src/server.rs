@@ -2161,6 +2161,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             )
                             .await;
                             state.active_os_pids.lock().unwrap().remove(&pid);
+                            state.store.release_run_os_pid(&run_id);
 
                             let stdout_text = match tokio::time::timeout(
                                 std::time::Duration::from_millis(400),
@@ -7686,5 +7687,19 @@ mod tests {
         let hb = st.build_status_heartbeat();
         assert_eq!(hb.completed_24h, 1);
         assert_eq!(hb.failed_24h, 1);
+    }
+
+    #[test]
+    fn exited_worker_in_gate_phase_is_not_reported_dead() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "gate-phase", "pid": 1, "worker": "pi:nim", "prompt": "p", "state": "running",
+            "os_pid": 4_000_000u32, "elapsed_ms": 0, "created_at": now, "steps": []
+        }))
+        .unwrap();
+        store.insert_run(&run).unwrap();
+        store.release_run_os_pid("gate-phase");
+        assert_eq!(store.get_run("gate-phase").unwrap().os_pid, None);
     }
 }

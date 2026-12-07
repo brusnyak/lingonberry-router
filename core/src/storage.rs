@@ -1278,6 +1278,18 @@ impl SqliteStore {
         }
     }
 
+    /// The worker process has exited and the run is now in its gate/finalize phase.
+    /// Without this the watchdog reads the dead pid and fails a run that is still working.
+    pub fn release_run_os_pid(&self, id: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE runs SET os_pid = NULL, last_activity_at = ?1,
+             payload_json = json_set(json_remove(payload_json, '$.os_pid'), '$.last_activity_at', ?1)
+             WHERE id = ?2 AND state IN ('running', 'leased')",
+            params![chrono::Utc::now().to_rfc3339(), id],
+        );
+    }
+
     pub fn touch_run_activity(&self, id: &str) {
         // Stream collectors must not overwrite a concurrent terminal transition
         // with a stale read/modify/write of the entire Run payload.

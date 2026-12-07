@@ -18,6 +18,14 @@ The cloud Studio environment where the Priority 1 & Analytics backend edits belo
 - **What has NOT compiled or executed yet:** Any Rust (`core/`) crate build, `cargo test`, `./scripts/linux_smoke.sh`, `./scripts/check.sh`, `evals/real_catalog_eval.py`, or `evals/adoption_eval.py`.
 - Your **first step** locally (or with your local coding agent) is to run the compilation & test gates below on macOS (or Linux/Docker).
 
+### Selection research, 7 Dec 2026 (62 cases, full catalog)
+- Hybrid shortlist (word search + `nemotron-3.5-embed-8b`, top 30): right asset in 27/28, unseen 17/18.
+- Picker `nemotron-3.5-super-vl-120b`, thinking off: 23/28, unseen 15/18, 0.7 s, but never abstains.
+- With a separate default-yes "need anything?" call (`nemotron-3-ultra`): 23/28, 15/18, false 5/16, ~0.9 s.
+- Gate needs >= 26/28 and <= 3/16 false: not met. Not implemented in Rust yet.
+- Skill bodies added nothing over descriptions. Free OpenRouter Gemma answered 2 of 124 calls.
+- Open: `.off` roots listed in `user_asset_roots` are ignored; indexing them gave 25/28 (was 21/28).
+
 ### How Studio delivers from now on (CI is its compiler)
 - Push a branch and open a PR. Never push `main`.
 - One logic change per PR, with its test. Done means every CI job is green.
