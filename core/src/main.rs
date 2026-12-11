@@ -760,6 +760,7 @@ async fn main() -> Result<()> {
                 caller.as_deref(),
                 &disc,
                 &reg,
+                &cfg,
                 worktree && !read_only,
                 true,
                 allow_paid,

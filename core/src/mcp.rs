@@ -530,6 +530,7 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                     caller,
                     &disc,
                     &reg,
+                    &cfg,
                     worktree && !read_only,
                     true,
                     allow_paid,

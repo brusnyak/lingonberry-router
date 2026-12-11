@@ -272,4 +272,55 @@ mod tests {
         assert!(ds.contains(&"cheap".to_string()));
         assert!(ds.contains(&"coding".to_string()));
     }
+
+    /// Vision gate: a vision-required task must never select a worker lacking vision,
+    /// regardless of preference score or cost tier.
+    #[test]
+    fn vision_prompt_excludes_non_vision_workers() {
+        let vision_worker = DiscoveredWorker {
+            id: "pi:nim-vl".into(),
+            agent: "pi".into(),
+            key_name: None,
+            provider: "nim".into(),
+            base_url: Some("https://integrate.api.nvidia.com/v1".into()),
+            model: Some("nvidia/nemotron-3.5-super-vl-120b-a12b".into()),
+            write_access: true,
+            path: None,
+            cost_tier: KeyCostTier::FreeTier,
+            is_remote: false,
+            ssh_host: None,
+            tunnel_port: None,
+            capabilities: vec!["vision".into(), "coding".into(), "cheap".into()],
+        };
+        let fast_worker = DiscoveredWorker {
+            id: "pi:groq-fast".into(),
+            agent: "pi".into(),
+            key_name: None,
+            provider: "groq".into(),
+            base_url: Some("https://api.groq.com/openai/v1".into()),
+            model: Some("llama-3.3-70b-versatile".into()),
+            write_access: true,
+            path: None,
+            cost_tier: KeyCostTier::FreeTier,
+            is_remote: false,
+            ssh_host: None,
+            tunnel_port: None,
+            capabilities: vec!["fast".into(), "coding".into(), "cheap".into()],
+        };
+        let (req, pref) = derive_task_capabilities(
+            "general_synthesis",
+            "draw a diagram of the architecture from this screenshot",
+        );
+        assert!(req.contains(&"vision".to_string()));
+        let (_score, missing) = evaluate_worker_capabilities(&vision_worker, &req, &pref);
+        assert!(
+            !missing.contains(&"vision".to_string()),
+            "vision worker must satisfy vision requirement: missing={missing:?}"
+        );
+        let (_score, missing) = evaluate_worker_capabilities(&fast_worker, &req, &pref);
+        assert!(
+            missing.contains(&"vision".to_string()),
+            "non-vision worker must be missing vision: missing={missing:?}"
+        );
+    }
 }

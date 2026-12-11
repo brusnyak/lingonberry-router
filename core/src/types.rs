@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyCostTier {
     Local,
@@ -1021,6 +1021,55 @@ impl ModelCapability {
             _ => None,
         }
     }
+}
+
+/// A single worker declaration loaded from capabilities.json.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub struct CapabilityWorkerDecl {
+    pub id: Option<String>,
+    pub agent: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub cost_tier: Option<String>,
+    #[serde(default)]
+    pub write_access: Option<bool>,
+    #[serde(default)]
+    pub override_: Option<bool>,
+}
+
+/// Per-task-class required + preferred capability policy from capabilities.json.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub struct TaskPolicyDecl {
+    pub task_class: String,
+    #[serde(default)]
+    pub required: Vec<String>,
+    #[serde(default)]
+    pub preferred: Vec<String>,
+}
+
+/// Global cost-tier ceiling for routing eligibility.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub struct CostCeiling {
+    pub max_tier: String,
+}
+
+/// Declarative capability catalog loaded from ~/.lingonberry/capabilities.json.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub struct CapabilitiesCatalog {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub workers: Vec<CapabilityWorkerDecl>,
+    #[serde(default)]
+    pub task_policy: Vec<TaskPolicyDecl>,
+    #[serde(default)]
+    pub cost_ceiling: Option<CostCeiling>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

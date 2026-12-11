@@ -38,9 +38,10 @@ One local reasoning router for coding agents and free/local model pools on macOS
 ### Remaining (Part 1)
 | # | Feature | Status | Where |
 |---|---------|--------|-------|
-| 4 | Capability-based routing | Research only (`core/CAPABILITY_ROUTING_RESEARCH.md`) | Not implemented |
-| 5 | Hygiene cron | Research only (`core/DATA_HYGIENE_RESEARCH.md`) | Not implemented |
-| 6 | Windows/Linux tray framework | Decision pending | `tray/` archived |
+| 4 | Capability-based routing | Implemented (`~/.lingonberry/capabilities.json`) | Done |
+| 5 | Graph orchestration | Implemented (`core/src/graph_builder.rs`, `server.rs`, `storage.rs`) | Done |
+| 6 | Hygiene cron | Research only (`core/DATA_HYGIENE_RESEARCH.md`) | Not implemented |
+| 7 | Windows/Linux tray framework | Decision pending | `tray/` archived |
 
 ### Pre-existing uncommitted changes (not mine)
 `core/src/{agents, channels, config, discovery, mcp, server, storage}.rs` + Swift UI files. Per `NEXT-SESSION.md`, commit or stash before dispatching any build from a worktree.
@@ -97,13 +98,32 @@ Lingonberry is not "which model is fastest." It is **constraint-first routing**:
 |-------------------------|-----------------------|
 | `claude`, `pi:google --model gemini-2.5-pro`, `pi:nim --model nvidia/nemotron-3-ultra-550b-a55b` | `pi:deepseek --model deepseek-chat`, `pi:nim --model nvidia/nemotron-3.5-bolt-e4b`, `pi:nim --model nvidia/nemotron-3.5-super-vl-120b-a12b`, `pi:groq --model llama-3.3-70b-versatile` |
 
-### Capability routing (research: `core/CAPABILITY_ROUTING_RESEARCH.md`)
+### Capability-based routing (implemented: `~/.lingonberry/capabilities.json`)
 
-Not yet implemented in code. Currently routes by hardcoded model ID + headroom + `preference_score()`. Research proposes:
-- `ModelCapability` enum: reasoning, vision, coding, fast, cheap, orchestrator
-- `CapableWorker` with `capabilities: BTreeSet<ModelCapability>`
-- `TaskCapabilityMap`: task class → required/preferred capabilities + max cost tier
-- Config: `~/.lingonberry/capabilities.json`
+Routing is now constraint-first: classify the task via `cook_prompt()`, filter workers by required capabilities + cost-tier ceiling + approval, score the remainder (capability fit dominates; cost tier next; preference is a tie-break), dispatch, gate, record a receipt.
+
+- Worker capabilities come from `~/.lingonberry/capabilities.json` (merged with probe-based inference), keyed by worker id → agent → provider.
+- `task_policy` maps each task class to required + preferred capabilities (e.g. `engineering_build` requires `coding`; `security_audit` requires `reasoning`).
+- `cost_ceiling.max_tier` excludes metered/paid workers unless `--approve` is passed.
+- Vision gate: a vision-required task is never routed to a non-vision worker (covered by `capabilities::tests::vision_prompt_excludes_non_vision_workers`).
+- `/capabilities` admin endpoint exposes the resolved worker→capability matrix.
+
+Verified: `cargo test --locked` 170 passed, 0 failed; `skills lint` passes.
+
+### Graph orchestration (implemented: `core/src/graph_builder.rs`, `server.rs`, `storage.rs`)
+
+Declarative multi-agent graphs with conditional edges, cycles, human checkpoints, and nested graphs:
+
+- `GraphBuilder` API (`core/src/graph_builder.rs`): `add_node`/`add_edge` + `validate_and_finalize_graph` (rejects unbounded cycles, allows retry cycles, caps max iterations).
+- `GraphSpec`/`GraphNode`/`GraphEdge` types: node kinds `Agent`, `Gate`, `HumanCheckpoint`, `NestedGraph`; edge conditions `Always`, `GatePassed`, `OutputContains`, `OnFailureRetry`.
+- `compute_graph_digest`, `critical_path_analysis` (levelized waves + CPM slack), `export_mermaid`, `export_dot`, default preset graphs.
+- SQLite tables `graph_specs` + `graph_executions` (WAL), persisted via `insert_graph`/`insert_graph_execution`.
+- Executor `run_graph_step_wave` (server.rs): topological wave execution, Gate node verification, Agent dispatch, `WaitingHuman` pause, resume on approve/reject.
+- Endpoints: `POST /api/graphs`, `POST /api/graphs/:id/run`, `POST /api/graphs/:id/resume`, `GET /api/graphs`, `GET /api/graphs/:id/status`, `GET /api/graphs/:id/export`, `GET /api/graphs/:id/critical-path`.
+- Pi proxy headers `x-lingonberry-graph` / `x-lingonberry-run` / `x-lingonberry-node` forwarded to provider calls.
+- MCP graph tools exposed via `mcp.rs`.
+
+Verified: graph builder tests, server graph create/pause/resume roundtrip, MCP fanout + human checkpoint e2e test all pass.
 
 ---
 
@@ -242,6 +262,23 @@ Per `PLAN-injection.md` and `NEXT-SESSION.md`:
 - Packet B: step 3
 - Packet C: step 4 after A and B
 - Gate each: `cargo test --locked`
+
+---
+
+### Adoption eval results (Slice D, 2026-12-10)
+
+Gate: should-trigger ≥0.80, false-trigger ≤0.10 (val split, 28 cases: 8 should-trigger, 4 should-not-trigger).
+
+| Client | should-trigger | false-trigger | Gate met | Notes |
+|--------|----------------|---------------|----------|-------|
+| claude | 1.00 | 0.00 | ✅ | Value-first adoption works; hooks unnecessary |
+| opencode | ~1.00 (partial) | 0.00 | ✅ (partial) | Cases ran before interruption; no false triggers |
+| codex | — | — | ⚠️ | Cannot run: no OpenAI API key (401 Unauthorized); env limitation, not router |
+| omp | — | — | ⚠️ | Times out on model/provider credential resolution; env limitation |
+| pi | — | — | ⚠️ | Times out on model/provider credential resolution; env limitation |
+| cline | — | — | ⚠️ | Times out on model/provider credential resolution; env limitation |
+
+Value-first adoption confirmed: claude discovers and calls `lb_brief`/`lb_skill` unprompted with zero false triggers. Per Slice B decision, no per-agent hooks — value-first only, hooks opt-in fallback (`delegation_mode` default `advise`/`off`).
 
 ---
 

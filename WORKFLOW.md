@@ -9,8 +9,14 @@ Companion to `ARCHITECTURE_STATE.md`. Concrete commands for planning, execution,
 Lingonberry is **constraint-first routing**, not "pick the fastest model." The flow:
 
 ```
-prompt → classify task → filter workers (capability + cost + approval) → score → dispatch → verify gate → record receipt
+prompt → classify task → required capabilities → hard-filter workers
+      → cost-tier ceiling + approval gate → score remainder → dispatch → verify gate → record receipt
 ```
+
+- **Hard filter**: any worker lacking a required capability is excluded outright, never scored (e.g. a vision-required task never routes to a non-vision worker).
+- **Cost ceiling**: `cost_ceiling.max_tier` in `~/.lingonberry/capabilities.json` excludes metered/paid workers unless `--approve` is passed.
+- **Score**: capability fit (dominant), cost tier (cheaper preferred), preference tie-break, provider headroom.
+- Routing is declarative via `~/.lingonberry/capabilities.json` (worker capabilities + cost tiers + per-task required/preferred policy), merged with probe-based inference.
 
 You invoke through `lingonberry-core` (the static Rust binary), never by calling a worker's internal subagent directly. Lingonberry enforces key isolation, gates, receipts, and escalation.
 
@@ -108,7 +114,59 @@ Output fields: `id`, `name`, `description` (truncated to 120 chars), `score`, `s
 
 ---
 
-## 6. Task Class → Skill → Gate Mapping
+## 6. Graph Orchestration (multi-agent DAGs, conditional edges, human checkpoints)
+
+Lingonberry supports declarative multi-agent graphs: conditional edges, cycles (retry loops), human checkpoints, and nested graphs. Use for workflows that need coordination beyond a single `run`.
+
+### Define a graph spec (JSON)
+
+```json
+{
+  "id": "refactor-review",
+  "name": "Refactor with security review",
+  "description": "Build → security audit → gate → ship",
+  "nodes": [
+    { "id": "build", "label": "Build", "kind": "Agent", "worker_id": "pi:nim", "prompt": "Refactor the auth module" },
+    { "id": "audit", "label": "Security audit", "kind": "Agent", "worker_id": "pi:deepseek", "prompt": "Audit the refactor for secrets" },
+    { "id": "gate", "label": "Gate", "kind": "Gate", "gate_cmd": "test" },
+    { "id": "checkpoint", "label": "Approve ship", "kind": "HumanCheckpoint", "prompt": "Approve shipping the refactor" },
+    { "id": "ship", "label": "Ship", "kind": "Agent", "worker_id": "pi:nim", "prompt": "Open the PR" }
+  ],
+  "edges": [
+    { "from": "build", "to": "audit", "condition": "Always" },
+    { "from": "audit", "to": "gate", "condition": "Always" },
+    { "from": "gate", "to": "checkpoint", "condition": "GatePassed" },
+    { "from": "checkpoint", "to": "ship", "condition": "Always" }
+  ]
+}
+```
+
+Save as `graph.json`, then:
+
+```bash
+# 1. Create (validates: rejects unbounded cycles, allows retry cycles)
+./target/release/lingonberry-core mcp <<'JSON'
+{"jsonrpc":"2.0","id":1,"method":"lingonberry_graph_create","params":{"spec": <graph.json>}}
+JSON
+
+# 2. Run (topological waves; pauses at HumanCheckpoint with status WaitingHuman)
+./target/release/lingonberry-core mcp <<'JSON'
+{"jsonrpc":"2.0","id":2,"method":"lingonberry_graph_run","params":{"graph_id":"refactor-review"}}
+JSON
+
+# 3. Resume after human approves the checkpoint
+./target/release/lingonberry-core mcp <<'JSON'
+{"jsonrpc":"2.0","id":3,"method":"lingonberry_graph_resume","params":{"graph_id":"refactor-review","action":"approve","note":"looks good"}}
+JSON
+```
+
+Node kinds: `Agent` (dispatch to a worker), `Gate` (run a verification command), `HumanCheckpoint` (pause for approval/reject), `NestedGraph` (sub-graph). Edge conditions: `Always`, `GatePassed`, `OutputContains`, `OnFailureRetry`.
+
+Graphs persist in SQLite (`graph_specs` + `graph_executions` tables) and expose `/api/graphs`, `/api/graphs/:id/run`, `/api/graphs/:id/resume`, `/api/graphs/:id/status`, `/api/graphs/:id/export`, `/api/graphs/:id/critical-path`. Pi proxy forwards `x-lingonberry-graph`/`x-lingonberry-run`/`x-lingonberry-node` headers to provider calls.
+
+---
+
+## 7. Task Class → Skill → Gate Mapping
 
 | Task class | Skill | Gate | Example invocation |
 |------------|-------|------|-------------------|
