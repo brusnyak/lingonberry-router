@@ -63,3 +63,13 @@ Exposes 5 compact tools (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_stat
 ```bash
 ./scripts/check.sh
 ```
+
+### Documentation sync (required on every behavior change)
+Before marking a change done, check whether it alters any behavior described in these docs, and update them in the same turn:
+
+- `docs/STUDIO-NEXT.md` — active engineering roadmap and handoff state
+- `ARCHITECTURE_STATE.md` — system model, CLI commands, task class→gate mapping
+- `WORKFLOW.md` — concrete invocation commands
+- `AGENTS.md` — this file (smart_select, gate, eval, and worker contract)
+
+A change that touches `core/src/` behavior without touching the docs that describe it is not done. `./scripts/check.sh` runs the test/eval suite; doc sync is a manual gate you self-enforce before calling it complete.

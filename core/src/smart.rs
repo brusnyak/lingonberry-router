@@ -1,17 +1,20 @@
 //! Model-based selection: word search + NIM embeddings shortlist, one call decides whether a
 //! playbook is needed and one picks it. Off unless `smart_select` is set, because the task text
-//! and asset descriptions leave the machine. Any failure returns `None` (use word search).
+//! and asset descriptions leave the machine. Any failure returns the reason and the caller uses word search.
 
 use crate::storage::SqliteStore;
 use crate::types::SkillIndexEntry;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-const EMBED: &str = "nvidia/nemotron-3.5-embed-8b";
+const EMBED: &str = "nvidia/nemotron-3.5-embed-1b";
 const GATE: &str = PICK;
 const PICK: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 const SHORTLIST: usize = 30;
 const DEADLINE: Duration = Duration::from_secs(4);
+/// If the query embedding is not back by now, the pick runs on the word-search shortlist, which
+/// leaves it time to answer inside `DEADLINE`. (embed-1b p90 0.4 s; embed-8b was p90 5 s.)
+const EMBED_BUDGET: Duration = Duration::from_millis(1500);
 
 const GATE_PROMPT: &str = "Answer NO only if the request is clearly one of: greeting or thanks; asking what a term means; \
 looking up one fact, count or file; arithmetic or unit conversion; a single mechanical edit or command. \
@@ -36,7 +39,11 @@ impl Nim {
             .filter_map(|i| crate::discovery::resolve_key_value(SLOTS[(start + i) % SLOTS.len()]))
             .take(2)
             .collect();
-        (!keys.is_empty()).then(|| Nim { base: "https://integrate.api.nvidia.com/v1".into(), keys })
+        let base = std::env::var("LINGONBERRY_NIM_BASE_URL")
+            .ok()
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "https://integrate.api.nvidia.com/v1".to_string());
+        (!keys.is_empty()).then(|| Nim { base, keys })
     }
 
     /// Returns the JSON body, or the HTTP status on failure (0 for transport errors).
@@ -78,12 +85,12 @@ impl Nim {
         if out.len() == texts.len() { Ok(out) } else { Err(0) }
     }
 
-    async fn chat(&self, model: &str, system: &str, user: &str, max_tokens: u32) -> Option<String> {
+    async fn chat(&self, model: &str, system: &str, user: &str, max_tokens: u32) -> Result<String, u16> {
         let body = serde_json::json!({"model": model, "temperature": 0, "max_tokens": max_tokens,
             "chat_template_kwargs": {"enable_thinking": false},
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]});
-        let json = self.post("chat/completions", body, DEADLINE).await.ok()?;
-        Some(json["choices"][0]["message"]["content"].as_str()?.trim().to_string())
+        let json = self.post("chat/completions", body, DEADLINE).await?;
+        Ok(json["choices"][0]["message"]["content"].as_str().ok_or(0u16)?.trim().to_string())
     }
 }
 
@@ -134,77 +141,123 @@ pub async fn index_vectors(nim: &Nim, store: &SqliteStore) -> (usize, usize) {
     (added, failed)
 }
 
-/// `Some(vec![])` means no playbook is needed; `None` means fall back to word search.
-pub async fn select(nim: &Nim, task: &str, store: &SqliteStore) -> Option<Vec<(SkillIndexEntry, String)>> {
+const GATE_DEADLINE: Duration = Duration::from_secs(2);
+
+/// `Ok(vec![])` means no playbook is needed; `Err` says why to fall back to word search.
+///
+/// The gate runs first with its own short deadline: a slow NIM gate must not kill the pick.
+/// A gate timeout or error counts as "needed" (silence is worse than one extra hint), so the
+/// pick always runs on the word-search shortlist — which needs no embedding at all if the
+/// query embedding is slow.
+pub async fn select(nim: &Nim, task: &str, store: &SqliteStore) -> Result<Vec<(SkillIndexEntry, String)>, String> {
     let task: String = crate::discovery::redact_secrets(task).chars().take(2000).collect();
     let request = format!("Request: {task}");
-    let both = async {
-        let (gate, picked) = tokio::join!(nim.chat(GATE, GATE_PROMPT, &request, 10), pick(nim, &task, store));
-        // An unanswered gate counts as "needed": silence is worse than one extra hint.
-        if gate.is_some_and(|g| g.to_ascii_uppercase().starts_with("NO")) {
-            Some(Vec::new())
-        } else {
-            picked
-        }
-    };
-    tokio::time::timeout(DEADLINE, both).await.ok().flatten()
+
+    // Gate first: quick abstention decision. A slow or erroring gate never blocks the pick.
+    let gate = tokio::time::timeout(GATE_DEADLINE, traced("gate", nim.chat(GATE, GATE_PROMPT, &request, 10)))
+        .await;
+    let abstain = gate
+        .ok()
+        .and_then(|g| g.ok())
+        .map(|s| s.to_ascii_uppercase().starts_with("NO"))
+        .unwrap_or(false);
+    if abstain {
+        return Ok(Vec::new());
+    }
+
+    // Pick on the word-search shortlist within the remaining overall budget.
+    tokio::time::timeout(DEADLINE, pick(nim, &task, store))
+        .await
+        .unwrap_or_else(|_| Err(format!("model step over {}s", DEADLINE.as_secs())))
 }
 
-async fn pick(nim: &Nim, task: &str, store: &SqliteStore) -> Option<Vec<(SkillIndexEntry, String)>> {
+/// Per-call timing on stderr when `LINGONBERRY_SMART_TRACE` is set.
+async fn traced<T>(step: &str, call: impl std::future::Future<Output = Result<T, u16>>) -> Result<T, u16> {
+    let start = std::time::Instant::now();
+    let out = call.await;
+    if std::env::var_os("LINGONBERRY_SMART_TRACE").is_some() {
+        let status = out.as_ref().err().copied().unwrap_or(200);
+        eprintln!("smart {step} {}ms {status}", start.elapsed().as_millis());
+    }
+    out
+}
+
+fn failed(step: &str, status: u16) -> String {
+    match status {
+        0 => format!("{step} call failed (no reply)"),
+        s => format!("{step} call failed (HTTP {s})"),
+    }
+}
+
+/// The first `SHORTLIST` distinct names, in rank order.
+fn unique_names<'a>(ranked: impl Iterator<Item = &'a SkillIndexEntry>) -> Vec<&'a SkillIndexEntry> {
+    let mut seen = std::collections::HashSet::new();
+    ranked.filter(|e| seen.insert(e.name.as_str())).take(SHORTLIST).collect()
+}
+
+async fn pick(nim: &Nim, task: &str, store: &SqliteStore) -> Result<Vec<(SkillIndexEntry, String)>, String> {
     let vectors = store.asset_vectors();
     if vectors.is_empty() {
-        return None;
+        return Err("no embeddings yet (run `skills index`)".into());
     }
-    let mut catalog = store.list_skills_catalog();
+    let catalog = store.list_skills_catalog();
     let lexical = store.search_skills_fts(task, SHORTLIST);
-    let query = nim.embed(&[task.to_string()], "query", DEADLINE).await.ok()?.pop()?;
+    let query = traced("embed", nim.embed(&[task.to_string()], "query", EMBED_BUDGET))
+        .await
+        .ok()
+        .and_then(|mut v| v.pop());
+    let why = if query.is_some() { "model pick" } else { "model pick, word shortlist (embedding slow)" };
     let mut semantic: Vec<(f32, String)> = catalog
         .iter()
+        .filter(|_| query.is_some())
         .filter_map(|e| {
             let v = vectors.get(&doc_key(e))?;
-            Some((v.iter().zip(&query).map(|(a, b)| a * b).sum(), e.id.clone()))
+            Some((v.iter().zip(query.as_ref()?).map(|(a, b)| a * b).sum(), e.id.clone()))
         })
         .collect();
     semantic.sort_by(|a, b| b.0.total_cmp(&a.0));
-    // Reciprocal rank fusion of the two lists.
-    let mut fused: std::collections::BTreeMap<String, f64> = Default::default();
-    for (rank, (_, id)) in semantic.iter().take(SHORTLIST).enumerate() {
-        *fused.entry(id.clone()).or_default() += 1.0 / (60.0 + rank as f64);
-    }
-    for (rank, e) in lexical.iter().enumerate() {
-        *fused.entry(e.id.clone()).or_default() += 1.0 / (60.0 + rank as f64);
-    }
-    let mut order: Vec<(String, f64)> = fused.into_iter().collect();
-    order.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let mut names = std::collections::BTreeSet::new();
-    let mut shortlist = Vec::new();
-    for (id, score) in order {
-        if let Some(i) = catalog.iter().position(|e| e.id == id) {
-            let mut e = catalog.swap_remove(i);
-            if names.insert(e.name.clone()) {
-                e.score = score;
-                shortlist.push(e);
-            }
-        }
-        if shortlist.len() == SHORTLIST {
-            break;
+    // Reciprocal rank fusion by NAME: the same skill is installed in several roots, and fusing by
+    // id split its two ranks and let copies fill the shortlist.
+    let by_id: std::collections::HashMap<&str, &SkillIndexEntry> =
+        catalog.iter().map(|e| (e.id.as_str(), e)).collect();
+    let mut fused: std::collections::BTreeMap<&str, (f64, &SkillIndexEntry)> = Default::default();
+    let semantic = semantic.iter().filter_map(|(_, id)| by_id.get(id.as_str()).copied());
+    for list in [unique_names(lexical.iter()), unique_names(semantic)] {
+        for (rank, e) in list.into_iter().enumerate() {
+            fused.entry(e.name.as_str()).or_insert((0.0, e)).0 += 1.0 / (60.0 + rank as f64);
         }
     }
+    let mut order: Vec<(f64, &SkillIndexEntry)> = fused.into_values().collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let shortlist: Vec<SkillIndexEntry> = order
+        .into_iter()
+        .take(SHORTLIST)
+        .map(|(score, e)| SkillIndexEntry { score, ..e.clone() })
+        .collect();
     let list: Vec<String> = shortlist
         .iter()
         .map(|e| format!("- {}: {}", e.name, e.description.chars().take(200).collect::<String>()))
         .collect();
     let user = format!("Request: {task}\n\nCandidates:\n{}", list.join("\n"));
-    let answer = nim.chat(PICK, PICK_PROMPT, &user, 300).await?;
-    let json = answer.get(answer.find('[')?..=answer.rfind(']')?)?;
-    let picked: Vec<String> = serde_json::from_str(json).ok()?;
+    let answer = traced("pick", nim.chat(PICK, PICK_PROMPT, &user, 300))
+        .await
+        .map_err(|s| failed("pick", s))?;
+    let picked: Vec<String> = answer
+        .find('[')
+        .zip(answer.rfind(']'))
+        .and_then(|(a, b)| answer.get(a..=b))
+        .and_then(|json| serde_json::from_str(json).ok())
+        .ok_or("pick reply was not a list")?;
     let hits: Vec<_> = picked
         .iter()
         .filter_map(|n| shortlist.iter().find(|e| &e.name == n))
         .take(3)
-        .map(|e| (e.clone(), "model pick".to_string()))
+        .map(|e| (e.clone(), why.to_string()))
         .collect();
-    (!hits.is_empty()).then_some(hits)
+    if hits.is_empty() {
+        return Err("pick named no candidate".into());
+    }
+    Ok(hits)
 }
 
 #[cfg(test)]
@@ -214,10 +267,17 @@ mod tests {
     use serde_json::{json, Value};
 
     async fn fake(gate: &'static str, status: u16) -> Nim {
+        fake_with(gate, status, 0).await
+    }
+
+    async fn fake_with(gate: &'static str, status: u16, query_delay_ms: u64) -> Nim {
         let app = Router::new()
             .route(
                 "/embeddings",
-                post(|Json(b): Json<Value>| async move {
+                post(move |Json(b): Json<Value>| async move {
+                    if b["input_type"] == "query" {
+                        tokio::time::sleep(Duration::from_millis(query_delay_ms)).await;
+                    }
                     let n = b["input"].as_array().map_or(0, |a| a.len());
                     let data: Vec<Value> = (0..n).map(|_| json!({"embedding": [1.0, 0.0]})).collect();
                     Json(json!({ "data": data }))
@@ -263,6 +323,38 @@ mod tests {
         let ok = fake("NO", 200).await;
         index_vectors(&ok, &store).await;
         assert!(select(&ok, "hi", &store).await.unwrap().is_empty());
-        assert!(select(&fake("YES", 500).await, "fix it", &store).await.is_none());
+        let err = select(&fake("YES", 500).await, "fix it", &store).await.unwrap_err();
+        assert_eq!(err, "pick call failed (HTTP 500)");
+    }
+
+    #[tokio::test]
+    async fn slow_query_embedding_still_gets_a_model_pick() {
+        let store = store();
+        let nim = fake_with("YES", 200, 3000).await;
+        index_vectors(&nim, &store).await;
+        // "beta" is in the word-search shortlist, so the pick works without the embedding.
+        let hits = select(&nim, "beta", &store).await.unwrap();
+        assert_eq!(hits[0].1, "model pick, word shortlist (embedding slow)");
+    }
+
+    #[test]
+    fn normalize_zero_vector_stays_zero() {
+        assert_eq!(normalize(vec![0.0, 0.0]), vec![0.0, 0.0]);
+        assert_eq!(normalize(vec![0.0; 5]), vec![0.0; 5]);
+    }
+
+    #[test]
+    fn normalize_unit_vector_is_unchanged() {
+        assert_eq!(normalize(vec![1.0, 0.0]), vec![1.0, 0.0]);
+        assert_eq!(normalize(vec![0.0, 1.0]), vec![0.0, 1.0]);
+    }
+
+    #[test]
+    fn normalize_scales_to_unit_length() {
+        let v = normalize(vec![3.0, 4.0]);
+        assert!((v[0] - 0.6).abs() < 1e-6);
+        assert!((v[1] - 0.8).abs() < 1e-6);
+        let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((n - 1.0).abs() < 1e-6);
     }
 }

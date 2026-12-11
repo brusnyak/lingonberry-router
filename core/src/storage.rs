@@ -490,6 +490,9 @@ impl SqliteStore {
     pub fn open_path(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Cross-process CLI vs daemon writes share one db: busy_timeout serializes them
+        // instead of hitting SQLITE_BUSY on concurrent inserts.
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         Self::from_conn(conn, true)
     }
 
@@ -500,7 +503,7 @@ impl SqliteStore {
 
     fn from_conn(conn: Connection, scan_host: bool) -> Result<Self> {
         let _ = conn.execute_batch(
-            "PRAGMA cache_size = -512; PRAGMA temp_store = MEMORY; PRAGMA synchronous = NORMAL;",
+            "PRAGMA cache_size = -512; PRAGMA temp_store = MEMORY; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
         );
         conn.execute_batch(
             "
@@ -3497,6 +3500,77 @@ mod tests {
         assert!(!super::shape_query_terms("fix flaky sqlite concurrency test").1.is_empty());
         assert!(!super::shape_query_terms("find why the sqlite test is flaky").1.is_empty());
         assert!(!super::shape_query_terms("/discuss sqlite locking").1.is_empty());
+    }
+
+    #[test]
+    fn concurrent_writes_to_same_db_are_serialized_without_busy_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("router.db");
+        let a = SqliteStore::open_path(&path).unwrap();
+        let b = SqliteStore::open_path(&path).unwrap();
+
+        let mut handles = Vec::new();
+        for slot in 0..8u64 {
+            let owner = a.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25u64 {
+                    let run = Run {
+                        id: format!("cw-{slot}-{i}"),
+                        created_at: "2026-12-05T00:00:00Z".into(),
+                        worker: "pi:nim".into(),
+                        caller: Some("omp".into()),
+                        key_name: Some("NIM_1".into()),
+                        model: None,
+                        provider: Some("nim".into()),
+                        prompt: format!("prompt {slot}-{i}"),
+                        gate: None,
+                        state: RunState::Done,
+                        pid: None,
+                        os_pid: None,
+                        elapsed_ms: Some(100),
+                        gate_passed: Some(true),
+                        gate_status: Some("passed".into()),
+                        error: None,
+                        output: Some(format!("out {slot}-{i}")),
+                        task_class: Some("general_synthesis".into()),
+                        receipt_id: None,
+                        cooked: None,
+                        steps: vec![],
+                        fanout_group: None,
+                        failover_from: None,
+                        escalation_from: None,
+                        sandbox_tier: None,
+                        complexity_tier: None,
+                        spec_id: None,
+                        tokens_in: Some(10),
+                        tokens_out: Some(20),
+                        cognitive_mode: Some(crate::types::CognitiveMode::Execute),
+                        recall_hits: Vec::new(),
+                        patch_proposal_ids: Vec::new(),
+                        stall_count: 0,
+                        artifact_files: Default::default(),
+                        host: None,
+                        parent_run_id: None,
+                        target: None,
+                        failure_class: None,
+                        log_path: None,
+                        pgid: None,
+                        last_activity_at: None,
+                        execution_timeout_s: None,
+                        worktree_status: None,
+                        worktree_path: None,
+                        cost_tier: None,
+                        budget_approved: None,
+                    };
+                    assert!(owner.insert_run(&run).is_ok(), "insert {slot}-{i} must not fail");
+                }
+            }));
+        }
+        for h in handles { h.join().unwrap(); }
+
+        // The second connection must still be able to read all 200 runs.
+        assert_eq!(a.list_runs().len(), 200);
+        assert_eq!(b.list_runs().len(), 200);
     }
 
     #[test]

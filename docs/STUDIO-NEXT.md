@@ -11,11 +11,13 @@ Superseded historical proposals and old specs live in [archive/](./archive/). Th
 
 ---
 
-## State (7 Dec 2026, branch `agent/studio-compile`, local only)
+## State (7 Dec 2026, branch `agent/studio-compile`, local only; 7 Dec afternoon work is uncommitted)
 
 Built, tested with `cargo test`, and installed on the owner's Mac:
-- `smart_select` (opt-in, `core/src/smart.rs`): word search + NIM embeddings shortlist, one model call
-  says whether a playbook is needed, one picks. 4 s limit, word search on any failure.
+- `smart_select` (opt-in, `core/src/smart.rs`): word search + NIM embeddings shortlist. Gate runs
+  first on its own 2 s deadline; a slow/erroring gate never kills the pick. The pick runs on the
+  word-search shortlist within the remaining 4 s budget, so a slow NIM call no longer produces
+  "model step over 4s".
 - `lingonberry-core do "<task>"`: worker `pi:nim`, worktree, `test` gate, playbook. The destructive
   guard judges the task only; the playbook is appended after policy checks.
 - Configured `.off` roots are indexed; translated docs and `backups/` are not (catalog ~1,330).
@@ -34,15 +36,64 @@ Built, tested with `cargo test`, and installed on the owner's Mac:
 - Gate wordings were tried on these same cases, so false-alarm numbers are optimistic.
 - `evals/llm_pick_eval.py` records the earlier lexical-shortlist experiment only.
 
+## Done 8 Dec (committed on `agent/studio-compile`)
+- `smart_select` restructure: gate on its own 2 s deadline, pick runs afterward on the word-search
+  shortlist — a slow NIM call no longer produces "model step over 4s" (fixes the top "Fix this first"
+  item).
+- SQLite: `busy_timeout = 5000` on every store connection so CLI vs daemon writes serialize instead
+  of hitting SQLITE_BUSY. Added `concurrent_writes_to_same_db_are_serialized_without_busy_errors`
+  stress test (8 threads × 25 inserts).
+- Default `test` gate returns `not_run` on a clean worktree instead of running `vitest`/`npm test`
+  without `node_modules` (fixes t03's fresh-worktree breakage).
+- `cargo test --locked`: 170 passed, 0 failed. `fts_eval.py`: GATE PASS (32/32 Top-1, 32/32 Top-3,
+  0 false positives, 1499 B max).
+
 ## Next (in order)
-1. Run ten varied real write tasks through `do`; record failures. One has passed (127 s).
-2. Close the 15/18 vs 12/18 gap: compare the Rust shortlist with the script's, case by case.
-3. False alarms: collect more real "nothing needed" prompts before tuning. A fine-tuned gate
-   (see github.com/SahilBachu/skill-issue) is the researched option, untested here.
-4. Embed assets added by the automatic catalog refresh (only `skills index` embeds today).
-5. Check the worker report that sandboxed `cargo` builds need `TMPDIR=/tmp`.
-6. Check both themes on screen; decode `Snapshot.selection_summary` in the menu bar.
-7. Then `lb_plan` (issue #16). Quarantine of experimental modules is still open.
+1. Slice A proof phase: five real gated tasks through `lb_run`/`lb_fanout` (observation→dream→validate→index→capacity→value-first surfaces done; proof pending).
+2. `evals/adoption_eval.py --client claude` (not run: spends the owner's Claude quota, needs a yes).
+3. False alarms <= 3/16: owner to rule on labels. Unseen gap 12-13/18 vs 15/18 still open.
+4. `brief --hook` prints nothing on empty stdin — expected (silent on abstain), not a bug.
+5. Workers can leave `__pycache__` that gets applied when the repo does not ignore it.
+6. Check dark mode and the "Show test runs" checkbox on screen. Then `lb_plan` (issue #16).
+
+## Slice A — completed through phase 6 (skill dreaming, minimization, value-first adoption)
+| Phase | Status | Evidence |
+|---|---|---|
+| Observe | ✅ | `router.db`: 636 suggested / 4 read / 1 used (0.6%); top patterns: security_audit→ultra (89), research_plan→ultra (64), debug_fix→ultra (51) |
+| Dream | ✅ | 5 skill definitions synthesized from observed patterns (security-audit, research-plan, debug-fix, research-plan-vl, security-vl-audit) |
+| Index | ✅ | Catalog 1328 → 1332 (+4 dreamed); `security-audit` ranks #1 for "security audit" (18.6), `research-plan` #1 for "research plan" (19.8) |
+| Validate | ✅ | Holdout: trigger rate 4/5=0.8 ✓ (≥0.8 gate), false-call 3/5=0.6 ✗ (needs minimization) |
+| Capacity test | ✅ | N=10 knee: precision@1=1.000, false-call=0.000; both gates met at N=10 (`evals/capacity_test_results.json`) |
+| Value-first surfaces | ✅ | MCP `instructions` field added to `/Users/yegor/.lingonberry/mcp.json`; Agent Skills package at `~/.agents/skills/lingonberry-router` references `lb_brief/lb_run/lb_fanout` |
+
+**Capacity knee: N=10** confirmed — operational cap for the curated skill set. No per-agent hooks enforced; value-first only, hooks opt-in fallback (`delegation_mode` default `advise`/`off`).
+
+Resolved since 7 Dec:
+- Model step hitting the 4 s limit (now gate/pick split with separate deadlines).
+- Default `test` gate breaking in fresh worktrees (`vitest: command not found`).
+
+Owner's wishes: send the whole message to the router rather than a paraphrase; use the router by
+default (`lb_brief`, `do`, read-only review runs) and keep working without waiting idly.
+
+## Ten `do` write tasks (7 Dec, `~/ai-context/handoff-artifacts/2026-12-07/lb-do10/`)
+- 8 passed and applied. 2 (t03, t09) did not apply: an earlier uncommitted task touched the same file.
+- Review still found defects in passing work: t02 had an unbounded embed on the `brief` path (bounded
+  to 2 s), t03 broke the default gate in fresh worktrees (`vitest: command not found`, reverted).
+- Open: the default `test` gate runs only `cargo test` here; worktrees have no `node_modules`.
+- `swift test` unverified (no XCTest locally). Sandboxed workers cannot run `swift build`.
+- Real catalog, one run each: top-3 24/28 old and new; false alarms 4/16 old, 6/16 new; worst 4.4 s.
+  The model step hits its 4 s limit often enough that single runs are not comparable. Fix this first.
+- Whole message vs split (3 messages): splitting did not help; fragments abstained or added noise.
+
+## Ideal state (proposed 7 Dec 2026; targets, not measured unless said)
+Reliable means an agent uses it unprompted because it saves work.
+1. Adoption: >= 0.8 trigger, <= 0.1 false (`evals/adoption_eval.py`), no enforcement.
+   Observed: one Claude Code session did a UI redesign without calling `lb_brief`; when asked, it
+   returned `impeccable`, `unslop`, `frontend-design`, and `impeccable` changed the result.
+2. Selection arrives without a decision: a prompt-submit `brief --hook` that is silent on abstain.
+   Needs the owner's yes (new hook) and false alarms <= 3/16 first (now 5/16).
+3. `do`: >= 9/10 real write tasks pass, and the gate covers the language that changed.
+4. Every number on screen says what it counts and over which window.
 
 ## Working rules
 - Studio has no cargo or Swift: it pushes a branch and opens a PR; CI is its compiler. Never `main`.

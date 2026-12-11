@@ -2306,6 +2306,18 @@ fn take_chars(s: &str, max_chars: usize) -> String {
     format!("{}…", prefix.trim_end())
 }
 
+/// A greeting or acknowledgement carries no task, so there is nothing to select or send anywhere.
+fn is_small_talk(task: &str) -> bool {
+    const WORDS: [&str; 24] = [
+        "ok", "okay", "yes", "no", "sure", "thanks", "thank", "you", "hi", "hello", "hey", "good",
+        "morning", "evening", "night", "great", "nice", "cool", "continue", "proceed", "go", "ahead",
+        "please", "done",
+    ];
+    task.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .all(|w| WORDS.contains(&w.to_lowercase().as_str()))
+}
+
 pub async fn build_brief_response(
     task: &str,
     force_rerank: bool,
@@ -2335,20 +2347,28 @@ pub async fn build_brief_response_with_options(
     record_telemetry: bool,
 ) -> BriefResponse {
     let disc = crate::discovery::scan_discovery();
-    crate::library::refresh_skill_catalog_if_stale(cfg, &disc, trusted_cwd, store);
+    crate::library::refresh_skill_catalog_if_stale(cfg, &disc, trusted_cwd, store).await;
 
     let mut reranked = false;
-    let smart = match cfg.smart_select.then(crate::smart::Nim::from_env).flatten() {
-        Some(nim) => crate::smart::select(&nim, task, store).await,
+    let small_talk = is_small_talk(task);
+    let smart_on = cfg.smart_select && !small_talk;
+    let smart = match smart_on.then(crate::smart::Nim::from_env).flatten() {
+        Some(nim) => Some(crate::smart::select(&nim, task, store).await),
         None => None,
     };
-    let mut matched = match smart {
+    let fallback = match &smart {
+        Some(Err(why)) => Some(why.clone()),
+        None if smart_on => Some("no NIM key".to_string()),
+        _ => None,
+    };
+    let mut matched = match smart.and_then(Result::ok) {
         Some(picked) => {
             reranked = true;
             picked
         }
+        None if small_talk => Vec::new(),
         None => {
-            let candidate_limit = if force_rerank { 8 } else { 3 };
+            let candidate_limit = if force_rerank { 8 } else { 6 };
             let mut lexical = store.search_skills_brief(task, candidate_limit);
             if let Some(reordered) = nim_rerank_candidates(task, &lexical, cfg, force_rerank).await {
                 lexical = reordered;
@@ -2357,6 +2377,9 @@ pub async fn build_brief_response_with_options(
             lexical
         }
     };
+    // A skill and its slash command share a name: keep the first so three hits are three choices.
+    let mut seen = std::collections::HashSet::new();
+    matched.retain(|(entry, _)| seen.insert(entry.name.to_lowercase()));
     matched.truncate(3);
 
     let hits: Vec<BriefHit> = matched
@@ -2401,6 +2424,7 @@ pub async fn build_brief_response_with_options(
         abstained: hits.is_empty(),
         hits,
         reranked,
+        fallback,
         past_failures,
     }
 }
@@ -3494,6 +3518,7 @@ mod tests {
                 gate: Some("test".into()),
             }],
             reranked: false,
+            fallback: None,
             past_failures: vec![],
         };
         let txt = format_brief_hook_text(&resp).unwrap();
@@ -3616,6 +3641,17 @@ Before spawning: (1) if an agent/skill above fits, set subagent_type to it or lo
             "additionalContext": guidance
         }
     }))
+}
+
+#[cfg(test)]
+mod small_talk_tests {
+    #[test]
+    fn small_talk_is_only_whole_messages_of_chatter() {
+        assert!(super::is_small_talk("ok continue"));
+        assert!(super::is_small_talk("Good morning!"));
+        assert!(!super::is_small_talk("ok continue the refactor"));
+        assert!(!super::is_small_talk("fix it"));
+    }
 }
 
 /// End-to-end routing validation for Slice B capability-based routing.

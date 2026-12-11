@@ -13,13 +13,13 @@ struct ThemePalette {
         self.isDark = (colorScheme == .dark)
     }
 
-    var bg: Color        { isDark ? Color(0x141012) : Color(0xFBF8F7) }
-    var card: Color      { isDark ? Color(0x1C1618) : Color(0xFFFFFF) }
-    var card2: Color     { isDark ? Color(0x251D20) : Color(0xF3EEEC) }
-    var text: Color      { isDark ? Color(0xF4ECEE) : Color(0x1D1618) }
-    var textMuted: Color { isDark ? Color(0xB3A6AA) : Color(0x5D5256) }
-    var textDim: Color   { isDark ? Color(0x8C7F83) : Color(0x8A7E82) }
-    var accent: Color    { isDark ? Color(0xFF5578) : Color(0xB81D45) }
+    var bg: Color        { isDark ? Color(0x111315) : Color(0xF7F8FA) }
+    var card: Color      { isDark ? Color(0x181B1F) : Color(0xFFFFFF) }
+    var card2: Color     { isDark ? Color(0x22262C) : Color(0xEFF1F4) }
+    var text: Color      { isDark ? Color(0xEDEFF2) : Color(0x16191D) }
+    var textMuted: Color { isDark ? Color(0xA8AFB9) : Color(0x505863) }
+    var textDim: Color   { isDark ? Color(0x8D95A0) : Color(0x666E79) }
+    var accent: Color    { isDark ? Color(0x6EA8FF) : Color(0x2563EB) }
     var ok: Color        { isDark ? Color(0x6FD3A0) : Color(0x1F7A4D) }
     var warn: Color      { isDark ? Color(0xE8B45A) : Color(0x8A5A00) }
     var err: Color       { isDark ? Color(0xFF8A65) : Color(0xB3261E) }

@@ -27,6 +27,7 @@ struct Snapshot: Codable {
     let indexed_skills_count: Int?
     let prompt_templates_count: Int?
     let hermes: HermesLearningSummary?
+    let selection_summary: SelectionSummary?
 }
 
 struct Overview: Codable {
@@ -1052,6 +1053,59 @@ struct HermesLearningSummary: Codable {
     let stalled_runs_detected: Int
     let priors: [RoutingPrior]
     let proposals: [SkillPatchProposal]
+}
+
+/// Mirrors core/src/types.rs SelectionSummary (serde snake_case).
+struct SelectionSummary: Codable, Equatable {
+    let skills: Int
+    let commands: Int
+    let hooks: Int
+    let loops: Int
+    let agents: Int
+    let prompts: Int
+    let suggested_total: Int
+    let read_total: Int
+    /// Defaults to empty when absent, matching Rust #[serde(default)].
+    let recent_events: [SelectionEventRow]
+
+    enum CodingKeys: String, CodingKey {
+        case skills, commands, hooks, loops, agents, prompts, suggested_total, read_total, recent_events
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        skills = try c.decode(Int.self, forKey: .skills)
+        commands = try c.decode(Int.self, forKey: .commands)
+        hooks = try c.decode(Int.self, forKey: .hooks)
+        loops = try c.decode(Int.self, forKey: .loops)
+        agents = try c.decode(Int.self, forKey: .agents)
+        prompts = try c.decode(Int.self, forKey: .prompts)
+        suggested_total = try c.decode(Int.self, forKey: .suggested_total)
+        read_total = try c.decode(Int.self, forKey: .read_total)
+        recent_events = (try? c.decode([SelectionEventRow].self, forKey: .recent_events)) ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(skills, forKey: .skills)
+        try c.encode(commands, forKey: .commands)
+        try c.encode(hooks, forKey: .hooks)
+        try c.encode(loops, forKey: .loops)
+        try c.encode(agents, forKey: .agents)
+        try c.encode(prompts, forKey: .prompts)
+        try c.encode(suggested_total, forKey: .suggested_total)
+        try c.encode(read_total, forKey: .read_total)
+        try c.encode(recent_events, forKey: .recent_events)
+    }
+}
+
+/// Mirrors core/src/types.rs SelectionEventRow.
+struct SelectionEventRow: Codable, Equatable {
+    let ts: Double
+    let event_kind: String // "suggested" | "read"
+    let skill_name: String?
+    let skill_id: String?
+    let query_preview: String?
 }
 
 struct HermesActionResponse: Codable {

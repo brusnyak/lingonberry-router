@@ -4,6 +4,7 @@ import {
   createGraphSpec,
   fetchCheckReport,
   fetchDoctor,
+  getDefaultSkillVaults,
   fetchPrompts,
   loadRouterState,
   readSkill,
@@ -106,6 +107,15 @@ describe('routerClient static-preview sandbox & API contracts', () => {
     const created = validState.snapshot.graphs![0];
     const runningState = await runGraphSpec(created.id);
     expect(runningState.snapshot.graph_executions?.[0].graph_id).toBe(created.id);
+  });
+
+  it('returns the default skill vault paths as an immutable copy', () => {
+    const vaults = getDefaultSkillVaults();
+    expect(vaults).toEqual(['~/.agent-skills', '~/.lingonberry/harness/skills', '~/cold-skills-vault']);
+    expect(Array.isArray(vaults)).toBe(true);
+    // mutating the result must not affect the sandbox or subsequent calls
+    vaults.push('~/should-not-leak');
+    expect(getDefaultSkillVaults()).toEqual(['~/.agent-skills', '~/.lingonberry/harness/skills', '~/cold-skills-vault']);
   });
 
   it('audits workspace context bloat and reversibly archives/restores stale skills', async () => {

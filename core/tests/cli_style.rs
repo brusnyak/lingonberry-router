@@ -31,3 +31,13 @@ fn colour_output_uses_berry_truecolor_and_resets() {
 fn abstain_says_nothing_needed() {
     assert!(render_brief(&resp(true), false).contains("no playbook needed"));
 }
+
+#[test]
+fn fallback_reason_is_shown_even_when_abstaining() {
+    for abstained in [false, true] {
+        let mut r = resp(abstained);
+        r.fallback = Some("model step over 4s".into());
+        let out = render_brief(&r, false);
+        assert!(out.contains("word search: model step over 4s"), "{out}");
+    }
+}

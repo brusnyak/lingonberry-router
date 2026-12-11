@@ -1178,6 +1178,9 @@ pub struct BriefResponse {
     pub hits: Vec<BriefHit>,
     pub abstained: bool,
     pub reranked: bool,
+    /// Why `smart_select` was on but word search answered instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub past_failures: Vec<BriefFailureHint>,
 }

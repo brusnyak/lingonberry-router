@@ -575,10 +575,24 @@ impl WorktreeHandle {
                 let name = self.worktree_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "run".into());
                 let patch = dir.join(format!("{name}.patch"));
                 let _ = std::fs::write(&patch, &diff.stdout);
+                // `--3way` refuses a file with uncommitted edits, so only advise what will work.
+                let fits = worktree_output(
+                    Command::new("git").args(["apply", "--check"]).current_dir(&self.repo_root),
+                    Some(&diff.stdout),
+                )
+                .is_ok_and(|o| o.status.success());
+                let next = if fits {
+                    format!("the hunks do not collide: `git apply {}`", patch.display())
+                } else {
+                    format!(
+                        "the same lines were edited: commit your changes, then `git apply --3way {}`",
+                        patch.display()
+                    )
+                };
                 return Err(format!(
-                    "worktree changes overlap uncommitted base edits ({}); patch saved to {}; apply with `git apply --3way {}`",
+                    "worktree changes overlap uncommitted base edits ({}), probably from an earlier task; \
+                     nothing was applied and the gate did not see those edits. Patch saved to {}; {next}",
                     overlap.iter().take(3).map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
-                    patch.display(),
                     patch.display()
                 ));
             }
@@ -626,6 +640,99 @@ pub struct GateOutcome {
     pub detail: String,
 }
 
+fn git_lines(cwd: &Path, args: &[&str]) -> Vec<String> {
+    Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).split('\0').filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Checks for the languages with uncommitted changes under `cwd`, joined into one shell command.
+/// `None` (nothing changed, or only files without a checker) keeps the manifest default.
+fn changed_language_checks(cwd: &Path) -> Option<String> {
+    let mut files = git_lines(cwd, &["diff", "--name-only", "--relative", "--diff-filter=d", "-z", "HEAD"]);
+    files.extend(git_lines(cwd, &["ls-files", "--others", "--exclude-standard", "-z"]));
+    let has = |exts: &[&str]| {
+        files.iter().any(|f| Path::new(f).extension().and_then(|e| e.to_str()).is_some_and(|e| exts.contains(&e)))
+    };
+    let mut checks = Vec::new();
+    if has(&["rs"]) || files.iter().any(|f| f.ends_with("Cargo.toml")) {
+        if cwd.join("Cargo.toml").exists() {
+            checks.push("cargo test".to_string());
+        } else if cwd.join("core/Cargo.toml").exists() {
+            checks.push("cargo test --manifest-path core/Cargo.toml".to_string());
+        }
+    }
+    if has(&["ts", "tsx", "js", "jsx", "mjs", "cjs"]) {
+        if let Some(pkg) = std::fs::read_to_string(cwd.join("package.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        {
+            // Test runners strip types, so a type error passes `npm test`; run `lint` too if defined.
+            if pkg["scripts"]["lint"].is_string() {
+                checks.push("npm run lint".to_string());
+            }
+            if pkg["scripts"]["test"].is_string() {
+                checks.push("npm test".to_string());
+            }
+        }
+    }
+    let python: Vec<String> = files.iter().filter(|f| f.ends_with(".py")).map(|f| sh_quote(f)).collect();
+    if !python.is_empty() {
+        // Syntax only (writes no __pycache__): no test runner can be assumed.
+        checks.push(format!(
+            "python3 -I -c 'import sys,tokenize\nfor f in sys.argv[1:]: compile(tokenize.open(f).read(), f, \"exec\")' {}",
+            python.join(" ")
+        ));
+    }
+    let swift: std::collections::BTreeSet<&Path> = files
+        .iter()
+        .filter(|f| f.ends_with(".swift"))
+        .filter_map(|f| Path::new(f).ancestors().skip(1).find(|d| cwd.join(d).join("Package.swift").exists()))
+        .collect();
+    for dir in swift {
+        let dir = if dir.as_os_str().is_empty() { "." } else { dir.to_str()? };
+        checks.push(format!("swift build --package-path {}", sh_quote(dir)));
+    }
+    (!checks.is_empty()).then(|| checks.join(" && "))
+}
+
+/// A fresh worktree has no `node_modules`; borrow the main checkout's for the length of the gate.
+/// The link is removed on drop: `.gitignore`'s `node_modules/` does not match a symlink.
+struct BorrowedModules(PathBuf);
+
+impl BorrowedModules {
+    fn link(cwd: &Path) -> Option<Self> {
+        let link = cwd.join("node_modules");
+        if !cwd.join("package.json").exists() || link.symlink_metadata().is_ok() {
+            return None;
+        }
+        let top = git_lines(cwd, &["rev-parse", "--show-prefix"]).first().map(|p| p.trim().to_string()).unwrap_or_default();
+        let common = git_lines(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        let source = Path::new(common.first()?.trim()).parent()?.join(top).join("node_modules");
+        if !source.is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&source, &link).ok()?;
+        Some(Self(link))
+    }
+}
+
+impl Drop for BorrowedModules {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Executes a real verification gate command in `cwd`.
 /// Never marks `passed` without an actual exit code 0 execution.
 pub fn execute_verification_gate(gate_spec: Option<&str>, cwd: &Path) -> GateOutcome {
@@ -635,6 +742,22 @@ pub fn execute_verification_gate(gate_spec: Option<&str>, cwd: &Path) -> GateOut
             passed: None,
             detail: "no verification gate requested".into(),
         };
+    };
+
+    let _modules = BorrowedModules::link(cwd);
+    let by_language = (spec == "test").then(|| changed_language_checks(cwd)).flatten();
+    let spec = match by_language.as_deref() {
+        Some(s) => s,
+        None if spec == "test" => {
+            // Nothing changed: nothing to verify. Don't run a test command that can
+            // fail on a fresh worktree with no node_modules / target dir.
+            return GateOutcome {
+                status: "not_run",
+                passed: None,
+                detail: "no language-specific changes to verify".into(),
+            };
+        }
+        None => spec,
     };
 
     let (program, args): (&str, Vec<&str>) = match spec {
@@ -787,6 +910,16 @@ mod tests {
     }
 
     #[test]
+    fn not_run_gate_for_none_and_none_spec() {
+        for spec in [None, Some("none"), Some("  none  ")] {
+            let out = execute_verification_gate(spec, Path::new("."));
+            assert_eq!(out.status, "not_run", "spec={spec:?}");
+            assert_eq!(out.passed, None, "spec={spec:?}");
+            assert_eq!(out.detail, "no verification gate requested", "spec={spec:?}");
+        }
+    }
+
+    #[test]
     fn cost_tier_defaults_conservative_for_paid_providers() {
         assert_eq!(infer_cost_tier("nim", None), KeyCostTier::FreeTier);
         assert_eq!(infer_cost_tier("groq", None), KeyCostTier::FreeTier);
@@ -826,5 +959,75 @@ mod tests {
         wt.apply_to_base().unwrap();
         let merged = std::fs::read_to_string(repo.join("notes.txt")).unwrap();
         assert!(merged.contains("added by worker"));
+    }
+}
+
+#[cfg(test)]
+mod gate_language_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn test_gate_checks_the_changed_language_and_borrows_node_modules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+        std::fs::write(repo.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{"scripts":{"lint":"true","test":"test -d node_modules"}}"#,
+        )
+        .unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        git(&repo, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap(), "HEAD"]);
+        assert_eq!(changed_language_checks(&wt), None);
+
+        std::fs::write(wt.join("a b's.py"), "def broken(:\n").unwrap();
+        let out = execute_verification_gate(Some("test"), &wt);
+        assert_eq!(out.status, "failed", "{}", out.detail);
+
+        std::fs::remove_file(wt.join("a b's.py")).unwrap();
+        std::fs::write(wt.join("x.ts"), "export {}\n").unwrap();
+        assert_eq!(changed_language_checks(&wt).as_deref(), Some("npm run lint && npm test"));
+        let out = execute_verification_gate(Some("test"), &wt);
+        assert_eq!(out.status, "passed", "{}", out.detail);
+        assert!(wt.join("node_modules").symlink_metadata().is_err(), "link must not reach the patch");
+    }
+
+    #[test]
+    fn overlapping_apply_advises_a_command_that_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("wt-overlap-test");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("f"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        git(&repo, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap(), "HEAD"]);
+        std::fs::write(wt.join("f"), "1\n2\n3\n4\n5\n6\n7\n8\nnine\n").unwrap();
+        std::fs::write(repo.join("f"), "one\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
+        let handle = WorktreeHandle { repo_root: repo.clone(), worktree_path: wt };
+        let err = handle.apply_to_base().unwrap_err();
+        let command = err.split('`').rev().nth(1).unwrap();
+        assert!(command.starts_with("git apply /"), "{err}");
+        let patch = command.trim_start_matches("git apply ");
+        git(&repo, &["apply", patch]);
+        assert_eq!(std::fs::read_to_string(repo.join("f")).unwrap(), "one\n2\n3\n4\n5\n6\n7\n8\nnine\n");
+        std::fs::remove_file(patch).unwrap();
     }
 }

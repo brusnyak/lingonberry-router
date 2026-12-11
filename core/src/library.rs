@@ -796,41 +796,55 @@ fn max_dir_mtime_secs(root: &Path, depth: usize) -> f64 {
 
 /// Refreshes the SQLite catalog when empty or when any configured asset root has newer mtime
 /// than the last recorded catalog sync (or when workspace trust brings new local assets).
-pub fn refresh_skill_catalog_if_stale(
+pub async fn refresh_skill_catalog_if_stale(
     cfg: &Config,
     disc: &DiscoveryData,
     trusted_cwd: Option<&Path>,
     store: &SqliteStore,
 ) {
-    if store.count_skills() == 0 {
-        let _ = index_skill_catalog(cfg, disc, trusted_cwd, store);
+    let needs_index = store.count_skills() == 0
+        || {
+            let last_sync = store.skills_catalog_sync_ts().unwrap_or(0.0);
+            let mut roots: Vec<PathBuf> = cfg
+                .skill_vault_paths
+                .iter()
+                .chain(cfg.user_asset_roots.iter())
+                .map(|p| expand_tilde(p))
+                .collect();
+            for lib in &disc.library_dirs {
+                roots.push(PathBuf::from(lib));
+            }
+            if let Some(cwd) = trusted_cwd {
+                roots.push(cwd.join(".lingonberry"));
+                roots.push(cwd.join(".claude"));
+                roots.push(cwd.join(".agents").join("skills"));
+            }
+            roots.push(archive_skills_root());
+
+            let latest_mtime = roots
+                .iter()
+                .filter(|r| r.exists())
+                .map(|r| max_dir_mtime_secs(r, 0))
+                .fold(0.0f64, f64::max);
+
+            latest_mtime > last_sync + 0.05
+        };
+
+    if !needs_index {
         return;
     }
-    let last_sync = store.skills_catalog_sync_ts().unwrap_or(0.0);
-    let mut roots: Vec<PathBuf> = cfg
-        .skill_vault_paths
-        .iter()
-        .chain(cfg.user_asset_roots.iter())
-        .map(|p| expand_tilde(p))
-        .collect();
-    for lib in &disc.library_dirs {
-        roots.push(PathBuf::from(lib));
-    }
-    if let Some(cwd) = trusted_cwd {
-        roots.push(cwd.join(".lingonberry"));
-        roots.push(cwd.join(".claude"));
-        roots.push(cwd.join(".agents").join("skills"));
-    }
-    roots.push(archive_skills_root());
+    let _ = index_skill_catalog(cfg, disc, trusted_cwd, store);
 
-    let latest_mtime = roots
-        .iter()
-        .filter(|r| r.exists())
-        .map(|r| max_dir_mtime_secs(r, 0))
-        .fold(0.0f64, f64::max);
-
-    if latest_mtime > last_sync + 0.05 {
-        let _ = index_skill_catalog(cfg, disc, trusted_cwd, store);
+    // Embed what the refresh added. This sits on the `brief` path, so it is bounded:
+    // finished batches are kept, and `skills index` embeds whatever is left.
+    if cfg.smart_select {
+        if let Some(nim) = crate::smart::Nim::from_env() {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::smart::index_vectors(&nim, store),
+            )
+            .await;
+        }
     }
 }
 
@@ -1387,5 +1401,76 @@ mod tests {
         for dir in skip {
             assert!(!found.iter().any(|f| f.contains(dir)), "indexed {dir}: {found:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn refresh_skill_catalog_embeds_new_assets_when_smart_select_enabled() {
+        use axum::{routing::post, Json, Router};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(
+            vault.join("fix-flaky-tests.md"),
+            "---\nname: fix-flaky-tests\ndescription: Diagnose and repair flaky sqlite concurrency tests\ntags: [sqlite, testing]\n---\nBody\n",
+        )
+        .unwrap();
+
+        // Fake NIM embedding endpoint.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/embeddings",
+            post(|Json(b): Json<serde_json::Value>| async move {
+                let n = b["input"].as_array().map_or(0, |a| a.len());
+                let data: Vec<serde_json::Value> =
+                    (0..n).map(|_| serde_json::json!({"embedding": [0.5, 0.5]})).collect();
+                Json(serde_json::json!({ "data": data }))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        std::env::set_var("LINGONBERRY_NIM_BASE_URL", &base);
+        std::env::set_var("NIM_1", "test-key");
+
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+
+        // smart_select on: refresh indexes the new asset and embeds it.
+        let mut cfg = Config::default();
+        cfg.smart_select = true;
+        cfg.skill_vault_paths = vec![vault.to_string_lossy().into_owned()];
+        cfg.user_asset_roots = Vec::new();
+        let store = SqliteStore::open_in_memory().unwrap();
+        assert!(store.asset_vectors().is_empty());
+        refresh_skill_catalog_if_stale(&cfg, &disc, None, &store).await;
+        assert!(!store.asset_vectors().is_empty(), "assets added by the refresh must be embedded");
+
+        let count = store.asset_vectors().len();
+        refresh_skill_catalog_if_stale(&cfg, &disc, None, &store).await;
+        assert_eq!(
+            store.asset_vectors().len(),
+            count,
+            "re-refresh does not duplicate embeddings"
+        );
+
+        // smart_select off: catalog is indexed but nothing is embedded.
+        let mut cfg_off = cfg.clone();
+        cfg_off.smart_select = false;
+        let store_off = SqliteStore::open_in_memory().unwrap();
+        refresh_skill_catalog_if_stale(&cfg_off, &disc, None, &store_off).await;
+        assert_eq!(store_off.list_skills_catalog().len(), 1, "catalog still indexed");
+        assert!(store_off.asset_vectors().is_empty(), "no embeddings without smart_select");
+
+        std::env::remove_var("LINGONBERRY_NIM_BASE_URL");
+        std::env::remove_var("NIM_1");
     }
 }

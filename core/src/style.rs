@@ -40,6 +40,16 @@ fn truncate(s: &str, max: usize) -> String {
 /// and kind tags are dimmed. When `color` is false no ANSI escape codes are
 /// emitted. Every line is kept at or under `MAX_WIDTH` columns.
 pub fn render_brief(resp: &crate::types::BriefResponse, color: bool) -> String {
+    let mut out = render_hits(resp, color);
+    if let Some(why) = &resp.fallback {
+        let (_, dim, reset) = codes(color);
+        let room = MAX_WIDTH.saturating_sub(dim.len() + reset.len());
+        out.push_str(&format!("{dim}{}{reset}\n", truncate(&format!("word search: {why}"), room)));
+    }
+    out
+}
+
+fn render_hits(resp: &crate::types::BriefResponse, color: bool) -> String {
     let (berry, dim, reset) = codes(color);
 
     if resp.abstained || resp.hits.is_empty() {

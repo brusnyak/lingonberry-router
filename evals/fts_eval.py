@@ -24,7 +24,7 @@ from lingonberry_cli_provider import (
 QUERIES_PATH = ROOT / "queries.json"
 
 
-def run_benchmark(use_rerank: bool = False) -> int:
+def run_benchmark(use_rerank: bool = False, json_out: bool = False) -> int:
     bin_path = resolve_binary()
     catalog = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
     queries = json.loads(QUERIES_PATH.read_text(encoding="utf-8"))
@@ -70,17 +70,7 @@ def run_benchmark(use_rerank: bool = False) -> int:
         shutil.rmtree(root_dir, ignore_errors=True)
 
     pos_rate = (top3 / len(pos)) * 100.0 if pos else 0.0
-    print(f"Binary: {bin_path}")
-    print(f"Catalog items: {len(catalog)} (skills/commands/hooks/loops/agents)")
-    print(
-        f"Positive queries: {len(pos)} | Top-1: {top1}/{len(pos)} ({top1/len(pos)*100:.1f}%) | Top-3: {top3}/{len(pos)} ({pos_rate:.1f}%)"
-    )
-    print(f"No-skill queries: {len(neg)} | False positives: {len(false_pos)}/{len(neg)}")
-    print(f"Max brief payload: {max_bytes} bytes (<1500 target) | Total time: {elapsed_ms:.2f} ms")
-    if pos_misses:
-        print("Positive misses:", pos_misses)
-    if false_pos:
-        print("False positives:", false_pos)
+    top1_rate = (top1 / len(pos)) * 100.0 if pos else 0.0
 
     ok = pos_rate >= 90.0 and len(false_pos) <= 2 and max_bytes <= 1500
     print("GATE:", "PASS" if ok else "FAIL")

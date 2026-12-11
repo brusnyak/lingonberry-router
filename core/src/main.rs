@@ -486,6 +486,7 @@ async fn run_subcommand(
             parent_run_id: None,
             cwd,
             fnox_profiles: profiles,
+            playbook,
             ..Default::default()
         },
     );
@@ -830,9 +831,9 @@ async fn main() -> Result<()> {
 
             let resp = build_brief_response(&task, false, &cfg, &store).await;
             let prompt = task;
-            let playbook: Option<String> = resp
-                .hits
-                .first()
+            let picked = resp.hits.first().cloned();
+            let playbook: Option<String> = picked
+                .as_ref()
                 .and_then(|hit| std::fs::read_to_string(&hit.path).ok())
                 .map(|text| text.chars().take(4000).collect());
 
@@ -849,6 +850,15 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
+            let log = |event: &str| {
+                if let (Some(hit), Some(_)) = (&picked, &playbook) {
+                    if std::env::var("LINGONBERRY_NO_TELEMETRY").as_deref() != Ok("1") {
+                        let _ = store.log_skill_event(event, Some("do"), Some(&hit.id), Some(&hit.name));
+                    }
+                }
+            };
+            log("read");
+            let gated = gate.is_some();
             run_subcommand(
                 false,
                 None,
@@ -867,9 +877,13 @@ async fn main() -> Result<()> {
                 model,
                 cwd,
                 vec![],
-                playbook,
+                playbook.clone(),
             )
-            .await?
+            .await?;
+            // `run_subcommand` exits the process unless the run finished.
+            if gated {
+                log("used");
+            }
         }
         Commands::Fanout {
             worker,
@@ -1295,7 +1309,12 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            let cfg = load_config()?;
+            let mut cfg = load_config()?;
+            // A hook runs on every prompt: word search only, so nothing leaves the machine or waits.
+            let rerank = rerank && !hook;
+            if hook {
+                cfg.smart_select = false;
+            }
             let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
             let resp = build_brief_response(&resolved_task, rerank, &cfg, &store).await;
             if hook {
