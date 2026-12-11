@@ -955,6 +955,7 @@ final class RouterStore: ObservableObject {
         (overnight?.tickets ?? []).filter { $0.status == "pending_approval" || $0.status == "pending" }
     }
     var hermesSummary: HermesLearningSummary? { snapshot?.hermes }
+    var selectionSummary: SelectionSummary? { snapshot?.selection_summary }
     var pendingProposals: [SkillPatchProposal] {
         (hermesSummary?.proposals ?? []).filter { $0.status == "pending" }
     }

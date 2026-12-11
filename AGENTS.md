@@ -25,6 +25,7 @@ lingonberry-core run "Review auth guard" --worker pi:nim --model nvidia/nemotron
 | `discover` | Print discovered agents, keys, providers, and workers |
 | `route "<prompt>" [--read-only]` | Compute routing receipt (dry-run) |
 | `run "<prompt>" [--worker] [--model] [--gate]` | Execute task (`done` requires passing gate; ungated finishes as `unverified`) |
+| `do "<task>" [--read-only] [--gate] [--dry-run]` | Plain delegation: fills worker (`pi:nim`), isolated worktree, `test` gate, playbook |
 | `fanout "<p1>" "<p2>" [--worker] [--model]` | Parallel dispatch honoring explicit `--worker`/`--model` |
 | `inspect <run-id>` / `kill <id\|pid>` | Inspect full logs/diff or terminate active run (`killed`) |
 | `serve [addr]` | Loopback HTTP daemon (`127.0.0.1:8799`, bearer-protected `/api/*`) |
@@ -41,6 +42,8 @@ pi:groq        → llama-3.3-70b-versatile / llama-3.1-8b-instant
 pi:openrouter  → openrouter/auto (metered_paid, requires --approve)
 claude, codex, opencode, kilo, omp  → Local CLIs (own auth)
 ```
+
+Setting `smart_select` to true in the router config lets NVIDIA NIM models choose skills in `brief` (task text and asset descriptions leave the machine). Any failure falls back to word search.
 
 ## Lean MCP Surface (5 Tools)
 Configure once (or via **Setup → Self-Config**):
@@ -60,3 +63,13 @@ Exposes 5 compact tools (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_stat
 ```bash
 ./scripts/check.sh
 ```
+
+### Documentation sync (required on every behavior change)
+Before marking a change done, check whether it alters any behavior described in these docs, and update them in the same turn:
+
+- `docs/STUDIO-NEXT.md` — active engineering roadmap and handoff state
+- `ARCHITECTURE_STATE.md` — system model, CLI commands, task class→gate mapping
+- `WORKFLOW.md` — concrete invocation commands
+- `AGENTS.md` — this file (smart_select, gate, eval, and worker contract)
+
+A change that touches `core/src/` behavior without touching the docs that describe it is not done. `./scripts/check.sh` runs the test/eval suite; doc sync is a manual gate you self-enforce before calling it complete.

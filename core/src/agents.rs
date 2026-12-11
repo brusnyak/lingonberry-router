@@ -273,6 +273,72 @@ pub fn preference_score(w: &DiscoveredWorker) -> f64 {
     base + tier_bonus
 }
 
+/// Resolve required + preferred capabilities from the declarative catalog's
+/// task_policy, falling back to None when no entry matches the task class.
+fn catalog_task_policy(
+    catalog: &crate::types::CapabilitiesCatalog,
+    task_class: &str,
+) -> Option<(Vec<String>, Vec<String>)> {
+    catalog
+        .task_policy
+        .iter()
+        .find(|p| p.task_class == task_class)
+        .map(|p| (p.required.clone(), p.preferred.clone()))
+}
+
+/// Match a discovered worker to its catalog declaration.
+/// Priority: exact id match, then agent+provider pair, then provider alone.
+fn catalog_worker_decl<'a>(
+    catalog: &'a crate::types::CapabilitiesCatalog,
+    worker: &DiscoveredWorker,
+) -> Option<&'a crate::types::CapabilityWorkerDecl> {
+    catalog
+        .workers
+        .iter()
+        .find(|d| d.id.as_deref() == Some(&worker.id))
+        .or_else(|| {
+            catalog.workers.iter().find(|d| {
+                d.agent.as_deref() == Some(&worker.agent)
+                    && d.provider.as_deref() == Some(&worker.provider)
+            })
+        })
+        .or_else(|| {
+            catalog
+                .workers
+                .iter()
+                .find(|d| d.provider.as_deref() == Some(&worker.provider))
+        })
+}
+
+/// Resolve the effective cost tier for a worker: catalog declaration overrides
+/// the discovered/inferred tier.
+pub(crate) fn catalog_worker_cost_tier(
+    catalog: &crate::types::CapabilitiesCatalog,
+    worker_id: &str,
+    agent: &str,
+    inferred: KeyCostTier,
+) -> KeyCostTier {
+    let decl_id = catalog.workers.iter().find(|d| d.id.as_deref() == Some(worker_id));
+    let decl_agent = catalog.workers.iter().find(|d| d.agent.as_deref() == Some(agent));
+    for decl in decl_id.into_iter().chain(decl_agent) {
+        if let Some(tier_str) = &decl.cost_tier {
+            return KeyCostTier::from_str(tier_str);
+        }
+    }
+    inferred
+}
+
+/// True when the worker's cost tier is strictly above the declared ceiling.
+fn tier_above_ceiling(worker_tier: KeyCostTier, ceiling_tier: KeyCostTier) -> bool {
+    // Local < FreeTier < MeteredPaid by ordinal.
+    let rank = |t: KeyCostTier| match t {
+        KeyCostTier::Local => 0,
+        KeyCostTier::FreeTier => 1,
+        KeyCostTier::MeteredPaid => 2,
+    };
+    rank(worker_tier) > rank(ceiling_tier)
+}
+
 fn scan_local_skills(library_dirs: &[String]) -> Vec<DiscoveredSkill> {
     let mut skills = Vec::new();
     for dir in library_dirs {
@@ -672,7 +738,7 @@ pub fn validate_explicit_worker_policy_with_mode(
         return Err(ReceiptExclusion {
             candidate_id: worker.id.clone(),
             code: "DESTRUCTIVE_NEEDS_APPROVAL".into(),
-            evidence: "destructive prompt requires owner approval (--approve)".into(),
+            evidence: "destructive prompt requires owner approval (--approve) next: do not rephrase to evade this guard; if the work only reads, rerun with --read-only; otherwise report the exact command to the owner and ask, or propose a rule change; continue independent work meanwhile.".into(),
         });
     }
     if destructive && !worker.write_access {
@@ -706,6 +772,7 @@ pub fn route_prompt(
     caller: Option<&str>,
     discovery: &DiscoveryData,
     registry: &Registry,
+    cfg: &Config,
     use_worktree: bool,
 ) -> Receipt {
     route_prompt_with_budget(
@@ -714,6 +781,7 @@ pub fn route_prompt(
         caller,
         discovery,
         registry,
+        cfg,
         use_worktree,
         true,
         false,
@@ -726,6 +794,7 @@ pub fn route_prompt_with(
     caller: Option<&str>,
     discovery: &DiscoveryData,
     registry: &Registry,
+    cfg: &Config,
     use_worktree: bool,
     allow_keys: bool,
 ) -> Receipt {
@@ -735,6 +804,7 @@ pub fn route_prompt_with(
         caller,
         discovery,
         registry,
+        cfg,
         use_worktree,
         allow_keys,
         false,
@@ -748,6 +818,7 @@ pub fn route_prompt_with_budget(
     caller: Option<&str>,
     discovery: &DiscoveryData,
     registry: &Registry,
+    cfg: &Config,
     use_worktree: bool,
     allow_keys: bool,
     allow_paid: bool,
@@ -758,6 +829,7 @@ pub fn route_prompt_with_budget(
         caller,
         discovery,
         registry,
+        cfg,
         use_worktree,
         allow_keys,
         allow_paid,
@@ -773,6 +845,7 @@ pub fn route_prompt_with_context(
     caller: Option<&str>,
     discovery: &DiscoveryData,
     registry: &Registry,
+    cfg: &Config,
     use_worktree: bool,
     allow_keys: bool,
     allow_paid: bool,
@@ -780,8 +853,8 @@ pub fn route_prompt_with_context(
     cwd: Option<&std::path::Path>,
 ) -> Receipt {
     route_prompt_with_context_mode(
-        prompt, phase, caller, discovery, registry, use_worktree, allow_keys, allow_paid, store,
-        cwd, false,
+        prompt, phase, caller, discovery, registry, cfg, use_worktree, allow_keys, allow_paid,
+        store, cwd, false,
     )
 }
 
@@ -792,6 +865,7 @@ pub fn route_prompt_with_context_mode(
     caller: Option<&str>,
     discovery: &DiscoveryData,
     registry: &Registry,
+    cfg: &Config,
     use_worktree: bool,
     allow_keys: bool,
     allow_paid: bool,
@@ -973,8 +1047,101 @@ pub fn route_prompt_with_context_mode(
     .into_iter()
     .map(|l| l.lines().next().unwrap_or("").chars().take(80).collect::<String>())
     .collect::<Vec<_>>();
-    let (req_caps, pref_caps) =
-        crate::capabilities::derive_task_capabilities(&cooked.task_class, prompt);
+    // --- Hard capability filter (Slice B): workers lacking any required
+    // capability are excluded outright, never scored. Derive required +
+    // preferred capabilities from task class + prompt, honoring the
+    // declarative capabilities.json task_policy when present.
+    // Task-class capability policy: catalog task_policy is the base; prompt-signal
+    // overrides (vision from "screenshot/diagram/image", orchestrator from
+    // "orchestrate/architecture/...") are OR'd on top so intent always wins.
+    // Task-class defaults (e.g. general_synthesis→fast) come from catalog or
+    // derive_task_capabilities; only keyword-derived capabilities overlay.
+    let (catalog_req, catalog_pref) = match catalog_task_policy(&cfg.capabilities_catalog, &cooked.task_class) {
+        Some((req, pref)) => (req, pref),
+        None => crate::capabilities::derive_task_capabilities(&cooked.task_class, prompt),
+    };
+    let lower = prompt.to_ascii_lowercase();
+    let mut keyword_req: BTreeSet<String> = BTreeSet::new();
+    let mut keyword_pref: BTreeSet<String> = BTreeSet::new();
+    if ["screenshot", "diagram", "image", "mockup", "vision", "ui snapshot"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        keyword_req.insert("vision".to_string());
+    }
+    if ["orchestrate", "architecture", "multi-repo", "swarm", "dag"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        keyword_pref.insert("orchestrator".to_string());
+    }
+    let mut req_caps: BTreeSet<String> = catalog_req.into_iter().collect();
+    req_caps.extend(keyword_req);
+    let mut pref_caps: BTreeSet<String> = catalog_pref.into_iter().collect();
+    pref_caps.extend(keyword_pref);
+
+    let capability_lacking: Vec<String> = candidates
+        .iter()
+        .filter(|w| {
+            let mut worker_caps: BTreeSet<String> = if w.capabilities.is_empty() {
+                crate::capabilities::probe_model_capabilities(
+                    w.model.as_deref(),
+                    &w.provider,
+                    &w.agent,
+                )
+                .into_iter()
+                .collect()
+            } else {
+                w.capabilities.iter().cloned().collect()
+            };
+            // Merge declarative catalog capabilities for this worker (id- or
+            // agent-matched), overriding nothing — catalog is additive.
+            if let Some(decl) = catalog_worker_decl(&cfg.capabilities_catalog, w) {
+                worker_caps.extend(decl.capabilities.iter().cloned());
+            }
+            // True when this worker FAILS the requirement: lacks any required cap.
+            req_caps
+                .iter()
+                .any(|cap| !worker_caps.contains(cap.as_str()))
+        })
+        .map(|w| w.id.clone())
+        .collect();
+    if !capability_lacking.is_empty() {
+        exclusions.push(ReceiptExclusion {
+            candidate_id: capability_lacking.join(", "),
+            code: "MISSING_REQUIRED_CAPABILITY".to_string(),
+            evidence: format!(
+                "worker lacks required capability for task class {}: {:?}",
+                cooked.task_class, req_caps
+            ),
+        });
+        candidates.retain(|w| !capability_lacking.contains(&w.id));
+    }
+
+    // --- Cost-tier ceiling (Slice B): exclude workers above the declared
+    // max cost tier unless --approve overrides paid gating.
+    let ceiling_blocked: Vec<String> = match &cfg.capabilities_catalog.cost_ceiling {
+        Some(ceiling) if !allow_paid => {
+            let ceiling_tier = KeyCostTier::from_str(&ceiling.max_tier);
+            candidates
+                .iter()
+                .filter(|w| tier_above_ceiling(w.cost_tier, ceiling_tier))
+                .map(|w| w.id.clone())
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    if !ceiling_blocked.is_empty() {
+        exclusions.push(ReceiptExclusion {
+            candidate_id: ceiling_blocked.join(", "),
+            code: "ABOVE_COST_CEILING".to_string(),
+            evidence: format!(
+                "worker cost tier above declared ceiling ({} blocked); pass --approve or owner budget approval",
+                ceiling_blocked.len()
+            ),
+        });
+        candidates.retain(|w| !ceiling_blocked.contains(&w.id));
+    }
 
     let catalog_hash = sha256_hex(&format!(
         "{}|{}|{}",
@@ -1048,7 +1215,7 @@ pub fn route_prompt_with_context_mode(
                 task_class: Some(cooked.task_class.clone()),
                 capability_required: capability_for_task_class(&cooked.task_class),
                 capabilities_offered: Vec::new(),
-                missing_capabilities: req_caps,
+                missing_capabilities: req_caps.iter().cloned().collect(),
                 cooked_prompt_hash: Some(sha256_hex(&cooked.cooked_prompt)),
             },
             location: ReceiptLocation {
@@ -1106,8 +1273,13 @@ pub fn route_prompt_with_context_mode(
                 } else {
                     0.0
                 };
-                let (cap_score, missing) =
-                    crate::capabilities::evaluate_worker_capabilities(&w, &req_caps, &pref_caps);
+                let req_caps_vec: Vec<String> = req_caps.iter().cloned().collect();
+                let pref_caps_vec: Vec<String> = pref_caps.iter().cloned().collect();
+                let (cap_score, missing) = crate::capabilities::evaluate_worker_capabilities(
+                    &w,
+                    &req_caps_vec,
+                    &pref_caps_vec,
+                );
                 let prior_bonus = store
                     .map(|st| {
                         st.score_routing_prior(
@@ -1118,8 +1290,17 @@ pub fn route_prompt_with_context_mode(
                         )
                     })
                     .unwrap_or(0.0);
-                let total_score = 0.55 * preference_score(&w)
-                    + 0.35 * cap_score
+                // Capability routing (Slice B): required capabilities already
+                // passed the hard filter, so cap_score is the dominant factor;
+                // cheaper tiers are preferred, preference is a small tie-break.
+                let cost_bonus = match w.cost_tier {
+                    KeyCostTier::Local => 0.12,
+                    KeyCostTier::FreeTier => 0.06,
+                    KeyCostTier::MeteredPaid => 0.0,
+                };
+                let total_score = 0.50 * cap_score
+                    + 0.25 * cost_bonus
+                    + 0.15 * preference_score(&w)
                     + 0.10 * headroom_norm
                     + prior_bonus;
                 EvaluatedCandidate {
@@ -2125,6 +2306,18 @@ fn take_chars(s: &str, max_chars: usize) -> String {
     format!("{}…", prefix.trim_end())
 }
 
+/// A greeting or acknowledgement carries no task, so there is nothing to select or send anywhere.
+fn is_small_talk(task: &str) -> bool {
+    const WORDS: [&str; 24] = [
+        "ok", "okay", "yes", "no", "sure", "thanks", "thank", "you", "hi", "hello", "hey", "good",
+        "morning", "evening", "night", "great", "nice", "cool", "continue", "proceed", "go", "ahead",
+        "please", "done",
+    ];
+    task.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .all(|w| WORDS.contains(&w.to_lowercase().as_str()))
+}
+
 pub async fn build_brief_response(
     task: &str,
     force_rerank: bool,
@@ -2154,15 +2347,39 @@ pub async fn build_brief_response_with_options(
     record_telemetry: bool,
 ) -> BriefResponse {
     let disc = crate::discovery::scan_discovery();
-    crate::library::refresh_skill_catalog_if_stale(cfg, &disc, trusted_cwd, store);
+    crate::library::refresh_skill_catalog_if_stale(cfg, &disc, trusted_cwd, store).await;
 
-    let candidate_limit = if force_rerank { 8 } else { 3 };
-    let mut matched = store.search_skills_brief(task, candidate_limit);
     let mut reranked = false;
-    if let Some(reordered) = nim_rerank_candidates(task, &matched, cfg, force_rerank).await {
-        matched = reordered;
-        reranked = true;
-    }
+    let small_talk = is_small_talk(task);
+    let smart_on = cfg.smart_select && !small_talk;
+    let smart = match smart_on.then(crate::smart::Nim::from_env).flatten() {
+        Some(nim) => Some(crate::smart::select(&nim, task, store).await),
+        None => None,
+    };
+    let fallback = match &smart {
+        Some(Err(why)) => Some(why.clone()),
+        None if smart_on => Some("no NIM key".to_string()),
+        _ => None,
+    };
+    let mut matched = match smart.and_then(Result::ok) {
+        Some(picked) => {
+            reranked = true;
+            picked
+        }
+        None if small_talk => Vec::new(),
+        None => {
+            let candidate_limit = if force_rerank { 8 } else { 6 };
+            let mut lexical = store.search_skills_brief(task, candidate_limit);
+            if let Some(reordered) = nim_rerank_candidates(task, &lexical, cfg, force_rerank).await {
+                lexical = reordered;
+                reranked = true;
+            }
+            lexical
+        }
+    };
+    // A skill and its slash command share a name: keep the first so three hits are three choices.
+    let mut seen = std::collections::HashSet::new();
+    matched.retain(|(entry, _)| seen.insert(entry.name.to_lowercase()));
     matched.truncate(3);
 
     let hits: Vec<BriefHit> = matched
@@ -2207,6 +2424,7 @@ pub async fn build_brief_response_with_options(
         abstained: hits.is_empty(),
         hits,
         reranked,
+        fallback,
         past_failures,
     }
 }
@@ -2863,7 +3081,7 @@ mod tests {
             agents: vec![crate::types::Agent { id: "omp".into(), path: Some("/bin/true".into()) }],
             keys: BTreeMap::new(), providers: BTreeMap::new(), library_dirs: vec![], ssh_hosts: vec![],
             git_projects: vec![], browsers: vec![], stores: vec![], keychain_slots: vec![],
-        }, &reg, false);
+        }, &reg, &Config::default(), false);
         assert!(rcpt.selected.is_none(), "route must not select a worker without approval");
         assert!(rcpt.exclusions.iter().any(|e| e.code == "DESTRUCTIVE_NEEDS_APPROVAL"));
     }
@@ -2901,6 +3119,7 @@ mod tests {
             Some("shell"),
             &discovery,
             &reg,
+            &Config::default(),
             false,
         );
         assert!(rcpt.exclusions.iter().any(|e| e.code == "NO_WRITE_ACCESS"));
@@ -2922,7 +3141,7 @@ mod tests {
         discovery.keys.insert("groq".into(), vec!["GROQ_API_KEY".into()]);
         let reg = Registry::new(&discovery, &Config::default());
         reg.mark_worker_down("pi:groq", true);
-        let rcpt = route_prompt("summarize logs", "plan", Some("shell"), &discovery, &reg, false);
+        let rcpt = route_prompt("summarize logs", "plan", Some("shell"), &discovery, &reg, &Config::default(), false);
         assert!(rcpt.exclusions.iter().any(|e| e.code == "DOCTOR_DOWN"));
     }
 
@@ -2955,6 +3174,7 @@ mod tests {
             Some("shell"),
             &discovery,
             &reg,
+            &Config::default(),
             false,
             true,
             false,
@@ -3298,6 +3518,7 @@ mod tests {
                 gate: Some("test".into()),
             }],
             reranked: false,
+            fallback: None,
             past_failures: vec![],
         };
         let txt = format_brief_hook_text(&resp).unwrap();
@@ -3420,4 +3641,275 @@ Before spawning: (1) if an agent/skill above fits, set subagent_type to it or lo
             "additionalContext": guidance
         }
     }))
+}
+
+#[cfg(test)]
+mod small_talk_tests {
+    #[test]
+    fn small_talk_is_only_whole_messages_of_chatter() {
+        assert!(super::is_small_talk("ok continue"));
+        assert!(super::is_small_talk("Good morning!"));
+        assert!(!super::is_small_talk("ok continue the refactor"));
+        assert!(!super::is_small_talk("fix it"));
+    }
+}
+
+/// End-to-end routing validation for Slice B capability-based routing.
+///
+/// Workers are built via `crate::discovery::build_workers` (the same path the
+/// Registry uses) so tests exercise real routing, not hand-built fixtures.
+#[cfg(test)]
+mod capability_routing_tests {
+    use super::*;
+
+    fn cfg_with_catalog() -> Config {
+        let mut cfg = Config::default();
+        cfg.capabilities_catalog = crate::types::CapabilitiesCatalog {
+            version: "1".into(),
+            task_policy: vec![
+                crate::types::TaskPolicyDecl {
+                    task_class: "general_synthesis".into(),
+                    required: vec!["vision".into()],
+                    preferred: vec![],
+                },
+                crate::types::TaskPolicyDecl {
+                    task_class: "engineering_build".into(),
+                    required: vec!["coding".into()],
+                    preferred: vec!["fast".into(), "cheap".into()],
+                },
+            ],
+            cost_ceiling: Some(crate::types::CostCeiling {
+                max_tier: "free_tier".into(),
+            }),
+            ..Default::default()
+        };
+        cfg
+    }
+
+    fn route_prompt_with_cfg(
+        prompt: &str,
+        disc: &DiscoveryData,
+        cfg: &Config,
+        allow_paid: bool,
+    ) -> Receipt {
+        let reg = Registry::new(disc, cfg);
+        route_prompt_with_budget(
+            prompt,
+            "execute",
+            None,
+            disc,
+            &reg,
+            cfg,
+            false,
+            true, // allow_keys
+            allow_paid,
+        )
+    }
+
+    #[test]
+    fn vision_prompt_routes_only_to_vision_worker() {
+        let mut disc = DiscoveryData {
+            agents: vec![crate::types::Agent {
+                id: "pi".into(),
+                path: None,
+            }],
+            keys: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        disc.keys.insert("nim".into(), vec!["NIM_TEST".into()]);
+        disc.providers.insert(
+            "nim".into(),
+            crate::types::Provider {
+                id: "nim".into(),
+                base_url: "https://integrate.api.nvidia.com/v1".into(),
+                style: Some("openai".into()),
+            },
+        );
+        disc.keychain_slots.push(crate::types::KeychainSlotMeta {
+            slot: "NIM_TEST".into(),
+            provider: "nim".into(),
+            label: "test".into(),
+            cost_tier: "free_tier".into(),
+            rpm_limit: None,
+            base_url: Some("https://integrate.api.nvidia.com/v1".into()),
+            model: Some("nvidia/nemotron-3.5-super-vl-120b-a12b".into()),
+        });
+
+        let cfg = cfg_with_catalog();
+        let rcpt = route_prompt_with_cfg(
+            "draw a diagram of the architecture from this screenshot",
+            &disc,
+            &cfg,
+            false,
+        );
+
+        let selected = rcpt.selected.as_ref();
+        assert_eq!(
+            selected.map(|s| s.worker.as_str()),
+            Some("pi:nim"),
+            "vision prompt must select pi:nim (vision-capable), got {:?}",
+            selected.map(|s| s.worker.as_str())
+        );
+        // pi:nim must not be excluded for missing capability
+        assert!(
+            !rcpt
+                .exclusions
+                .iter()
+                .any(|e| e.candidate_id.contains("pi:nim")
+                    && e.code == "MISSING_REQUIRED_CAPABILITY"),
+            "vision worker must not be excluded for missing vision"
+        );
+    }
+
+    #[test]
+    fn paid_worker_excluded_by_cost_ceiling_without_approval() {
+        let mut disc = DiscoveryData {
+            agents: vec![crate::types::Agent {
+                id: "pi".into(),
+                path: None,
+            }],
+            keys: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        disc.keys.insert("nim".into(), vec!["NIM_TEST".into()]);
+        disc.keys.insert("openrouter".into(), vec!["OR_TEST".into()]);
+        disc.keychain_slots.push(crate::types::KeychainSlotMeta {
+            slot: "OR_TEST".into(),
+            provider: "openrouter".into(),
+            label: "test".into(),
+            cost_tier: "metered_paid".into(),
+            rpm_limit: None,
+            base_url: Some("https://openrouter.ai/api/v1".into()),
+            model: Some("openrouter/auto".into()),
+        });
+        disc.providers.insert(
+            "nim".into(),
+            crate::types::Provider {
+                id: "nim".into(),
+                base_url: "https://integrate.api.nvidia.com/v1".into(),
+                style: Some("openai".into()),
+            },
+        );
+        disc.providers.insert(
+            "openrouter".into(),
+            crate::types::Provider {
+                id: "openrouter".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                style: Some("openai".into()),
+            },
+        );
+
+        let cfg = cfg_with_catalog();
+        let rcpt = route_prompt_with_cfg("plan a refactor", &disc, &cfg, false);
+
+        assert!(
+            rcpt.exclusions.iter().any(|e| e.code == "PAID_APPROVAL_REQUIRED"
+                || e.code == "ABOVE_COST_CEILING"),
+            "paid worker must be excluded without approval (PAID_APPROVAL_REQUIRED or ABOVE_COST_CEILING)"
+        );
+        assert_eq!(
+            rcpt.selected.as_ref().map(|s| s.worker.as_str()),
+            Some("pi:nim"),
+            "must select free worker when paid excluded"
+        );
+    }
+
+    #[test]
+    fn paid_worker_selected_with_allow_paid() {
+        let mut disc = DiscoveryData {
+            agents: vec![crate::types::Agent {
+                id: "pi".into(),
+                path: None,
+            }],
+            keys: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+        disc.keys.insert("nim".into(), vec!["NIM_TEST".into()]);
+        disc.keys.insert("openrouter".into(), vec!["OR_TEST".into()]);
+        disc.keychain_slots.push(crate::types::KeychainSlotMeta {
+            slot: "OR_TEST".into(),
+            provider: "openrouter".into(),
+            label: "test".into(),
+            cost_tier: "metered_paid".into(),
+            rpm_limit: None,
+            base_url: Some("https://openrouter.ai/api/v1".into()),
+            model: Some("openrouter/auto".into()),
+        });
+        disc.providers.insert(
+            "nim".into(),
+            crate::types::Provider {
+                id: "nim".into(),
+                base_url: "https://integrate.api.nvidia.com/v1".into(),
+                style: Some("openai".into()),
+            },
+        );
+        disc.providers.insert(
+            "openrouter".into(),
+            crate::types::Provider {
+                id: "openrouter".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                style: Some("openai".into()),
+            },
+        );
+
+        let cfg = cfg_with_catalog();
+        let rcpt = route_prompt_with_cfg("plan a refactor", &disc, &cfg, true);
+
+        let selected = rcpt.selected.as_ref();
+        assert!(
+            selected.map(|s| s.worker.as_str()) == Some("pi:openrouter")
+                || selected.map(|s| s.worker.as_str()) == Some("pi:nim"),
+            "with approval, paid worker may be selected; got {:?}",
+            selected.map(|s| s.worker.as_str())
+        );
+        assert!(
+            !rcpt
+                .exclusions
+                .iter()
+                .any(|e| e.code == "ABOVE_COST_CEILING"),
+            "no ceiling exclusion when allow_paid"
+        );
+    }
+}
+
+#[cfg(test)]
+mod cost_tier_override_tests {
+    use super::*;
+    #[test]
+    fn catalog_overrides_inferred_cost_tier() {
+        let catalog = crate::types::CapabilitiesCatalog {
+            workers: vec![crate::types::CapabilityWorkerDecl {
+                id: Some("pi:openrouter".into()),
+                cost_tier: Some("metered_paid".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let tier = catalog_worker_cost_tier(&catalog, "pi:openrouter", "pi", KeyCostTier::FreeTier);
+        assert_eq!(tier, KeyCostTier::MeteredPaid, "catalog must override inferred tier");
+    }
+    #[test]
+    fn catalog_falls_back_to_inferred() {
+        let catalog = crate::types::CapabilitiesCatalog::default();
+        let tier = catalog_worker_cost_tier(&catalog, "pi:openrouter", "pi", KeyCostTier::FreeTier);
+        assert_eq!(tier, KeyCostTier::FreeTier, "no catalog entry means keep inferred");
+    }
 }

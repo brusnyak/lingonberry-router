@@ -122,6 +122,7 @@ To minimize initial session context before testing locally on your Mac:
 2. **Ultra-Compact Brief (`< 1.5 KB`)**: `lingonberry brief "<task>"` (HTTP `GET /api/brief`, MCP `lb_brief`) returns at most 3 high-confidence matches plus up to 2 concise post-mortem failure hints—never dumping full `SKILL.md` bodies upfront.
 3. **Abstention Floor**: Casual greetings, math, or off-topic chat fall below the relevance floor and return zero hits (`hits: []`), keeping trivial turns fast and noise-free.
 4. **Optional Outbound Reranker**: Selection is local-only by default, including existing configurations with `rerank_enabled=true`. Pass `--rerank` (MCP/HTTP: `rerank=true`) only after approving this task and candidate metadata for NVIDIA NIM. The explicit request sends them to `nvidia/nemotron-3.5-rerank-1b` with a 2-second timeout; failures retain lexical order. The legacy Setup toggle alone does not authorize outbound calls.
+5. **Opt-in Model-Based Selection (`smart_select`)**: Set `smart_select = true` in the router config (`~/.lingonberry/config.toml`) to let NVIDIA NIM models choose skills in `brief` (word search + NIM embeddings shortlist, one model call decides whether a playbook is needed and which one). Off by default (`false`): enabling it sends the task text and asset descriptions to NVIDIA NIM, so they leave the machine. Any failure falls back to word search. Enable only after opting in to that data leaving the machine.
 
 ---
 

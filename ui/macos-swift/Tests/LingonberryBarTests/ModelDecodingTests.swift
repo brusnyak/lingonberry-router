@@ -543,4 +543,98 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(doc.worker_health?.first?.success_rate_24h, 0.75)
         XCTAssertEqual(doc.worker_health?.first?.top_error_24h, "auth_failed")
     }
+
+    func testDecodesSelectionSummary() throws {
+        let json = """
+        {
+          "ts": 1732896000.0,
+          "overview": { "running": 0, "live_workers": 0, "completed_24h": 0, "failed_24h": 0 },
+          "workers": [],
+          "workers_live": [],
+          "sessions": [],
+          "jobs": [],
+          "cron_live": [],
+          "router": { "up": true, "serve": true, "proxy": true },
+          "system": {},
+          "telemetry": [],
+          "selection_summary": {
+            "skills": 12,
+            "commands": 5,
+            "hooks": 2,
+            "loops": 1,
+            "agents": 3,
+            "prompts": 8,
+            "suggested_total": 40,
+            "read_total": 12,
+            "recent_events": [
+              { "ts": 1732896000.0, "event_kind": "suggested", "skill_name": "systematic-debugging", "skill_id": "skill-123", "query_preview": "fix flaky test" },
+              { "ts": 1732896010.0, "event_kind": "read", "skill_name": null, "skill_id": null, "query_preview": null }
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+        let snap = try JSONDecoder().decode(Snapshot.self, from: json)
+        let summary = try XCTUnwrap(snap.selection_summary)
+        XCTAssertEqual(summary.skills, 12)
+        XCTAssertEqual(summary.commands, 5)
+        XCTAssertEqual(summary.hooks, 2)
+        XCTAssertEqual(summary.loops, 1)
+        XCTAssertEqual(summary.agents, 3)
+        XCTAssertEqual(summary.prompts, 8)
+        XCTAssertEqual(summary.suggested_total, 40)
+        XCTAssertEqual(summary.read_total, 12)
+        XCTAssertEqual(summary.recent_events.count, 2)
+        XCTAssertEqual(summary.recent_events.first?.event_kind, "suggested")
+        XCTAssertEqual(summary.recent_events.first?.skill_name, "systematic-debugging")
+        XCTAssertEqual(summary.recent_events.first?.skill_id, "skill-123")
+        XCTAssertEqual(summary.recent_events.first?.query_preview, "fix flaky test")
+        XCTAssertEqual(summary.recent_events.last?.skill_name, nil)
+        XCTAssertEqual(summary.recent_events.last?.query_preview, nil)
+
+        // Absent selection_summary decodes as nil.
+        let bareJson = """
+        {
+          "ts": 1732896000.0,
+          "overview": { "running": 0, "live_workers": 0, "completed_24h": 0, "failed_24h": 0 },
+          "workers": [],
+          "workers_live": [],
+          "sessions": [],
+          "jobs": [],
+          "cron_live": [],
+          "router": { "up": true, "serve": true, "proxy": true },
+          "system": {},
+          "telemetry": []
+        }
+        """.data(using: .utf8)!
+        let bare = try JSONDecoder().decode(Snapshot.self, from: bareJson)
+        XCTAssertNil(bare.selection_summary)
+
+        // Missing recent_events defaults to empty, matching Rust #[serde(default)].
+        let partialJson = """
+        {
+          "ts": 1732896000.0,
+          "overview": { "running": 0, "live_workers": 0, "completed_24h": 0, "failed_24h": 0 },
+          "workers": [],
+          "workers_live": [],
+          "sessions": [],
+          "jobs": [],
+          "cron_live": [],
+          "router": { "up": true, "serve": true, "proxy": true },
+          "system": {},
+          "telemetry": [],
+          "selection_summary": {
+            "skills": 1,
+            "commands": 0,
+            "hooks": 0,
+            "loops": 0,
+            "agents": 0,
+            "prompts": 0,
+            "suggested_total": 0,
+            "read_total": 0
+          }
+        }
+        """.data(using: .utf8)!
+        let partial = try JSONDecoder().decode(Snapshot.self, from: partialJson)
+        XCTAssertEqual(partial.selection_summary?.recent_events.count, 0)
+    }
 }

@@ -4,6 +4,24 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+usage() {
+  cat <<EOF
+Usage: $0 [--docker] [--help]
+
+Prove the core builds and selects on a raw Linux box, with no macOS, Keychain or owner skills.
+
+Options:
+  --docker  Run the smoke test inside a Docker container (rust:1-bookworm) instead of the host.
+  --help    Show this usage message and exit 0 without running anything.
+
+EOF
+}
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  usage
+  exit 0
+fi
+
 if [[ "${1:-}" == "--docker" ]]; then
   command -v docker >/dev/null || { echo "error: docker not found (macOS: colima start)" >&2; exit 1; }
   exec docker run --rm -v "$ROOT:/src:ro" -w /src -e CARGO_TARGET_DIR=/tmp/target rust:1-bookworm \

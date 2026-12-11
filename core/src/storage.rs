@@ -490,6 +490,9 @@ impl SqliteStore {
     pub fn open_path(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // Cross-process CLI vs daemon writes share one db: busy_timeout serializes them
+        // instead of hitting SQLITE_BUSY on concurrent inserts.
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         Self::from_conn(conn, true)
     }
 
@@ -500,7 +503,7 @@ impl SqliteStore {
 
     fn from_conn(conn: Connection, scan_host: bool) -> Result<Self> {
         let _ = conn.execute_batch(
-            "PRAGMA cache_size = -512; PRAGMA temp_store = MEMORY; PRAGMA synchronous = NORMAL;",
+            "PRAGMA cache_size = -512; PRAGMA temp_store = MEMORY; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
         );
         conn.execute_batch(
             "
@@ -647,6 +650,10 @@ impl SqliteStore {
                 diff_text TEXT NOT NULL,
                 trigger_signature TEXT NOT NULL,
                 payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS asset_vectors (
+                key TEXT PRIMARY KEY,
+                vec BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS skill_telemetry (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1278,6 +1285,18 @@ impl SqliteStore {
         }
     }
 
+    /// The worker process has exited and the run is now in its gate/finalize phase.
+    /// Without this the watchdog reads the dead pid and fails a run that is still working.
+    pub fn release_run_os_pid(&self, id: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE runs SET os_pid = NULL, last_activity_at = ?1,
+             payload_json = json_set(json_remove(payload_json, '$.os_pid'), '$.last_activity_at', ?1)
+             WHERE id = ?2 AND state IN ('running', 'leased')",
+            params![chrono::Utc::now().to_rfc3339(), id],
+        );
+    }
+
     pub fn touch_run_activity(&self, id: &str) {
         // Stream collectors must not overwrite a concurrent terminal transition
         // with a stale read/modify/write of the entire Run payload.
@@ -1881,6 +1900,29 @@ impl SqliteStore {
         )
         .map(|n| n > 0)
         .unwrap_or(false)
+    }
+
+    pub fn asset_vectors(&self) -> std::collections::HashMap<String, Vec<f32>> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT key, vec FROM asset_vectors") else {
+            return Default::default();
+        };
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)));
+        let Ok(rows) = rows else {
+            return Default::default();
+        };
+        rows.flatten()
+            .map(|(k, b)| (k, b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()))
+            .collect()
+    }
+
+    pub fn put_asset_vector(&self, key: &str, vector: &[f32]) -> Result<()> {
+        let blob: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("INSERT OR REPLACE INTO asset_vectors (key, vec) VALUES (?1, ?2)", params![key, blob])?;
+        Ok(())
     }
 
     pub fn replace_skills_catalog(&self, entries: &[SkillIndexEntry]) -> Result<()> {
@@ -3458,6 +3500,77 @@ mod tests {
         assert!(!super::shape_query_terms("fix flaky sqlite concurrency test").1.is_empty());
         assert!(!super::shape_query_terms("find why the sqlite test is flaky").1.is_empty());
         assert!(!super::shape_query_terms("/discuss sqlite locking").1.is_empty());
+    }
+
+    #[test]
+    fn concurrent_writes_to_same_db_are_serialized_without_busy_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("router.db");
+        let a = SqliteStore::open_path(&path).unwrap();
+        let b = SqliteStore::open_path(&path).unwrap();
+
+        let mut handles = Vec::new();
+        for slot in 0..8u64 {
+            let owner = a.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25u64 {
+                    let run = Run {
+                        id: format!("cw-{slot}-{i}"),
+                        created_at: "2026-12-05T00:00:00Z".into(),
+                        worker: "pi:nim".into(),
+                        caller: Some("omp".into()),
+                        key_name: Some("NIM_1".into()),
+                        model: None,
+                        provider: Some("nim".into()),
+                        prompt: format!("prompt {slot}-{i}"),
+                        gate: None,
+                        state: RunState::Done,
+                        pid: None,
+                        os_pid: None,
+                        elapsed_ms: Some(100),
+                        gate_passed: Some(true),
+                        gate_status: Some("passed".into()),
+                        error: None,
+                        output: Some(format!("out {slot}-{i}")),
+                        task_class: Some("general_synthesis".into()),
+                        receipt_id: None,
+                        cooked: None,
+                        steps: vec![],
+                        fanout_group: None,
+                        failover_from: None,
+                        escalation_from: None,
+                        sandbox_tier: None,
+                        complexity_tier: None,
+                        spec_id: None,
+                        tokens_in: Some(10),
+                        tokens_out: Some(20),
+                        cognitive_mode: Some(crate::types::CognitiveMode::Execute),
+                        recall_hits: Vec::new(),
+                        patch_proposal_ids: Vec::new(),
+                        stall_count: 0,
+                        artifact_files: Default::default(),
+                        host: None,
+                        parent_run_id: None,
+                        target: None,
+                        failure_class: None,
+                        log_path: None,
+                        pgid: None,
+                        last_activity_at: None,
+                        execution_timeout_s: None,
+                        worktree_status: None,
+                        worktree_path: None,
+                        cost_tier: None,
+                        budget_approved: None,
+                    };
+                    assert!(owner.insert_run(&run).is_ok(), "insert {slot}-{i} must not fail");
+                }
+            }));
+        }
+        for h in handles { h.join().unwrap(); }
+
+        // The second connection must still be able to read all 200 runs.
+        assert_eq!(a.list_runs().len(), 200);
+        assert_eq!(b.list_runs().len(), 200);
     }
 
     #[test]

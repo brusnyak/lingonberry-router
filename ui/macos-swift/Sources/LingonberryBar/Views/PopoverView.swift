@@ -13,16 +13,16 @@ struct ThemePalette {
         self.isDark = (colorScheme == .dark)
     }
 
-    var bg: Color        { isDark ? Color(0x09090B) : Color(0xFAFAFA) }
-    var card: Color      { isDark ? Color(0x111114) : Color.white }
-    var card2: Color     { isDark ? Color(0x18181B) : Color(0xF4F4F5) }
-    var text: Color      { isDark ? Color(0xFAFAFA) : Color(0x09090B) }
-    var textMuted: Color { isDark ? Color(0xA1A1AA) : Color(0x52525B) }
-    var textDim: Color   { isDark ? Color(0x71717A) : Color(0xA1A1AA) }
-    var accent: Color    { isDark ? Color(0x6366F1) : Color(0x4F46E5) }
-    var ok: Color        { isDark ? Color(0x34D399) : Color(0x059669) }
-    var warn: Color      { isDark ? Color(0xF59E0B) : Color(0xD97706) }
-    var err: Color       { isDark ? Color(0xF87171) : Color(0xDC2626) }
+    var bg: Color        { isDark ? Color(0x111315) : Color(0xF7F8FA) }
+    var card: Color      { isDark ? Color(0x181B1F) : Color(0xFFFFFF) }
+    var card2: Color     { isDark ? Color(0x22262C) : Color(0xEFF1F4) }
+    var text: Color      { isDark ? Color(0xEDEFF2) : Color(0x16191D) }
+    var textMuted: Color { isDark ? Color(0xA8AFB9) : Color(0x505863) }
+    var textDim: Color   { isDark ? Color(0x8D95A0) : Color(0x666E79) }
+    var accent: Color    { isDark ? Color(0x6EA8FF) : Color(0x2563EB) }
+    var ok: Color        { isDark ? Color(0x6FD3A0) : Color(0x1F7A4D) }
+    var warn: Color      { isDark ? Color(0xE8B45A) : Color(0x8A5A00) }
+    var err: Color       { isDark ? Color(0xFF7B72) : Color(0xC62828) }
     var border: Color     { isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.08) }
     var borderSoft: Color { isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.04) }
     var accentWash: Color { accent.opacity(isDark ? 0.16 : 0.08) }
@@ -39,7 +39,7 @@ extension Color {
 }
 
 func mono(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
-    .system(size: size, weight: weight, design: .monospaced)
+    .system(size: size, weight: weight).monospacedDigit()
 }
 
 // Snapshot rendering cannot draw ScrollView content, so dev snapshots flatten lists.
@@ -203,15 +203,13 @@ struct StatStripView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            cell("Running", "\(store.runningCount)/\(store.watchdog?.max_concurrent_workers ?? 6)", store.runningCount > 0 ? theme.ok : theme.text)
+            cell("Workers", "\(store.runningCount)/\(store.watchdog?.max_concurrent_workers ?? 6)", store.runningCount > 0 ? theme.ok : theme.text)
             divider
             cell("RAM · Disk", store.watchdogSummary, store.watchdog?.paused_reason != nil ? theme.err : theme.text)
             divider
             cell("Sandbox", store.sandbox?.default_local_tier ?? "seatbelt", theme.ok)
             divider
-            cell("5h Burst", store.burstSummary, theme.text)
-            divider
-            cell("Success", store.successPct, theme.ok)
+            cell("Success 24h", store.successPct, theme.ok)
         }
         .padding(.vertical, 10)
         .background(theme.card)
@@ -653,10 +651,19 @@ struct ProvidersCard: View {
                     } else {
                         ForEach(grouped, id: \.name) { group in
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(group.name)
-                                    .font(mono(9.5, .medium))
-                                    .foregroundStyle(theme.textDim)
-                                    .padding(.top, 2)
+                                HStack {
+                                    Text(group.name)
+                                        .font(mono(9.5, .medium))
+                                        .foregroundStyle(theme.textDim)
+                                    Spacer(minLength: 4)
+                                    if let key = group.keys.first(where: { $0.calls_24h > 0 }), let rate = key.success_rate_24h {
+                                        let pct = Int((rate * 100.0).rounded())
+                                        Text("\(pct)% ok · 24h")
+                                            .font(mono(9, .medium))
+                                            .foregroundStyle(pct >= 80 ? theme.ok : (pct >= 50 ? theme.warn : theme.err))
+                                    }
+                                }
+                                .padding(.top, 2)
                                 ForEach(group.keys) { key in
                                     let isHealthy = key.healthy ?? !key.isCooling
                                     let dotColor = key.isCooling ? theme.warn : (isHealthy ? theme.ok : theme.err)
@@ -675,13 +682,6 @@ struct ProvidersCard: View {
                                                 .foregroundStyle(theme.warn)
                                         }
                                         Spacer(minLength: 4)
-                                        if let rate = key.success_rate_24h, key.calls_24h > 0 {
-                                            let pct = Int((rate * 100.0).rounded())
-                                            Text("\(pct)%")
-                                                .font(mono(9, .medium))
-                                                .monospacedDigit()
-                                                .foregroundStyle(pct >= 80 ? theme.ok : (pct >= 50 ? theme.warn : theme.err))
-                                        }
                                         Text(key.isCooling ? "\(key.cooling_remaining_s)s" : (key.inflight > 0 ? "\(key.inflight) live" : (key.healthy == false ? "down" : key.status)))
                                             .font(mono(9.5))
                                             .foregroundStyle(key.isCooling ? theme.warn : (key.healthy == false ? theme.err : theme.textDim))
@@ -1532,10 +1532,6 @@ extension RouterStore {
     var watchdogSummary: String {
         guard let w = watchdog else { return "--" }
         return String(format: "%.0f%% · %.0fG", w.ram_used_pct, w.free_disk_gb)
-    }
-    var burstSummary: String {
-        guard let w = watchdog else { return "0/45" }
-        return "\(w.subscription_burst_used)/\(w.subscription_burst_cap)"
     }
 }
 

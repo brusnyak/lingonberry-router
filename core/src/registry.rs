@@ -133,6 +133,15 @@ impl Registry {
         let mut workers: Vec<DiscoveredWorker> = build_workers(discovery)
             .into_iter()
             .filter(|w| !excluded.contains(w.agent.as_str()))
+            .map(|mut w| {
+                w.cost_tier = crate::agents::catalog_worker_cost_tier(
+                    &cfg.capabilities_catalog,
+                    &w.id,
+                    &w.agent,
+                    w.cost_tier,
+                );
+                w
+            })
             .collect();
         workers.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -170,6 +179,15 @@ impl Registry {
         let mut workers: Vec<DiscoveredWorker> = build_workers(discovery)
             .into_iter()
             .filter(|w| !excluded.contains(w.agent.as_str()))
+            .map(|mut w| {
+                w.cost_tier = crate::agents::catalog_worker_cost_tier(
+                    &cfg.capabilities_catalog,
+                    &w.id,
+                    &w.agent,
+                    w.cost_tier,
+                );
+                w
+            })
             .collect();
         workers.sort_by(|a, b| a.id.cmp(&b.id));
         guard.workers = workers;

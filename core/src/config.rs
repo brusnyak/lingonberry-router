@@ -6,6 +6,8 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use uuid::Uuid;
 
+use crate::types::CapabilitiesCatalog;
+
 /// Accepts whole seconds written as `60` or `60.0` (the older core wrote floats).
 fn whole_secs<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
     let v = f64::deserialize(d)?;
@@ -156,6 +158,13 @@ pub struct Config {
     /// outputs may be private and the prompt goes to an external provider.
     #[serde(default)]
     pub recall_injection: bool,
+    /// Let NVIDIA NIM models choose skills in `brief`. Off by default: the task text and asset
+    /// descriptions leave the machine.
+    #[serde(default)]
+    pub smart_select: bool,
+    /// Declarative per-worker capabilities + cost tiers loaded from capabilities.json.
+    #[serde(default)]
+    pub capabilities_catalog: CapabilitiesCatalog,
 }
 
 fn default_hygiene_retention_days() -> u64 {
@@ -233,6 +242,8 @@ impl Default for Config {
             rerank_enabled: false,
             rerank_model: default_rerank_model(),
             recall_injection: false,
+            smart_select: false,
+            capabilities_catalog: CapabilitiesCatalog::default(),
         }
     }
 }
@@ -259,6 +270,23 @@ pub fn lingonberry_home() -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     lingonberry_home().join("config.json")
+}
+
+/// Expand a leading `~` to the home dir; otherwise return the path unchanged.
+fn expand_tilde(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().to_string();
+        }
+        return path.to_string();
+    }
+    if path == "~" {
+        return dirs::home_dir()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+    }
+    path.to_string()
 }
 
 pub fn api_token_path() -> PathBuf {
@@ -425,8 +453,31 @@ pub fn load_config() -> Result<Config> {
     }
     let text = fs::read_to_string(&path)
         .with_context(|| format!("failed to read {}", path.display()))?;
-    let cfg: Config = serde_json::from_str(&text)
+    let mut cfg: Config = serde_json::from_str(&text)
         .with_context(|| format!("failed to parse {}", path.display()))?;
+    // Load the declarative capabilities catalog from ~/.lingonberry/capabilities.json
+    // (or the path named in capabilities_config_path).
+    if let Some(catalog_path) = &cfg.capabilities_config_path {
+        let catalog_path = expand_tilde(catalog_path);
+        if std::path::Path::new(&catalog_path).exists() {
+            let text = fs::read_to_string(&catalog_path)
+                .with_context(|| format!("failed to read {}", catalog_path))?;
+            let catalog: CapabilitiesCatalog = serde_json::from_str(&text)
+                .with_context(|| format!("failed to parse capabilities catalog {}", catalog_path))?;
+            cfg.capabilities_catalog = catalog;
+        }
+    }
+    // Fall back to the conventional ~/.lingonberry/capabilities.json when no path is set.
+    else {
+        let default_catalog_path = lingonberry_home().join("capabilities.json");
+        if default_catalog_path.exists() {
+            let text = fs::read_to_string(&default_catalog_path)
+                .with_context(|| format!("failed to read {}", default_catalog_path.display()))?;
+            let catalog: CapabilitiesCatalog = serde_json::from_str(&text)
+                .with_context(|| format!("failed to parse capabilities catalog {}", default_catalog_path.display()))?;
+            cfg.capabilities_catalog = catalog;
+        }
+    }
     validate_config(&cfg)?;
     Ok(cfg)
 }

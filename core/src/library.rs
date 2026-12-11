@@ -389,9 +389,64 @@ fn default_aliases_for_name(name: &str) -> &'static [&'static str] {
     }
 }
 
+/// A directory named *.off is how a client user disables assets.
+pub(crate) fn is_disabled_asset_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "off")
+}
+
+/// Directories that must never be descended into for skill discovery:
+/// `backups/*` and translated-docs locales like `docs/ja-JP/`, `docs/es/`.
+fn is_skipped_asset_dir(path: &Path) -> bool {
+    let name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n,
+        None => return false,
+    };
+    if name.eq_ignore_ascii_case("backups") {
+        return true;
+    }
+    if is_locale_dir(name) && path_has_component(path, "docs") {
+        return true;
+    }
+    false
+}
+
+/// Matches language tags such as "es", "ja", "ja-JP", "pt-BR".
+fn is_locale_dir(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != 2 && bytes.len() != 5 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() || !bytes[1].is_ascii_lowercase() {
+        return false;
+    }
+    if bytes.len() == 2 {
+        return true;
+    }
+    bytes[2] == b'-' && bytes[3].is_ascii_uppercase() && bytes[4].is_ascii_uppercase()
+}
+
+fn path_has_component(path: &Path, wanted: &str) -> bool {
+    let wanted = wanted.to_ascii_lowercase();
+    path.components().any(|c| {
+        if let std::path::Component::Normal(s) = c {
+            s.to_string_lossy().to_ascii_lowercase() == wanted
+        } else {
+            false
+        }
+    })
+}
+
 fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    // A directory named *.off is how a client user disables assets.
-    if depth > 6 || !root.exists() || root.extension().is_some_and(|e| e == "off") {
+    collect_skill_files_with_policy(root, depth, out, false)
+}
+
+fn collect_skill_files_with_policy(
+    root: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    allow_off_root: bool,
+) {
+    if depth > 6 || !root.exists() || (is_disabled_asset_path(root) && !allow_off_root) {
         return;
     }
     let Ok(entries) = fs::read_dir(root) else {
@@ -410,11 +465,14 @@ fn collect_skill_files(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             continue;
         }
         if path.is_dir() {
+            if is_skipped_asset_dir(&path) {
+                continue;
+            }
             let skill_md = path.join("SKILL.md");
             if skill_md.is_file() {
                 out.push(skill_md);
             } else {
-                collect_skill_files(&path, depth + 1, out);
+                collect_skill_files_with_policy(&path, depth + 1, out, false);
             }
         } else if path.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -562,35 +620,35 @@ pub fn index_skill_catalog_with_archive(
     store: &SqliteStore,
     cold_archive_root: &Path,
 ) -> Vec<SkillIndexEntry> {
-    let mut roots: Vec<(PathBuf, &str)> = Vec::new();
+    let mut roots: Vec<(PathBuf, &str, bool)> = Vec::new();
     for vault in &cfg.skill_vault_paths {
         let p = expand_tilde(vault);
         if p.exists() {
-            roots.push((p, "cold_vault"));
+            roots.push((p, "cold_vault", false));
         }
     }
     if let Some(cwd) = trusted_cwd {
         for sub in ["skills", "commands", "hooks", "loops", "agents"] {
             let local_dir = cwd.join(".lingonberry").join(sub);
             if local_dir.exists() {
-                roots.push((local_dir, "workspace"));
+                roots.push((local_dir, "workspace", false));
             }
         }
         for sub in ["skills", "commands", "agents"] {
             let local_claude = cwd.join(".claude").join(sub);
             if local_claude.exists() {
-                roots.push((local_claude, "workspace"));
+                roots.push((local_claude, "workspace", false));
             }
         }
         let local_agents_skills = cwd.join(".agents").join("skills");
         if local_agents_skills.exists() {
-            roots.push((local_agents_skills, "workspace"));
+            roots.push((local_agents_skills, "workspace", false));
         }
     }
     for root in &cfg.user_asset_roots {
         let p = expand_tilde(root);
         if p.exists() {
-            roots.push((p, "global"));
+            roots.push((p, "global", true));
         }
     }
     for lib in &disc.library_dirs {
@@ -601,19 +659,19 @@ pub fn index_skill_catalog_with_archive(
             } else {
                 "global"
             };
-            roots.push((p, kind));
+            roots.push((p, kind, false));
         }
     }
     if cold_archive_root.exists() {
-        roots.push((cold_archive_root.to_path_buf(), "cold_archive"));
+        roots.push((cold_archive_root.to_path_buf(), "cold_archive", false));
     }
 
     let mut seen_paths = BTreeSet::new();
     let mut seen_ids = BTreeSet::new();
     let mut entries = Vec::new();
-    for (vault_root, source_kind) in roots {
+    for (vault_root, source_kind, allow_off_root) in roots {
         let mut files = Vec::new();
-        collect_skill_files(&vault_root, 0, &mut files);
+        collect_skill_files_with_policy(&vault_root, 0, &mut files, allow_off_root);
         for file_path in files {
             let canonical_str = file_path.to_string_lossy().into_owned();
             if !seen_paths.insert(canonical_str.clone()) {
@@ -738,41 +796,55 @@ fn max_dir_mtime_secs(root: &Path, depth: usize) -> f64 {
 
 /// Refreshes the SQLite catalog when empty or when any configured asset root has newer mtime
 /// than the last recorded catalog sync (or when workspace trust brings new local assets).
-pub fn refresh_skill_catalog_if_stale(
+pub async fn refresh_skill_catalog_if_stale(
     cfg: &Config,
     disc: &DiscoveryData,
     trusted_cwd: Option<&Path>,
     store: &SqliteStore,
 ) {
-    if store.count_skills() == 0 {
-        let _ = index_skill_catalog(cfg, disc, trusted_cwd, store);
+    let needs_index = store.count_skills() == 0
+        || {
+            let last_sync = store.skills_catalog_sync_ts().unwrap_or(0.0);
+            let mut roots: Vec<PathBuf> = cfg
+                .skill_vault_paths
+                .iter()
+                .chain(cfg.user_asset_roots.iter())
+                .map(|p| expand_tilde(p))
+                .collect();
+            for lib in &disc.library_dirs {
+                roots.push(PathBuf::from(lib));
+            }
+            if let Some(cwd) = trusted_cwd {
+                roots.push(cwd.join(".lingonberry"));
+                roots.push(cwd.join(".claude"));
+                roots.push(cwd.join(".agents").join("skills"));
+            }
+            roots.push(archive_skills_root());
+
+            let latest_mtime = roots
+                .iter()
+                .filter(|r| r.exists())
+                .map(|r| max_dir_mtime_secs(r, 0))
+                .fold(0.0f64, f64::max);
+
+            latest_mtime > last_sync + 0.05
+        };
+
+    if !needs_index {
         return;
     }
-    let last_sync = store.skills_catalog_sync_ts().unwrap_or(0.0);
-    let mut roots: Vec<PathBuf> = cfg
-        .skill_vault_paths
-        .iter()
-        .chain(cfg.user_asset_roots.iter())
-        .map(|p| expand_tilde(p))
-        .collect();
-    for lib in &disc.library_dirs {
-        roots.push(PathBuf::from(lib));
-    }
-    if let Some(cwd) = trusted_cwd {
-        roots.push(cwd.join(".lingonberry"));
-        roots.push(cwd.join(".claude"));
-        roots.push(cwd.join(".agents").join("skills"));
-    }
-    roots.push(archive_skills_root());
+    let _ = index_skill_catalog(cfg, disc, trusted_cwd, store);
 
-    let latest_mtime = roots
-        .iter()
-        .filter(|r| r.exists())
-        .map(|r| max_dir_mtime_secs(r, 0))
-        .fold(0.0f64, f64::max);
-
-    if latest_mtime > last_sync + 0.05 {
-        let _ = index_skill_catalog(cfg, disc, trusted_cwd, store);
+    // Embed what the refresh added. This sits on the `brief` path, so it is bounded:
+    // finished batches are kept, and `skills index` embeds whatever is left.
+    if cfg.smart_select {
+        if let Some(nim) = crate::smart::Nim::from_env() {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::smart::index_vectors(&nim, store),
+            )
+            .await;
+        }
     }
 }
 
@@ -1280,6 +1352,23 @@ mod tests {
     }
 
     #[test]
+    fn configured_off_root_is_indexed_but_nested_off_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("skills.off");
+        for (dir, name) in [("kept", "kept-skill"), ("old.off/gone", "gone-skill")] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("SKILL.md"), format!("---\nname: {name}\ndescription: d\n---\n")).unwrap();
+        }
+        let mut cfg = crate::config::Config::default();
+        cfg.user_asset_roots = vec![root.to_string_lossy().into_owned()];
+        let store = SqliteStore::open_in_memory().unwrap();
+        let disc = crate::discovery::scan_discovery();
+        let indexed = index_skill_catalog_with_archive(&cfg, &disc, None, &store, &tmp.path().join("no-archive"));
+        assert!(indexed.iter().any(|e| e.name == "kept-skill"), "configured .off root must be indexed");
+        assert!(!indexed.iter().any(|e| e.name == "gone-skill"), "nested .off stays disabled");
+    }
+
+    #[test]
     fn disabled_off_directories_are_not_indexed() {
         let tmp = tempfile::tempdir().unwrap();
         for dir in ["agents", "agents.off"] {
@@ -1292,5 +1381,96 @@ mod tests {
         super::collect_skill_files(&tmp.path().join("agents.off"), 0, &mut files);
         assert!(!files.is_empty());
         assert!(files.iter().all(|f| !f.to_string_lossy().contains(".off")), "{files:?}");
+    }
+
+    #[test]
+    fn translated_docs_and_backups_are_not_indexed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keep = ["plugin/skills/a", "plugin/docs/guides/b"];
+        let skip = ["plugin/docs/ja-JP/skills/c", "plugin/docs/es/skills/d", "backups/dedupe-1/e"];
+        for dir in keep.iter().chain(skip.iter()) {
+            fs::create_dir_all(tmp.path().join(dir)).unwrap();
+            fs::write(tmp.path().join(dir).join("SKILL.md"), "# s").unwrap();
+        }
+        let mut files = Vec::new();
+        super::collect_skill_files(tmp.path(), 0, &mut files);
+        let found: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        for dir in keep {
+            assert!(found.iter().any(|f| f.contains(dir)), "missing {dir}: {found:?}");
+        }
+        for dir in skip {
+            assert!(!found.iter().any(|f| f.contains(dir)), "indexed {dir}: {found:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_skill_catalog_embeds_new_assets_when_smart_select_enabled() {
+        use axum::{routing::post, Json, Router};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        fs::write(
+            vault.join("fix-flaky-tests.md"),
+            "---\nname: fix-flaky-tests\ndescription: Diagnose and repair flaky sqlite concurrency tests\ntags: [sqlite, testing]\n---\nBody\n",
+        )
+        .unwrap();
+
+        // Fake NIM embedding endpoint.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/embeddings",
+            post(|Json(b): Json<serde_json::Value>| async move {
+                let n = b["input"].as_array().map_or(0, |a| a.len());
+                let data: Vec<serde_json::Value> =
+                    (0..n).map(|_| serde_json::json!({"embedding": [0.5, 0.5]})).collect();
+                Json(serde_json::json!({ "data": data }))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        std::env::set_var("LINGONBERRY_NIM_BASE_URL", &base);
+        std::env::set_var("NIM_1", "test-key");
+
+        let disc = DiscoveryData {
+            agents: vec![],
+            keys: BTreeMap::new(),
+            providers: BTreeMap::new(),
+            library_dirs: vec![],
+            ssh_hosts: vec![],
+            git_projects: vec![],
+            browsers: vec![],
+            stores: vec![],
+            keychain_slots: vec![],
+        };
+
+        // smart_select on: refresh indexes the new asset and embeds it.
+        let mut cfg = Config::default();
+        cfg.smart_select = true;
+        cfg.skill_vault_paths = vec![vault.to_string_lossy().into_owned()];
+        cfg.user_asset_roots = Vec::new();
+        let store = SqliteStore::open_in_memory().unwrap();
+        assert!(store.asset_vectors().is_empty());
+        refresh_skill_catalog_if_stale(&cfg, &disc, None, &store).await;
+        assert!(!store.asset_vectors().is_empty(), "assets added by the refresh must be embedded");
+
+        let count = store.asset_vectors().len();
+        refresh_skill_catalog_if_stale(&cfg, &disc, None, &store).await;
+        assert_eq!(
+            store.asset_vectors().len(),
+            count,
+            "re-refresh does not duplicate embeddings"
+        );
+
+        // smart_select off: catalog is indexed but nothing is embedded.
+        let mut cfg_off = cfg.clone();
+        cfg_off.smart_select = false;
+        let store_off = SqliteStore::open_in_memory().unwrap();
+        refresh_skill_catalog_if_stale(&cfg_off, &disc, None, &store_off).await;
+        assert_eq!(store_off.list_skills_catalog().len(), 1, "catalog still indexed");
+        assert!(store_off.asset_vectors().is_empty(), "no embeddings without smart_select");
+
+        std::env::remove_var("LINGONBERRY_NIM_BASE_URL");
+        std::env::remove_var("NIM_1");
     }
 }

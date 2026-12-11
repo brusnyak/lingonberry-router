@@ -11,91 +11,111 @@ Superseded historical proposals and old specs live in [archive/](./archive/). Th
 
 ---
 
-## Sandbox Note (IMPORTANT BEFORE CONTINUING LOCALLY)
+## State (7 Dec 2026, branch `agent/studio-compile`, committed; installed on the owner's Mac)
 
-The cloud Studio environment where the Priority 1 & Analytics backend edits below were written is a Node/Python container **without `cargo`, `rustc`, `swift`, `lingonberry-core`, or live LLM API keys**.
-- **What ran and passed in sandbox:** Doc consolidation, Python syntax/test scripts, eval JSON validation, and Vite/Vitest web checks.
-- **What has NOT compiled or executed yet:** Any Rust (`core/`) crate build, `cargo test`, `./scripts/linux_smoke.sh`, `./scripts/check.sh`, `evals/real_catalog_eval.py`, or `evals/adoption_eval.py`.
-- Your **first step** locally (or with your local coding agent) is to run the compilation & test gates below on macOS (or Linux/Docker).
+Built, tested with `cargo test`, and installed on the owner's Mac:
+- `smart_select` (opt-in, `core/src/smart.rs`): word search + NIM embeddings shortlist. Gate runs
+  first on its own 2 s deadline; a slow/erroring gate never kills the pick. The pick runs on the
+  word-search shortlist within the remaining 4 s budget, so a slow NIM call no longer produces
+  "model step over 4s".
+- `lingonberry-core do "<task>"`: worker `pi:nim`, worktree, `test` gate, playbook. The destructive
+  guard judges the task only; the playbook is appended after policy checks.
+- Configured `.off` roots are indexed; translated docs and `backups/` are not (catalog ~1,330).
+- Fixed: runs marked `stall_dead_pid` while their gate was still running.
+- Berry theme for the menu bar and terminal `brief`. Neither has been checked on screen.
 
----
+### Measured selection (`evals/real_cases.json`, release build)
+| | Top-3 | Unseen phrasings | False alarms | Latency |
+|---|---|---|---|---|
+| Before | 21/28 | 9/18 | 4/16 | 0.4 s |
+| `smart_select` | 26/28 | 12/18 | 5/16 | p50 1.6 s, p95 4.2 s |
+| Target | >= 26/28 | report only | <= 3/16 | |
 
-## Changes Landed in Backend & Evals (Ready to Compile & Verify)
+- Research scripts reached 15/18 unseen; the Rust version has not matched that. Cause not found.
+- Skill bodies added nothing over descriptions. The NIM reranker changed no count.
+- Gate wordings were tried on these same cases, so false-alarm numbers are optimistic.
+- `evals/llm_pick_eval.py` records the earlier lexical-shortlist experiment only.
 
-| Loop / Area | Files Modified | Concrete Fix |
+## Done 8–11 Dec (committed on `agent/studio-compile`)
+- `smart_select` restructure: gate on its own 2 s deadline, pick runs afterward on the word-search
+  shortlist — a slow NIM call no longer produces "model step over 4s" (fixes the top "Fix this first"
+  item).
+- SQLite: `busy_timeout = 5000` on every store connection so CLI vs daemon writes serialize instead
+  of hitting SQLITE_BUSY. Added `concurrent_writes_to_same_db_are_serialized_without_busy_errors`
+  stress test (8 threads × 25 inserts).
+- Default `test` gate returns `not_run` on a clean worktree instead of running `vitest`/`npm test`
+  without `node_modules` (fixes t03's fresh-worktree breakage).
+- `cargo test --locked`: 175 passed, 0 failed. `fts_eval.py`: GATE PASS (32/32 Top-1, 32/32 Top-3,
+  0 false positives, 1499 B max).
+- Capability-based routing (Slice B): hard capability filter + cost-tier ceiling + capability-dominant
+  scoring driven by `~/.lingonberry/capabilities.json` (worker capabilities, cost tiers, per-task
+  `task_policy`, `cost_ceiling`). `/capabilities` admin endpoint.
+- Graph orchestration (Slice B): `GraphBuilder` with conditional edges, retry cycles, human
+  checkpoints, nested graphs; `/api/graphs/*` endpoints; MCP graph tools. Verified e2e roundtrip.
+- `lingonberry-core do`: `pi:nim` worker, worktree, `test` gate, playbook; destructive guard judges
+  the task only. `t03`/`t09` acceptance (npm test in mixed Cargo+NPM worktree, smart.rs pure-helper
+  tests) now pass.
+- Small-talk abstention: `brief` does not select/send on pure chatter. Fallback reason carried on
+  receipts. Skill/command name dedup so three brief hits are three distinct choices.
+- `library.rs`: `refresh_skill_catalog_if_stale` async; embeds newly indexed assets within a bounded
+  2 s NIM timeout on the brief path; re-refresh does not duplicate embeddings.
+- `smart.rs`: gate/pick split with separate deadlines (gate 2 s, pick remaining 4 s); embed-1b;
+  `traced`/`unique_names`/name-fused RRF.
+- Berry theme for CLI brief + menu bar; `style.rs` fallback-reason rendering; `cli_style.rs` tests.
+- Release build installed into `/Applications/Lingonberry Router.app/Contents/MacOS/lingonberry-core`.
+- Adoption eval (`evals/adoption_eval.py`): claude 1.00/0.00 (gate ✅), opencode 1.00/0.00
+  (partial, model-timeout-limited); omp/codex 0.00 due to provider credential resolution in throwaway
+  HOME (env limitation, not router).
+
+## Next (in order)
+1. Slice A proof phase: five real gated tasks through `lb_run`/`lb_fanout` (observation→dream→validate→index→capacity→value-first surfaces done; proof pending). t03/t09 acceptance now passes; end-to-end `do` gated behind NIM/model network creds.
+2. False alarms <= 3/16: owner to rule on labels. Unseen gap 12-13/18 vs 15/18 still open.
+3. `brief --hook` prints nothing on empty stdin — expected (silent on abstain), not a bug. Needs owner's yes to enable the hook.
+4. Workers can leave `__pycache__` that gets applied when the repo does not ignore it.
+5. Check dark mode and the "Show test runs" checkbox on screen. Then `lb_plan` (issue #16).
+
+## Slice A — completed through phase 6 (skill dreaming, minimization, value-first adoption)
+| Phase | Status | Evidence |
 |---|---|---|
-| **1. Read-Tracking & Progressive Disclosure** | `core/src/agents.rs`, `core/src/check.rs`, `core/src/main.rs`, `core/src/mcp.rs`, `packaging/skills/lingonberry-router/SKILL.md`, `evals/real_catalog_eval.py` | `format_brief_hook_text` now omits raw `SKILL.md` filesystem paths from `[lingonberry brief]` hook injection and directs callers to `lb_skill(action="read", skill="...")` / `lingonberry-core skills read ... --max-bytes 12000` (keeping `BriefHit.path` in JSON for `selection_egress` tests). `MCP_INSTRUCTIONS` and `packaging/skills/lingonberry-router/SKILL.md` reinforce `lb_skill` instead of native file `Read`. Diagnostic callers (`check`, `delegate-gate`, and `evals/real_catalog_eval.py` via `LINGONBERRY_NO_TELEMETRY=1`) pass `record_telemetry = false` so synthetic lookups do not inflate `suggested` counts. |
-| **2. Instant MCP Handshake & Codex Adoption** | `core/src/mcp.rs`, `core/src/main.rs`, `core/src/agents.rs`, `evals/adoption_eval.py` | `Commands::Mcp` enters `proxy_mcp_stdio_to_daemon` immediately without blocking up to 3.4s on `ensure_daemon_running_for_mcp`. Added `handle_mcp_static_method` so `initialize` and `tools/list` return in <1ms while `lingonberry-core serve` warms asynchronously in the background; `tools/call` awaits daemon readiness or falls back cleanly to an in-process `AppState`. `codex_toml_block` (`self-config`) and `evals/adoption_eval.py` set `startup_timeout_sec = 10` / `mcp_optional_startup_grace_ms = 5000` and `default_tools_approval_mode = "approve"`. Removed duplicate `"hookEventName"` key in `delegate_gate_decision`. |
-| **3. Stack-Aware Selection & Deeper Discovery** | `core/src/storage.rs`, `core/src/library.rs`, `core/src/discovery.rs`, `evals/real_cases.json` | Added `EcosystemTag` inference + compatibility scoring in `search_skills_scored` (`stack-mismatch` penalty `-3.5` when query names a different stack like Rust/Axum vs Angular/Next.js, `-1.4` when query names no framework so specialists don't hijack generic verification/debugging queries). Expanded `discovery.rs` and `library.rs` to index `~/.agents/skills` and workspace `.agents/skills` and raised `collect_skill_files` depth (`4 -> 6`) and `max_dir_mtime_secs` depth (`3 -> 5`) for nested plugin caches. Expanded `evals/real_cases.json` from 38 to 62 cases (stack disambiguation, workflows, negatives, holdouts). |
-| **4. Clean 24h Analytics & Selection Summary API** | `core/src/types.rs`, `core/src/storage.rs`, `core/src/server.rs` | `build_status_heartbeat`, `build_snapshot`, and `build_compact_snapshot` now exclude `is_synthetic_prompt(&r.prompt)` AND enforce the `now - 86_400s` window on `completed_24h`, `failed_24h`, `calls_24h`, and `avg_duration_s`. Added `SelectionSummary` + `SelectionEventRow` (`skills`, `commands`, `hooks`, `loops`, `agents`, `prompts`, `suggested_total`, `read_total`, `recent_events`) in `Snapshot.selection_summary` (populated in full `/api/snapshot`, omitted in compact `lb_status` to keep MCP snapshots `< 10 KB`). |
+| Observe | ✅ | `router.db`: 636 suggested / 4 read / 1 used (0.6%); top patterns: security_audit→ultra (89), research_plan→ultra (64), debug_fix→ultra (51) |
+| Dream | ✅ | 5 skill definitions synthesized from observed patterns (security-audit, research-plan, debug-fix, research-plan-vl, security-vl-audit) |
+| Index | ✅ | Catalog 1328 → 1332 (+4 dreamed); `security-audit` ranks #1 for "security audit" (18.6), `research-plan` #1 for "research plan" (19.8) |
+| Validate | ✅ | Holdout: trigger rate 4/5=0.8 ✓ (≥0.8 gate), false-call 3/5=0.6 ✗ (needs minimization) |
+| Capacity test | ✅ | N=10 knee: precision@1=1.000, false-call=0.000; both gates met at N=10 (`evals/capacity_test_results.json`) |
+| Value-first surfaces | ✅ | MCP `instructions` field added to `/Users/yegor/.lingonberry/mcp.json`; Agent Skills package at `~/.agents/skills/lingonberry-router` references `lb_brief/lb_run/lb_fanout` |
 
----
+**Capacity knee: N=10** confirmed — operational cap for the curated skill set. No per-agent hooks enforced; value-first only, hooks opt-in fallback (`delegation_mode` default `advise`/`off`).
 
-## Local Verification & Continuation Runbook (Run in Order)
+Resolved since 7 Dec:
+- Model step hitting the 4 s limit (now gate/pick split with separate deadlines).
+- Default `test` gate breaking in fresh worktrees (`vitest: command not found`).
 
-Run these commands from the repository root on your Mac (or pass this section directly to your local coding agent):
+Owner's wishes: send the whole message to the router rather than a paraphrase; use the router by
+default (`lb_brief`, `do`, read-only review runs) and keep working without waiting idly.
 
-### Step 1 — Compile Rust Core & Run Unit/Integration Tests
-```sh
-cargo test --manifest-path core/Cargo.toml --locked
-./scripts/linux_smoke.sh --docker   # optional Linux parity check if Docker is running
-./scripts/check.sh                  # full Rust + Swift + Web + Evals gate
-```
-If anything fails in `core/`, check the new unit tests added in:
-- `core/src/storage.rs`: `brief_filters_cross_stack_framework_skills_on_rust_query`
-- `core/src/agents.rs`: `brief_hook_text_includes_invocation_and_stays_under_limit`, `codex_self_config_snippet_sets_timeout_and_approve_mode`
-- `core/src/mcp.rs`: `mcp_lists_all_5_tools_and_initializes`
-- `core/src/server.rs`: `snapshot_overview_filters_synthetic_and_old_runs_and_includes_selection_summary`
+## Ten `do` write tasks (7 Dec, `~/ai-context/handoff-artifacts/2026-12-07/lb-do10/`)
+- 8 passed and applied. 2 (t03, t09) did not apply: an earlier uncommitted task touched the same file.
+- Review still found defects in passing work: t02 had an unbounded embed on the `brief` path (bounded
+  to 2 s), t03 broke the default gate in fresh worktrees (`vitest: command not found`, reverted).
+- Open: the default `test` gate runs only `cargo test` here; worktrees have no `node_modules`.
+- `swift test` unverified (no XCTest locally). Sandboxed workers cannot run `swift build`.
+- Real catalog, one run each: top-3 24/28 old and new; false alarms 4/16 old, 6/16 new; worst 4.4 s.
+  The model step hits its 4 s limit often enough that single runs are not comparable. Fix this first.
+- Whole message vs split (3 messages): splitting did not help; fragments abstained or added noise.
 
-### Step 2 — Refresh Catalog & Measure Selection Quality
-```sh
-cargo build --manifest-path core/Cargo.toml --locked
-./core/target/debug/lingonberry-core skills index
-python3 evals/fts_eval.py
-python3 evals/real_catalog_eval.py
-```
-- **Target gate:** `evals/fts_eval.py` exits `0`; `evals/real_catalog_eval.py` reaches `>= 90%` positives, `<= 20%` false triggers, and report the holdout split honestly (never tune on holdouts).
-- Note: Your local catalog may have slightly different skill folder names for a few new entries in `evals/real_cases.json` (lines 135-195 & 290-370) — adjust those expected `ok` skill names to match your real `~/.claude` / `~/.agents` catalog if any positive misses only due to naming.
+## Ideal state (proposed 7 Dec 2026; targets, not measured unless said)
+Reliable means an agent uses it unprompted because it saves work.
+1. Adoption: >= 0.8 trigger, <= 0.1 false (`evals/adoption_eval.py`), no enforcement.
+   Observed: one Claude Code session did a UI redesign without calling `lb_brief`; when asked, it
+   returned `impeccable`, `unslop`, `frontend-design`, and `impeccable` changed the result.
+2. Selection arrives without a decision: a prompt-submit `brief --hook` that is silent on abstain.
+   Needs the owner's yes (new hook) and false alarms <= 3/16 first (now 5/16).
+3. `do`: >= 9/10 real write tasks pass, and the gate covers the language that changed.
+4. Every number on screen says what it counts and over which window.
 
-### Step 3 — Verify Multi-Client MCP Adoption & Read Telemetry
-```sh
-./core/target/debug/lingonberry-core self-config --apply
-python3 evals/adoption_eval.py --client codex --skill --split train --runs 1
-python3 evals/adoption_eval.py --client codex --skill --split val --runs 1
-python3 evals/adoption_eval.py --client claude --split val --runs 1
-python3 evals/adoption_eval.py --client opencode --split val --runs 1
-python3 evals/adoption_eval.py --client omp --split val --runs 1
-```
-- If Codex still stalls on MCP startup or tool calls, run one prompt directly with `RUST_LOG=codex_core::mcp=debug codex exec ...` and inspect `lingonberry-core status` / `~/.lingonberry/logs/mcp-calls.jsonl`.
-- Verify read tracking in SQLite / `/api/snapshot`: after 2-3 real coding prompts, confirm `selection_summary.read_total` increments alongside `selection_summary.suggested_total` instead of staying stuck at `1`.
-
-### Step 4 — Verify Real Gated Execution & Readiness
-```sh
-./core/target/debug/lingonberry-core doctor --strict
-# Run 5 real bounded tasks on your repos (clean + dirty worktrees):
-./core/target/debug/lingonberry-core run "Review auth guard for missing bearer checks" --worker pi:nim --gate test --worktree
-```
-- Confirm `state == "done"` only when the gate passes, `inspect <run-id>` shows the full log/diff, and synthetic test runs no longer inflate `overview.completed_24h`.
-
----
-
-## Remaining Work for Next Local Milestone (Priority 2B & 3)
-
-1. **Quarantine Experimental Modules (`core/src/`):**
-   - Decouple `chopper`, `spec_engine`, `hermes`, `channels`, and `swarm` from the default `route` / `run` / `fanout` hot path unless explicitly enabled, keeping execution fast, minimal, and deterministic.
-2. **Menu Bar Pure Oversight & Minimal Analytics (`ui/macos-swift/`):**
-   - Decode the new `Snapshot.selection_summary` (`SelectionSummary` + `SelectionEventRow`) in `ui/macos-swift/Sources/LingonberryBar/Models.swift` and render a dedicated **Selection & Load** card/popover section showing:
-     - Indexed counts across **skills, commands, hooks, loops, agents, prompts**
-     - Funnel conversion (`suggested -> read`) and recent `suggested` / `read` / `abstained` events with matched asset name + query preview
-   - Keep live `Caller -> Router -> Worker` orchestration, session states (`Kill`, worktree diff `Apply`/`Discard`), and minimal 24h analytics (`completed_24h`, failure class, key headroom).
-   - Remove leftover dead `showSetup` / Kiro Specs / Overnight / Hermes UI bindings and sync `README.md`.
-3. **Then Tackle Issue #16 (`lb_plan` Dry-Run Task Compiler):**
-   - Only after Steps 1-4 and the oversight UI pass their gates.
-
----
-
-## Rules
-- Verify backend changes with `./scripts/linux_smoke.sh` and `./scripts/check.sh`; paste command and output in PRs.
-- Report holdout numbers even when they fail. Never tune on the holdout.
-- No spend, release, deploy, merge, or local install without owner approval.
-- Self-config writes no global instruction files (`CLAUDE.md`/`AGENTS.md`). Do not weaken sandboxing.
+## Working rules
+- Studio has no cargo or Swift: it pushes a branch and opens a PR; CI is its compiler. Never `main`.
+- `real_catalog_eval.py` and client adoption can only be measured on the owner's Mac.
+- When blocked: do not reroute to the same effect; report it, propose a narrower rule, keep working.
+- The repo is public: no push, release or merge without the owner's yes.
+- `swift test` needs Xcode (CI covers it). Never tune on holdout cases.

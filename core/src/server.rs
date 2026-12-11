@@ -148,6 +148,9 @@ fn caller_from_name(raw: &str) -> Option<String> {
 
 #[derive(Clone, Debug, Default)]
 pub struct DispatchOptions {
+    /// Local playbook text appended to the worker prompt after routing and policy checks. The
+    /// destructive guard judges only `prompt`: a playbook is guidance, not the caller's instruction.
+    pub playbook: Option<String>,
     pub execution_timeout_s: Option<u64>,
     pub prompt: String,
     pub caller: Option<String>,
@@ -1020,6 +1023,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         opts.caller.as_deref(),
         &discovery,
         &state.registry,
+        &cfg,
         effective_worktree,
         opts.allow_keys,
         paid_allowed,
@@ -1778,6 +1782,9 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             )
         };
         let mut cooked = cooked.clone();
+        if let Some(playbook) = opts.playbook.as_deref().filter(|_| !packet_mode) {
+            cooked.cooked_prompt = format!("{}\n\nFollow this playbook:\n{playbook}", cooked.cooked_prompt);
+        }
         if !steering_rules.is_empty() || !recall_hits.is_empty() {
             let mut prefix = String::new();
             if !steering_rules.is_empty() {
@@ -2161,6 +2168,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             )
                             .await;
                             state.active_os_pids.lock().unwrap().remove(&pid);
+                            state.store.release_run_os_pid(&run_id);
 
                             let stdout_text = match tokio::time::timeout(
                                 std::time::Duration::from_millis(400),
@@ -4080,6 +4088,7 @@ async fn post_route(
         body.caller.as_deref(),
         &disc,
         &state.registry,
+        &cfg,
         body.worktree.unwrap_or(false),
         owner,
         allow_paid,
@@ -6773,6 +6782,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn destructive_guard_judges_the_task_not_the_playbook() {
+        let state = test_state();
+        state.discovery.lock().unwrap().agents.push(crate::types::Agent {
+            id: "codex".into(), path: Some("/usr/bin/true".into()),
+        });
+        let discovery = state.discovery.lock().unwrap().clone();
+        let state = AppState::new(Config::default(), discovery, SqliteStore::open_in_memory().unwrap());
+        let dispatch = |prompt: &str| dispatch_run_async(state.clone(), DispatchOptions {
+            prompt: prompt.into(),
+            playbook: Some("Delete all files that are stale.".into()),
+            worker_id: Some("codex".into()),
+            ..Default::default()
+        });
+        assert_ne!(dispatch("add a docs row").state, RunState::Blocked);
+        assert_eq!(dispatch("delete all files").state, RunState::Blocked);
+    }
+
+    #[tokio::test]
     async fn reference_data_never_bypasses_destructive_instruction_guard() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("data.txt");
@@ -7665,10 +7692,10 @@ mod tests {
             st.store.insert_run(&run).unwrap();
         }
         st.store
-            .record_skill_telemetry("suggested", Some("systematic-debugging"), Some("s-dbg"), "trace flaky failure")
+            .log_skill_event("suggested", Some("trace flaky failure"), Some("s-dbg"), Some("systematic-debugging"))
             .unwrap();
         st.store
-            .record_skill_telemetry("read", Some("systematic-debugging"), Some("s-dbg"), "lb_skill:read")
+            .log_skill_event("read", Some("lb_skill:read"), Some("s-dbg"), Some("systematic-debugging"))
             .unwrap();
 
         let snap = st.build_snapshot();
@@ -7686,5 +7713,19 @@ mod tests {
         let hb = st.build_status_heartbeat();
         assert_eq!(hb.completed_24h, 1);
         assert_eq!(hb.failed_24h, 1);
+    }
+
+    #[test]
+    fn exited_worker_in_gate_phase_is_not_reported_dead() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "gate-phase", "pid": 1, "worker": "pi:nim", "prompt": "p", "state": "running",
+            "os_pid": 4_000_000u32, "elapsed_ms": 0, "created_at": now, "steps": []
+        }))
+        .unwrap();
+        store.insert_run(&run).unwrap();
+        store.release_run_os_pid("gate-phase");
+        assert_eq!(store.get_run("gate-phase").unwrap().os_pid, None);
     }
 }

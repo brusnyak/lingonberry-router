@@ -27,7 +27,7 @@ pub fn mcp_tools_catalog() -> Value {
             {
                 "name": "lb_brief",
                 "annotations": { "title": "Find the right skill or agent", "readOnlyHint": true, "openWorldHint": false },
-                "description": "Call FIRST for any debugging, refactoring, code review, security audit, planning, research, design, testing, deployment or large-sweep task, and before spawning a subagent. Returns the owner's installed skill, command, hook, loop or agent that fits (max 3, under 1.5 KB) with why, or nothing when nothing fits. Local and fast. rerank=true explicitly approves sending the task and matched metadata to NVIDIA NIM.",
+                "description": "Call FIRST for any debugging, refactoring, code review, security audit, planning, research, design, testing, deployment or large-sweep task, and before spawning a subagent. Returns the owner's installed skill, command, hook, loop or agent that fits (max 3, under 1.5 KB) with why, or nothing when nothing fits. Local unless the owner enabled smart_select, which sends the task and asset descriptions to NVIDIA NIM; rerank=true also approves that.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -530,6 +530,7 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                     caller,
                     &disc,
                     &reg,
+                    &cfg,
                     worktree && !read_only,
                     true,
                     allow_paid,
