@@ -72,11 +72,44 @@ def run_benchmark(use_rerank: bool = False, json_out: bool = False) -> int:
     pos_rate = (top3 / len(pos)) * 100.0 if pos else 0.0
     top1_rate = (top1 / len(pos)) * 100.0 if pos else 0.0
 
+    result = {
+        "binary": str(bin_path),
+        "catalog_items": len(catalog),
+        "positive_queries": len(pos),
+        "top1": top1,
+        "top1_rate": round(top1_rate, 1),
+        "top3": top3,
+        "top3_rate": round(pos_rate, 1),
+        "negative_queries": len(neg),
+        "false_positives": len(false_pos),
+        "max_brief_payload_bytes": max_bytes,
+        "elapsed_ms": round(elapsed_ms, 2),
+        "pos_misses": pos_misses,
+        "false_pos": false_pos,
+    }
     ok = pos_rate >= 90.0 and len(false_pos) <= 2 and max_bytes <= 1500
-    print("GATE:", "PASS" if ok else "FAIL")
+    result["gate"] = "PASS" if ok else "FAIL"
+
+    if json_out:
+        print(json.dumps(result))
+    else:
+        print(f"Binary: {bin_path}")
+        print(f"Catalog items: {len(catalog)} (skills/commands/hooks/loops/agents)")
+        print(
+            f"Positive queries: {len(pos)} | Top-1: {top1}/{len(pos)} ({top1_rate:.1f}%) | Top-3: {top3}/{len(pos)} ({pos_rate:.1f}%)"
+        )
+        print(f"No-skill queries: {len(neg)} | False positives: {len(false_pos)}/{len(neg)}")
+        print(f"Max brief payload: {max_bytes} bytes (<1500 target) | Total time: {elapsed_ms:.2f} ms")
+        if pos_misses:
+            print("Positive misses:", pos_misses)
+        if false_pos:
+            print("False positives:", false_pos)
+        print("GATE:", "PASS" if ok else "FAIL")
+
     return 0 if ok else 1
 
 
 if __name__ == "__main__":
     rerank_flag = "--rerank" in sys.argv
-    sys.exit(run_benchmark(use_rerank=rerank_flag))
+    json_flag = "--json" in sys.argv
+    sys.exit(run_benchmark(use_rerank=rerank_flag, json_out=json_flag))
