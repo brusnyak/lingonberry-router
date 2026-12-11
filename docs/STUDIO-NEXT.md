@@ -11,7 +11,7 @@ Superseded historical proposals and old specs live in [archive/](./archive/). Th
 
 ---
 
-## State (7 Dec 2026, branch `agent/studio-compile`, local only; 7 Dec afternoon work is uncommitted)
+## State (7 Dec 2026, branch `agent/studio-compile`, committed; installed on the owner's Mac)
 
 Built, tested with `cargo test`, and installed on the owner's Mac:
 - `smart_select` (opt-in, `core/src/smart.rs`): word search + NIM embeddings shortlist. Gate runs
@@ -36,7 +36,7 @@ Built, tested with `cargo test`, and installed on the owner's Mac:
 - Gate wordings were tried on these same cases, so false-alarm numbers are optimistic.
 - `evals/llm_pick_eval.py` records the earlier lexical-shortlist experiment only.
 
-## Done 8 Dec (committed on `agent/studio-compile`)
+## Done 8–11 Dec (committed on `agent/studio-compile`)
 - `smart_select` restructure: gate on its own 2 s deadline, pick runs afterward on the word-search
   shortlist — a slow NIM call no longer produces "model step over 4s" (fixes the top "Fix this first"
   item).
@@ -45,16 +45,34 @@ Built, tested with `cargo test`, and installed on the owner's Mac:
   stress test (8 threads × 25 inserts).
 - Default `test` gate returns `not_run` on a clean worktree instead of running `vitest`/`npm test`
   without `node_modules` (fixes t03's fresh-worktree breakage).
-- `cargo test --locked`: 170 passed, 0 failed. `fts_eval.py`: GATE PASS (32/32 Top-1, 32/32 Top-3,
+- `cargo test --locked`: 175 passed, 0 failed. `fts_eval.py`: GATE PASS (32/32 Top-1, 32/32 Top-3,
   0 false positives, 1499 B max).
+- Capability-based routing (Slice B): hard capability filter + cost-tier ceiling + capability-dominant
+  scoring driven by `~/.lingonberry/capabilities.json` (worker capabilities, cost tiers, per-task
+  `task_policy`, `cost_ceiling`). `/capabilities` admin endpoint.
+- Graph orchestration (Slice B): `GraphBuilder` with conditional edges, retry cycles, human
+  checkpoints, nested graphs; `/api/graphs/*` endpoints; MCP graph tools. Verified e2e roundtrip.
+- `lingonberry-core do`: `pi:nim` worker, worktree, `test` gate, playbook; destructive guard judges
+  the task only. `t03`/`t09` acceptance (npm test in mixed Cargo+NPM worktree, smart.rs pure-helper
+  tests) now pass.
+- Small-talk abstention: `brief` does not select/send on pure chatter. Fallback reason carried on
+  receipts. Skill/command name dedup so three brief hits are three distinct choices.
+- `library.rs`: `refresh_skill_catalog_if_stale` async; embeds newly indexed assets within a bounded
+  2 s NIM timeout on the brief path; re-refresh does not duplicate embeddings.
+- `smart.rs`: gate/pick split with separate deadlines (gate 2 s, pick remaining 4 s); embed-1b;
+  `traced`/`unique_names`/name-fused RRF.
+- Berry theme for CLI brief + menu bar; `style.rs` fallback-reason rendering; `cli_style.rs` tests.
+- Release build installed into `/Applications/Lingonberry Router.app/Contents/MacOS/lingonberry-core`.
+- Adoption eval (`evals/adoption_eval.py`): claude 1.00/0.00 (gate ✅), opencode 1.00/0.00
+  (partial, model-timeout-limited); omp/codex 0.00 due to provider credential resolution in throwaway
+  HOME (env limitation, not router).
 
 ## Next (in order)
-1. Slice A proof phase: five real gated tasks through `lb_run`/`lb_fanout` (observation→dream→validate→index→capacity→value-first surfaces done; proof pending).
-2. `evals/adoption_eval.py --client claude` (not run: spends the owner's Claude quota, needs a yes).
-3. False alarms <= 3/16: owner to rule on labels. Unseen gap 12-13/18 vs 15/18 still open.
-4. `brief --hook` prints nothing on empty stdin — expected (silent on abstain), not a bug.
-5. Workers can leave `__pycache__` that gets applied when the repo does not ignore it.
-6. Check dark mode and the "Show test runs" checkbox on screen. Then `lb_plan` (issue #16).
+1. Slice A proof phase: five real gated tasks through `lb_run`/`lb_fanout` (observation→dream→validate→index→capacity→value-first surfaces done; proof pending). t03/t09 acceptance now passes; end-to-end `do` gated behind NIM/model network creds.
+2. False alarms <= 3/16: owner to rule on labels. Unseen gap 12-13/18 vs 15/18 still open.
+3. `brief --hook` prints nothing on empty stdin — expected (silent on abstain), not a bug. Needs owner's yes to enable the hook.
+4. Workers can leave `__pycache__` that gets applied when the repo does not ignore it.
+5. Check dark mode and the "Show test runs" checkbox on screen. Then `lb_plan` (issue #16).
 
 ## Slice A — completed through phase 6 (skill dreaming, minimization, value-first adoption)
 | Phase | Status | Evidence |
