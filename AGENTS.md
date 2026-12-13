@@ -79,3 +79,5 @@ Before marking a change done, check whether it alters any behavior described in 
 - `AGENTS.md` — this file (smart_select, gate, eval, and worker contract)
 
 A change that touches `core/src/` behavior without touching the docs that describe it is not done. `./scripts/check.sh` runs the test/eval suite; doc sync is a manual gate you self-enforce before calling it complete.
+
+Worktree gate dependencies: root and depth-3 package directories borrow base `node_modules`; root `.venv` is linked and activated for gates. Gates set `CARGO_TARGET_DIR` to the base crate/workspace target (or a shared repo-hashed cache for other layouts). Dependency paths are excluded from review and applied diffs, including staged links.

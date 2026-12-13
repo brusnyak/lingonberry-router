@@ -418,6 +418,13 @@ pub fn assess_apply_risk(name_status: &str, patch: &str, transcript: &str) -> Ve
     reasons
 }
 
+// Directory-only gitignore rules do not match symlinks. Filter dependency paths at every
+// diff boundary, including the final commit-to-commit patch if a worker force-staged them.
+const SOURCE_PATHS: &[&str] = &[
+    "--", ".", ":(exclude,glob)**/node_modules", ":(exclude,glob)**/node_modules/**",
+    ":(exclude,glob)**/.venv", ":(exclude,glob)**/.venv/**",
+];
+
 pub struct WorktreeHandle {
     pub repo_root: PathBuf,
     pub worktree_path: PathBuf,
@@ -442,10 +449,12 @@ impl WorktreeHandle {
             .output()
             .ok()?;
         if out.status.success() {
-            Some(Self {
-                repo_root,
-                worktree_path: wt_dir,
-            })
+            let handle = Self { repo_root, worktree_path: wt_dir };
+            if link_dependencies(&handle.repo_root, &handle.worktree_path).is_err() {
+                handle.cleanup();
+                return None;
+            }
+            Some(handle)
         } else {
             None
         }
@@ -453,7 +462,7 @@ impl WorktreeHandle {
 
     pub fn diff_summary(&self) -> Option<String> {
         let out = Command::new("git")
-            .args(["status", "--short"])
+            .args(["status", "--short"]).args(SOURCE_PATHS)
             .current_dir(&self.worktree_path)
             .output()
             .ok()?;
@@ -495,7 +504,7 @@ impl WorktreeHandle {
             .collect();
         if let Some(base_rev) = self.base_head_rev() {
             if let Ok(out) = Command::new("git")
-                .args(["diff", "--name-only", &base_rev])
+                .args(["diff", "--name-only", &base_rev]).args(SOURCE_PATHS)
                 .current_dir(&self.worktree_path)
                 .output()
             {
@@ -514,12 +523,12 @@ impl WorktreeHandle {
 
     pub fn diff_patch(&self, max_bytes: usize) -> String {
         let _ = Command::new("git")
-            .args(["add", "-N", "."])
+            .args(["add", "-N"]).args(SOURCE_PATHS)
             .current_dir(&self.worktree_path)
             .output();
         let target_rev = self.base_head_rev().unwrap_or_else(|| "HEAD".to_string());
         let Ok(out) = Command::new("git")
-            .args(["diff", &target_rev])
+            .args(["diff", &target_rev]).args(SOURCE_PATHS)
             .current_dir(&self.worktree_path)
             .output()
         else {
@@ -538,7 +547,7 @@ impl WorktreeHandle {
     /// `git merge-tree --write-tree` and `apply_to_base` can operate without touching base branches.
     fn snapshot_worktree_commit(&self) -> Result<Option<String>, String> {
         let add = Command::new("git")
-            .args(["add", "-A"])
+            .args(["add", "-A"]).args(SOURCE_PATHS)
             .current_dir(&self.worktree_path)
             .worktree_output()
             .map_err(|e| format!("git add failed: {e}"))?;
@@ -546,7 +555,7 @@ impl WorktreeHandle {
             return Err(String::from_utf8_lossy(&add.stderr).trim().to_string());
         }
         let status = Command::new("git")
-            .args(["status", "--porcelain"])
+            .args(["status", "--porcelain"]).args(SOURCE_PATHS)
             .current_dir(&self.worktree_path)
             .worktree_output()
             .map_err(|e| format!("git status failed: {e}"))?;
@@ -597,7 +606,7 @@ impl WorktreeHandle {
     /// point (merge-base of base HEAD and the worktree HEAD) through the working tree, so commits the
     /// worker made are reviewed too. No commit is made, so repository hooks never run during review.
     fn staged_diff(&self, args: &[&str]) -> Option<String> {
-        let add = Command::new("git").args(["add", "-N", "."]).current_dir(&self.worktree_path).worktree_output().ok()?;
+        let add = Command::new("git").args(["add", "-N"]).args(SOURCE_PATHS).current_dir(&self.worktree_path).worktree_output().ok()?;
         if !add.status.success() {
             return None;
         }
@@ -613,7 +622,7 @@ impl WorktreeHandle {
         let out = Command::new("git")
             .args(["diff", "--no-renames"])
             .args(args)
-            .arg(&fork)
+            .arg(&fork).args(SOURCE_PATHS)
             .current_dir(&self.worktree_path)
             .worktree_output()
             .ok()
@@ -780,7 +789,7 @@ impl WorktreeHandle {
         }
         let base_rev = String::from_utf8_lossy(&fork.stdout).trim().to_string();
         let diff = Command::new("git")
-            .args(["diff", "--binary", &base_rev, &wt_rev])
+            .args(["diff", "--binary", &base_rev, &wt_rev]).args(SOURCE_PATHS)
             .current_dir(&self.repo_root)
             .worktree_output()
             .map_err(|e| format!("git diff failed: {e}"))?;
@@ -798,7 +807,7 @@ impl WorktreeHandle {
         let base_is_dirty = !dirty_paths.is_empty();
         if base_is_dirty {
             let names = Command::new("git")
-                .args(["diff", "--name-only", "-z", &base_rev, &wt_rev])
+                .args(["diff", "--name-only", "-z", &base_rev, &wt_rev]).args(SOURCE_PATHS)
                 .current_dir(&self.repo_root)
                 .worktree_output()
                 .map_err(|e| format!("git diff failed: {e}"))?;
@@ -970,38 +979,126 @@ fn changed_language_checks(cwd: &Path) -> Option<String> {
     (!checks.is_empty()).then(|| checks.join(" && "))
 }
 
-/// A fresh worktree has no `node_modules`; borrow the main checkout's for the length of the gate.
-/// The link is removed on drop: `.gitignore`'s `node_modules/` does not match a symlink.
-struct BorrowedModules(PathBuf);
+/// Visit root and three directory levels, never following directory symlinks or dependencies.
+fn dependency_dirs(root: &Path) -> Vec<PathBuf> {
+    fn visit(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        out.push(dir.to_path_buf());
+        if depth == 3 { return; }
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if matches!(entry.file_name().to_str(), Some("node_modules" | ".git" | ".venv" | "target")) {
+                    continue;
+                }
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    visit(&entry.path(), depth + 1, out);
+                }
+            }
+        }
+    }
+    let mut dirs = Vec::new();
+    visit(root, 0, &mut dirs);
+    dirs
+}
 
-impl BorrowedModules {
-    fn link(cwd: &Path) -> Option<Self> {
-        let link = cwd.join("node_modules");
-        if !cwd.join("package.json").exists() || link.symlink_metadata().is_ok() {
-            return None;
+/// Only create absent links; never follow a worktree parent symlink out of the checkout.
+fn link_dependencies(base: &Path, worktree: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut links = Vec::new();
+    for dir in dependency_dirs(base) {
+        let relative = dir.strip_prefix(base).expect("directory under base");
+        let mut dest = worktree.to_path_buf();
+        let mut safe = true;
+        for part in relative.components() {
+            dest.push(part);
+            if !fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) {
+                safe = false;
+                break;
+            }
         }
-        let top = git_lines(cwd, &["rev-parse", "--show-prefix"]).first().map(|p| p.trim().to_string()).unwrap_or_default();
-        let common = git_lines(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-        let source = Path::new(common.first()?.trim()).parent()?.join(top).join("node_modules");
-        if !source.is_dir() {
-            return None;
+        if !safe { continue; }
+        let mut names = Vec::new();
+        if dir.join("package.json").is_file() { names.push("node_modules"); }
+        if relative.as_os_str().is_empty() { names.push(".venv"); }
+        for name in names {
+            let source = dir.join(name);
+            let link = dest.join(name);
+            if !source.is_dir() || fs::symlink_metadata(&link).is_ok() { continue; }
+            #[cfg(unix)]
+            let result = std::os::unix::fs::symlink(&source, &link);
+            #[cfg(windows)]
+            let result = std::os::windows::fs::symlink_dir(&source, &link);
+            if let Err(error) = result {
+                for created in &links { let _ = fs::remove_file(created); }
+                return Err(error);
+            }
+            links.push(link);
         }
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&source, &link).ok()?;
-        Some(Self(link))
+    }
+    Ok(links)
+}
+
+fn base_checkout(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    let root = git_repo_root(cwd)?;
+    let common = git_lines(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let base = Path::new(common.first()?.trim()).parent()?.to_path_buf();
+    Some((base, root))
+}
+
+/// Also support gates in worktrees created outside WorktreeHandle; remove only links we created.
+struct BorrowedDependencies(Vec<PathBuf>);
+
+impl BorrowedDependencies {
+    fn link(cwd: &Path) -> std::io::Result<Self> {
+        let Some((base, root)) = base_checkout(cwd) else { return Ok(Self(Vec::new())); };
+        Ok(Self(link_dependencies(&base, &root)?))
     }
 }
 
-impl Drop for BorrowedModules {
+impl Drop for BorrowedDependencies {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        for link in &self.0 { let _ = fs::remove_file(link); }
     }
+}
+
+/// Apply dependency environment to the child only, never the router's process environment.
+fn gate_command(program: &str, cwd: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.current_dir(cwd);
+    if let Some((base, root)) = base_checkout(cwd) {
+        let resolved = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        if let Ok(relative) = resolved.strip_prefix(&root) {
+            let source = base.join(relative);
+            // Prefer a workspace manifest above the current crate so members share its target.
+            let cargo = source.ancestors().take_while(|p| p.starts_with(&base))
+                .filter(|p| p.join("Cargo.toml").is_file()).last()
+                .map(Path::to_path_buf)
+                .or_else(|| source.join("core/Cargo.toml").is_file().then(|| source.join("core")));
+            if let Some(cargo) = cargo {
+                command.env("CARGO_TARGET_DIR", cargo.join("target"));
+            } else if dependency_dirs(&base).iter().any(|d| d.join("Cargo.toml").is_file()) {
+                use sha2::{Digest, Sha256};
+                let hash = format!("{:x}", Sha256::digest(base.as_os_str().as_encoded_bytes()));
+                command.env("CARGO_TARGET_DIR", lingonberry_home().join("cache/cargo-target").join(hash));
+            }
+        }
+        let venv = base.join(".venv");
+        if venv.is_dir() {
+            let mut paths = vec![venv.join("bin")];
+            if let Some(path) = std::env::var_os("PATH") { paths.extend(std::env::split_paths(&path)); }
+            if let Ok(path) = std::env::join_paths(paths) { command.env("PATH", path); }
+            command.env("VIRTUAL_ENV", venv);
+        }
+    }
+    command
 }
 
 /// Gate used when a write run names none: `git diff --check` plus the test command detected for the
 /// changed languages. Passes only when a test command actually ran; a whitespace check alone is
 /// reported `not_run` so the run stays `unverified` instead of looking verified.
 pub fn default_gate(cwd: &Path) -> GateOutcome {
+    let _modules = match BorrowedDependencies::link(cwd) {
+        Ok(links) => links,
+        Err(e) => return GateOutcome { status: "failed", passed: Some(false), detail: format!("dependency setup failed: {e}") },
+    };
     let check = Command::new("git").args(["diff", "--check", "HEAD"]).current_dir(cwd).output();
     match check {
         Ok(o) if !o.status.success() => {
@@ -1027,7 +1124,7 @@ pub fn default_gate(cwd: &Path) -> GateOutcome {
             detail: "default gate: git diff --check ok; no test command detected for the changed files".into(),
         };
     };
-    match Command::new("sh").args(["-c", &cmd]).current_dir(cwd).output() {
+    match gate_command("sh", cwd).args(["-c", &cmd]).output() {
         Ok(o) if o.status.success() => GateOutcome {
             status: "passed",
             passed: Some(true),
@@ -1058,7 +1155,10 @@ pub fn execute_verification_gate(gate_spec: Option<&str>, cwd: &Path) -> GateOut
         };
     };
 
-    let _modules = BorrowedModules::link(cwd);
+    let _modules = match BorrowedDependencies::link(cwd) {
+        Ok(links) => links,
+        Err(e) => return GateOutcome { status: "failed", passed: Some(false), detail: format!("dependency setup failed: {e}") },
+    };
     if spec == "default" {
         return default_gate(cwd);
     }
@@ -1128,9 +1228,8 @@ pub fn execute_verification_gate(gate_spec: Option<&str>, cwd: &Path) -> GateOut
         "git-clean" => ("git", vec!["status", "--porcelain"]),
         other => {
             // Allow safe custom shell command only when explicitly requested by local CLI/owner
-            let res = Command::new("sh")
+            let res = gate_command("sh", cwd)
                 .args(["-c", other])
-                .current_dir(cwd)
                 .output();
             return match res {
                 Ok(out) => {
@@ -1164,7 +1263,10 @@ pub fn execute_verification_gate(gate_spec: Option<&str>, cwd: &Path) -> GateOut
         }
     };
 
-    match Command::new(program).args(&args).current_dir(cwd).output() {
+    let mut command = gate_command(program, cwd);
+    command.args(&args);
+    if spec == "git-clean" { command.args(SOURCE_PATHS); }
+    match command.output() {
         Ok(out) => {
             let rc = out.status.code().unwrap_or(1);
             let combined = format!(
@@ -1353,7 +1455,100 @@ mod gate_language_tests {
     }
 
     #[test]
+    fn worktree_gate_dependencies_are_reused_and_excluded_from_apply() {
+        let _env = crate::HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for dir in ["", "apps/web", "a/b/c", "a/b/c/d"] {
+            let package = repo.join(dir);
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("package.json"), "{}").unwrap();
+        }
+        std::fs::write(repo.join("core-placeholder"), "base\n").unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        for dir in ["", "apps/web", "a/b/c", "a/b/c/d"] {
+            std::fs::create_dir_all(repo.join(dir).join("node_modules")).unwrap();
+        }
+        std::fs::create_dir_all(repo.join(".venv/bin")).unwrap();
+        std::env::set_var("LINGONBERRY_HOME", tmp.path().join("lb"));
+        let repo = repo.canonicalize().unwrap();
+        let handle = WorktreeHandle::create("dependencies", &repo).unwrap();
+        for dir in ["", "apps/web", "a/b/c"] {
+            assert_eq!(std::fs::read_link(handle.worktree_path.join(dir).join("node_modules")).unwrap(), repo.join(dir).join("node_modules"));
+        }
+        assert!(!handle.worktree_path.join("a/b/c/d/node_modules").exists());
+        assert!(handle.worktree_path.join(".venv").is_dir());
+        assert!(handle.diff_summary().is_none());
+        assert_eq!(handle.preview_merge().unwrap(), "clean_noop");
+        assert_eq!(execute_verification_gate(Some("git-clean"), &handle.worktree_path).status, "passed");
+        std::fs::write(handle.worktree_path.join("core-placeholder"), "edited\n").unwrap();
+        // Even a worker force-staging the links must not send them back to the base.
+        git(&handle.worktree_path, &["add", "-f", "node_modules", ".venv", "apps/web/node_modules"]);
+        let patch = handle.diff_patch(100_000);
+        assert!(patch.contains("edited"));
+        assert!(!patch.contains("node_modules"), "{patch}");
+        assert!(!patch.contains(".venv"), "{patch}");
+        assert!(handle.review_risk("").is_empty());
+        handle.apply_to_base().unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("core-placeholder")).unwrap(), "edited\n");
+        assert!(!repo.join("node_modules").is_symlink());
+        assert!(!repo.join(".venv").is_symlink());
+        assert!(git_lines(&repo, &["diff", "--cached", "--name-only", "-z"]).iter().all(|p| !p.contains("node_modules") && !p.contains(".venv")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependency_setup_preserves_existing_paths_and_avoids_parent_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let wt = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        for dir in [&base, &wt, &outside] { fs::create_dir_all(dir).unwrap(); }
+        for name in ["existing", "redirected", "dangling"] {
+            fs::create_dir_all(base.join(name).join("node_modules")).unwrap();
+            fs::write(base.join(name).join("package.json"), "{}").unwrap();
+        }
+        fs::create_dir_all(wt.join("existing/node_modules")).unwrap();
+        fs::create_dir_all(wt.join("dangling")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, wt.join("redirected")).unwrap();
+            std::os::unix::fs::symlink("missing", wt.join("dangling/node_modules")).unwrap();
+        }
+        let links = link_dependencies(&base, &wt).unwrap();
+        assert!(links.is_empty());
+        assert!(!wt.join("existing/node_modules").is_symlink());
+        assert!(!outside.join("node_modules").exists());
+        #[cfg(unix)]
+        assert_eq!(fs::read_link(wt.join("dangling/node_modules")).unwrap(), PathBuf::from("missing"));
+    }
+
+    #[test]
+    fn gate_process_reuses_cargo_target_and_python_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(repo.join("core")).unwrap();
+        std::fs::write(repo.join("core/Cargo.toml"), "[package]\nname='fixture'\nversion='0.1.0'\n").unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        std::fs::create_dir_all(repo.join(".venv/bin")).unwrap();
+        git(&repo, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap(), "HEAD"]);
+        let repo = repo.canonicalize().unwrap();
+        let cmd = format!("test \"$CARGO_TARGET_DIR\" = {} && test \"$VIRTUAL_ENV\" = {} && test \"${{PATH%%:*}}\" = {}", sh_quote(repo.join("core/target").to_str().unwrap()), sh_quote(repo.join(".venv").to_str().unwrap()), sh_quote(repo.join(".venv/bin").to_str().unwrap()));
+        let result = execute_verification_gate(Some(&cmd), &wt);
+        assert_eq!(result.status, "passed", "{}", result.detail);
+        let result = execute_verification_gate(Some(&cmd), &wt.join("core"));
+        assert_eq!(result.status, "passed", "{}", result.detail);
+    }
+
+    #[test]
     fn overlapping_apply_advises_a_command_that_works() {
+        let _env = crate::HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         let wt = tmp.path().join("wt-overlap-test");

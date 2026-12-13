@@ -324,3 +324,4 @@ python3 core/scripts/run_eval.py  # FAIL (nothing accuracy + response size)
 ```
 
 All commands verified above; outputs match this document.
+Worktree gate dependencies: root and depth-3 package directories borrow base `node_modules`; root `.venv` is linked and activated for gates. Gates set `CARGO_TARGET_DIR` to the base crate/workspace target (or a shared repo-hashed cache for other layouts). Dependency paths are excluded from review and applied diffs, including staged links.
