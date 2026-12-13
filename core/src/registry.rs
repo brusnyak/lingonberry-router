@@ -589,12 +589,76 @@ impl Registry {
             return Ok(k.name.clone());
         }
 
+        let total = guard
+            .keys
+            .values()
+            .filter(|k| provider.map(|p| k.provider == p).unwrap_or(true))
+            .count();
+        let cooling: Vec<f64> = guard
+            .keys
+            .values()
+            .filter(|k| provider.map(|p| k.provider == p).unwrap_or(true))
+            .filter(|k| now < k.cooling_until)
+            .map(|k| k.cooling_until - now)
+            .collect();
+        let cause = if total > 0 && cooling.len() == total {
+            format!(
+                "; all {total} key(s) in cooldown after upstream failures, next free in {:.0}s",
+                cooling.iter().cloned().fold(f64::MAX, f64::min)
+            )
+        } else if !cooling.is_empty() {
+            format!("; {}/{total} key(s) in cooldown, the rest at max_inflight or rpm_limit", cooling.len())
+        } else {
+            String::new()
+        };
         bail!(
-            "no free key (provider={}, max_inflight={}, rpm_limit={})",
+            "no free key (provider={}, max_inflight={}, rpm_limit={}){cause}",
             provider.unwrap_or("any"),
             max_inflight,
             provider.and_then(|p| caps.get(p).copied()).unwrap_or(default_rpm)
         );
+    }
+
+    /// Seconds until the first key of `provider` leaves cooldown, only when EVERY candidate key
+    /// is cooling. `None` means a slot may free up sooner (inflight/rpm), so waiting is worthwhile.
+    pub fn all_cooling_for(&self, provider: Option<&str>) -> Option<f64> {
+        let guard = self.inner.lock().unwrap();
+        let now = now_sec();
+        let left: Vec<f64> = guard
+            .keys
+            .values()
+            .filter(|k| provider.map(|p| k.provider == p).unwrap_or(true))
+            .map(|k| k.cooling_until - now)
+            .collect();
+        (!left.is_empty() && left.iter().all(|l| *l > 0.0))
+            .then(|| left.iter().cloned().fold(f64::MAX, f64::min))
+    }
+
+    /// Like `lease_guard`, but waits up to `wait` for a key to free up (inflight or rpm window)
+    /// instead of failing at once. Gives up early when every key is cooling for longer than the
+    /// remaining wait, and returns the last lease error (which names cooldown when that is the cause).
+    pub async fn lease_guard_wait(
+        &self,
+        prefer: Option<&str>,
+        provider: Option<&str>,
+        wait: std::time::Duration,
+    ) -> Result<LeaseGuard> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match self.lease_guard(prefer, provider) {
+                Ok(g) => return Ok(g),
+                Err(e) => {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(e);
+                    }
+                    if self.all_cooling_for(provider).is_some_and(|c| c > left.as_secs_f64()) {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(left.min(std::time::Duration::from_millis(100))).await;
+                }
+            }
+        }
     }
 
     pub fn release_key(&self, name: &str, ok: bool, custom_cooldown_s: Option<u64>) {
@@ -730,6 +794,45 @@ mod tests {
             after.iter().find(|k| k.name == "NIM_1").unwrap().status,
             "down"
         );
+    }
+
+    #[tokio::test]
+    async fn single_key_pool_serves_four_waiters_sequentially() {
+        let mut cfg = Config::default();
+        cfg.max_inflight_per_key = 1;
+        let reg = Registry::new(&sample_discovery(), &cfg);
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let reg = reg.clone();
+                tokio::spawn(async move {
+                    let g = reg
+                        .lease_guard_wait(None, Some("groq"), std::time::Duration::from_secs(10))
+                        .await
+                        .expect("waiter must get the key once it frees");
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    g.complete(true, None);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(reg.key_status().iter().find(|k| k.name == "GROQ_API_KEY").unwrap().ok_24h, 4);
+    }
+
+    #[tokio::test]
+    async fn cooling_pool_fails_fast_and_names_cooldown() {
+        let reg = Registry::new(&sample_discovery(), &Config::default());
+        let g = reg.lease_guard(None, Some("groq")).unwrap();
+        g.complete(false, Some(120));
+        let started = std::time::Instant::now();
+        let err = reg
+            .lease_guard_wait(None, Some("groq"), std::time::Duration::from_secs(5))
+            .await
+            .err()
+            .expect("cooling key cannot be leased");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "must not wait out a long cooldown");
+        assert!(err.to_string().contains("cooldown"), "{err}");
     }
 
     #[test]

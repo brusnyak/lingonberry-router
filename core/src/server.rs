@@ -1594,6 +1594,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         worker.model = Some(m.clone());
                     }
                     guard = Some(g);
+                } else if worker.agent == "pi" && cfg.lease_wait_s > 0 {
+                    // pi leases its key per request at the loopback proxy, which waits up to
+                    // `lease_wait_s` for one to free up. Dispatch must not fail the run first.
+                    log_event(
+                        "lease_deferred_to_proxy",
+                        serde_json::json!({ "worker": worker.id, "reason": e.to_string() }),
+                    );
                 } else {
                     return make_rejected_run(
                         worker.id.clone(),
@@ -6526,12 +6533,18 @@ async fn post_v1_chat_completions(
 
     let mut last_error: Option<(u16, String)> = None;
     for attempt in 0..3 {
-        let guard = match state.registry.lease_guard(None, Some(&provider)) {
+        let lease_wait = std::time::Duration::from_secs(state.config.lock().unwrap().lease_wait_s);
+        let guard = match state.registry.lease_guard_wait(None, Some(&provider), lease_wait).await {
             Ok(g) => g,
             Err(e) => {
+                // Keep the real upstream failure that used up the keys; "no free key" is only the tail.
+                let (code, msg) = match last_error.take() {
+                    Some((code, msg)) => (code, format!("{msg} (then: {e})")),
+                    None => (429, format!("{e}")),
+                };
                 return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(serde_json::json!({ "error": { "message": format!("{e}") } })),
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
+                    Json(serde_json::json!({ "error": { "message": redact_secrets(&msg) } })),
                 )
                     .into_response();
             }
