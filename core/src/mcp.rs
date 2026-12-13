@@ -145,6 +145,36 @@ pub fn mcp_tools_catalog() -> Value {
     })
 }
 
+/// Make a dry-run receipt reflect a pinned worker: promote it from the alternatives, or keep the
+/// auto pick visible but record why the pinned one would not run.
+fn pin_dry_run_worker(receipt: &mut crate::types::Receipt, want: &str) {
+    let matches = |w: &str| w == want || w.split(':').next() == Some(want);
+    if receipt.selected.as_ref().is_some_and(|s| matches(&s.worker)) {
+        return;
+    }
+    if let Some(i) = receipt.alternatives.iter().position(|a| matches(&a.worker)) {
+        let pinned = receipt.alternatives.remove(i);
+        if let Some(prev) = receipt.selected.replace(pinned) {
+            receipt.alternatives.insert(0, prev);
+        }
+        if let Some(sel) = receipt.selected.as_mut() {
+            sel.reason = format!("pinned by caller; {}", sel.reason);
+        }
+        return;
+    }
+    let why = receipt
+        .exclusions
+        .iter()
+        .find(|e| e.candidate_id.split(", ").any(matches))
+        .map(|e| format!("{}: {}", e.code, e.evidence))
+        .unwrap_or_else(|| "not discovered or not eligible for this task".into());
+    receipt.exclusions.push(crate::types::ReceiptExclusion {
+        candidate_id: want.to_string(),
+        code: "PINNED_WORKER_UNAVAILABLE".into(),
+        evidence: format!("a real run with worker={want} would be refused ({why})"),
+    });
+}
+
 /// `approve_paid`, or the deprecated `approve` alias. Never implies `approve_apply`.
 fn approve_paid_arg(args: &Value) -> bool {
     args["approve_paid"]
@@ -550,6 +580,12 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                     cwd_path.as_deref(),
                     read_only,
                 );
+                // A pinned worker is what a real run would use, so the preview must show it
+                // (or say why it is refused) instead of the auto pick.
+                let mut receipt = receipt;
+                if let Some(want) = args["worker"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    pin_dry_run_worker(&mut receipt, want);
+                }
                 let _ = state.store.insert_receipt(&receipt);
                 return serde_json::to_value(receipt).unwrap_or_default();
             }
@@ -1081,6 +1117,46 @@ fn compact_jobs(mut snapshot: Value) -> Value {
         }
     }
     snapshot
+}
+
+#[cfg(test)]
+mod pin_dry_run_tests {
+    use crate::types::{Receipt, ReceiptSelection};
+
+    fn sel(worker: &str) -> ReceiptSelection {
+        ReceiptSelection {
+            worker: worker.into(), model: None, capabilities: vec![], missing_capabilities: vec![],
+            effort: None, gate: None, reason: "score".into(), capability_score: None, total_score: None,
+        }
+    }
+
+    fn receipt() -> Receipt {
+        let mut r: Receipt = serde_json::from_value(serde_json::json!({
+            "receipt_id": "r", "context_hash": "", "catalog_hash": "", "policy_hash": "", "pool_hash": "",
+            "registry_hash": "", "phase": "plan", "selected": null, "alternatives": [], "exclusions": [],
+            "abstention": null, "created_at": "", "caller": null, "cooked": null
+        })).unwrap();
+        r.selected = Some(sel("pi:nim"));
+        r.alternatives = vec![sel("codex"), sel("pi:google")];
+        r
+    }
+
+    #[test]
+    fn pinned_alternative_becomes_selected() {
+        let mut r = receipt();
+        super::pin_dry_run_worker(&mut r, "codex");
+        assert_eq!(r.selected.as_ref().unwrap().worker, "codex");
+        assert!(r.selected.as_ref().unwrap().reason.starts_with("pinned"));
+        assert_eq!(r.alternatives[0].worker, "pi:nim");
+    }
+
+    #[test]
+    fn unknown_pinned_worker_is_reported_not_silently_replaced() {
+        let mut r = receipt();
+        super::pin_dry_run_worker(&mut r, "kilo");
+        assert_eq!(r.selected.as_ref().unwrap().worker, "pi:nim");
+        assert!(r.exclusions.iter().any(|e| e.code == "PINNED_WORKER_UNAVAILABLE" && e.candidate_id == "kilo"));
+    }
 }
 
 #[cfg(test)]

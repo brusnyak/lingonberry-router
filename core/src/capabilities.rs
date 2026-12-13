@@ -30,6 +30,15 @@ pub fn probe_model_capabilities(model_id: Option<&str>, provider: &str, agent: &
         || lower_model.contains("neon")
         || lower_model.ends_with("-pro")
         || lower_model.contains("2.5-pro")
+        // Thinking-model families the pool actually serves (NIM, Groq, Google).
+        || lower_model.contains("-super")
+        || lower_model.contains("gpt-oss")
+        || lower_model.contains("gemini-2.5")
+        || lower_model.contains("gemini-3")
+        || lower_model.contains("kimi-k")
+        || lower_model.contains("glm-")
+        // These CLIs always run their vendor's frontier reasoning model, even with no model id.
+        || matches!(agent, "claude" | "codex")
     {
         caps.insert(ModelCapability::Reasoning);
     }
@@ -244,6 +253,23 @@ mod tests {
         let bolt = probe_model_capabilities(Some("nvidia/nemotron-3.5-bolt-e4b"), "nim", "pi");
         assert!(bolt.contains(&"coding".to_string()));
         assert!(bolt.contains(&"fast".to_string()));
+    }
+
+    #[test]
+    fn research_capable_workers_are_marked_reasoning() {
+        // Regression: research_plan requires reasoning, and no worker had it, so routing was score noise.
+        for (model, prov, agent) in [
+            (None, "", "codex"),
+            (None, "", "claude"),
+            (Some("nvidia/nemotron-3.5-super-vl-120b-a12b"), "nim", "pi"),
+            (Some("openai/gpt-oss-120b"), "groq", "pi"),
+            (Some("gemini-2.5-flash"), "google", "pi"),
+        ] {
+            let caps = probe_model_capabilities(model, prov, agent);
+            assert!(caps.contains(&"reasoning".to_string()), "{agent}/{model:?} lacks reasoning: {caps:?}");
+        }
+        let bolt = probe_model_capabilities(Some("nvidia/nemotron-3.5-bolt-e4b"), "nim", "pi");
+        assert!(!bolt.contains(&"reasoning".to_string()), "small fast models stay non-reasoning");
     }
 
     #[test]

@@ -2819,6 +2819,10 @@ fn build_worker_cli_args(
             }
             a.push("--sandbox".into());
             a.push(if read_only { "read-only" } else { "workspace-write" }.into());
+            // Web search is Codex's own read-only tool, outside the shell sandbox. Without it,
+            // research runs had no web at all and callers bypassed the router to get it.
+            a.push("-c".into());
+            a.push("web_search=\"live\"".into());
             a.push(worker_prompt.to_string());
             a
         }
