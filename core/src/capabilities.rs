@@ -117,7 +117,9 @@ pub fn derive_task_capabilities(task_class: &str, raw_prompt: &str) -> (Vec<Stri
             preferred.insert(ModelCapability::Orchestrator);
         }
         _ => {
-            required.insert(ModelCapability::Fast);
+            // general_synthesis: speed and price are preferences that rank workers, never a gate;
+            // a pooled worker without the `fast` tag must still be able to summarise or draft.
+            preferred.insert(ModelCapability::Fast);
             preferred.insert(ModelCapability::Cheap);
         }
     }
@@ -215,7 +217,7 @@ pub fn capability_matrix_payload(workers: &[DiscoveredWorker], cfg: &Config) -> 
             "debug_fix": { "required": ["coding", "reasoning"], "preferred": ["fast"] },
             "security_audit": { "required": ["reasoning"], "preferred": ["coding"] },
             "research_plan": { "required": ["reasoning"], "preferred": ["orchestrator"] },
-            "general_synthesis": { "required": ["fast"], "preferred": ["cheap"] }
+            "general_synthesis": { "required": [], "preferred": ["fast", "cheap"] }
         },
         "provider_rpm": cfg.provider_rpm,
         "workers": worker_profiles,
@@ -225,6 +227,13 @@ pub fn capability_matrix_payload(workers: &[DiscoveredWorker], cfg: &Config) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn general_synthesis_prefers_but_does_not_require_fast() {
+        let (req, pref) = derive_task_capabilities("general_synthesis", "summarize the findings");
+        assert!(req.is_empty(), "{req:?}");
+        assert!(pref.contains(&"fast".to_string()));
+    }
 
     #[test]
     fn probes_vision_and_coding_capabilities() {

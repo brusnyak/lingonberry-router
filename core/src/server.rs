@@ -4428,7 +4428,6 @@ pub struct FanoutRequest {
 
 pub fn dispatch_fanout_batch(state: AppState, req: FanoutRequest) -> (String, Vec<Run>) {
     let group = format!("fan-{}", &Uuid::new_v4().to_string()[..6]);
-    let disc = state.discovery.lock().unwrap().clone();
     let requested_worker = req
         .worker
         .as_deref()
@@ -4442,39 +4441,15 @@ pub fn dispatch_fanout_batch(state: AppState, req: FanoutRequest) -> (String, Ve
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let mut all_workers = state.registry.list_workers();
-    // Prefer pooled API workers (`pi:*`) ahead of local CLIs for concurrent key-pool fanout.
-    all_workers.sort_by_key(|w| if w.agent == "pi" { 0usize } else { 1usize });
-    let eligible_workers: Vec<_> = all_workers
-        .iter()
-        .filter(|w| req.allow_paid || w.cost_tier != KeyCostTier::MeteredPaid)
-        .filter(|w| !state.registry.is_worker_down(&w.id))
-        .filter(|w| {
-            requested_model
-                .as_deref()
-                .map(|m| provider_supports_model(&w.provider, m, &disc))
-                .unwrap_or(true)
-        })
-        .collect();
-    let pool = if eligible_workers.is_empty() && requested_model.is_none() {
-        all_workers.iter().collect::<Vec<_>>()
-    } else {
-        eligible_workers
-    };
     let live = req
         .live_api
         .unwrap_or_else(|| state.execution == ExecutionMode::Live);
     let mut runs = Vec::new();
-    for (idx, p) in req.prompts.into_iter().enumerate() {
-        // Explicit worker is ALWAYS honored across every branch (dispatch_run_async will reject
-        // loudly if nonexistent or incompatible with requested_model).
-        let w_id = if let Some(ref explicit) = requested_worker {
-            Some(explicit.clone())
-        } else if pool.is_empty() {
-            None
-        } else {
-            Some(pool[idx % pool.len()].id.clone())
-        };
+    for p in req.prompts.into_iter() {
+        // Explicit worker is honored as-is. Otherwise each prompt goes through the normal selector
+        // (capabilities, key headroom, cost tier) and is marked auto-selected, so a failed lease or
+        // provider can fail over; a fixed round-robin pick would make every capability miss final.
+        let w_id = requested_worker.clone();
         runs.push(dispatch_run_async(
             state.clone(),
             DispatchOptions {
@@ -6951,6 +6926,35 @@ mod tests {
             keychain_slots: vec![],
         };
         AppState::new(Config::default(), disc, store)
+    }
+
+    #[tokio::test]
+    async fn fanout_synthesis_prompts_never_hit_missing_required_capability() {
+        let mut disc = DiscoveryData {
+            agents: vec![crate::types::Agent { id: "pi".into(), path: Some("/usr/bin/true".into()) }],
+            keys: std::collections::BTreeMap::new(),
+            providers: std::collections::BTreeMap::new(),
+            library_dirs: vec![], ssh_hosts: vec![], git_projects: vec![],
+            browsers: vec![], stores: vec![], keychain_slots: vec![],
+        };
+        disc.keys.insert("nim".into(), vec!["NIM_1".into(), "NIM_2".into()]);
+        disc.providers.insert("nim".into(), crate::types::Provider {
+            id: "nim".into(), base_url: "https://integrate.api.nvidia.com/v1".into(), style: Some("openai".into()),
+        });
+        let state = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+        let (_group, runs) = dispatch_fanout_batch(state, FanoutRequest {
+            prompts: ["summarize the README", "summarize the changelog", "explain the config file", "list the modules"]
+                .iter().map(|s| s.to_string()).collect(),
+            allow_keys: true,
+            read_only: true,
+            live_api: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(runs.len(), 4);
+        for r in &runs {
+            assert_ne!(r.failure_class.as_deref(), Some("missing_required_capability"), "{r:?}");
+            assert_ne!(r.state, RunState::Blocked, "{r:?}");
+        }
     }
 
     #[tokio::test]
