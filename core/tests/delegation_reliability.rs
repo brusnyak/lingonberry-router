@@ -474,6 +474,15 @@ fn apply_never_hangs() {
         cfg.cli_timeout_s = 5;
         fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
         let out = cmd.args(["--worktree", "--cwd", repo.to_str().unwrap()]).output().unwrap();
+        if stage == "snapshot" {
+            // Snapshot commits run with hooks disabled, so a hanging repo hook can no longer stall
+            // the apply: the run must succeed quickly and the hook must never have started.
+            assert!(out.status.success(), "{subcommand}/snapshot failed: {}", String::from_utf8_lossy(&out.stderr));
+            assert!(start.elapsed().as_secs_f32() < 25.0, "{subcommand}/snapshot was slow ({:?})", start.elapsed());
+            assert!(!pid_file.exists(), "{subcommand}/snapshot ran the repo pre-commit hook");
+            assert_eq!(fs::read_to_string(repo.join("result")).unwrap(), "after\n");
+            continue;
+        }
         assert!(!out.status.success(), "{subcommand} accepted hanging apply");
         // The hook sleeps 30s, so anything under 25s proves the deadline fired.
         assert!(start.elapsed().as_secs_f32() < 25.0, "{subcommand}/{stage}: apply deadline was not enforced ({:?})", start.elapsed());
@@ -485,7 +494,7 @@ fn apply_never_hangs() {
         let runs = store.list_runs();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].state, RunState::Failed);
-        assert_eq!(runs[0].failure_class.as_deref(), Some("apply_failed"));
+        assert_eq!(runs[0].failure_class.as_deref(), Some("apply_failed"), "{subcommand}/{stage}: {:?}", runs[0].error);
         assert!(runs[0].error.as_deref().unwrap().contains("deadline"));
         assert!(Path::new(runs[0].worktree_path.as_deref().unwrap()).join("result").exists());
         assert_eq!(fs::read_to_string(repo.join("result")).unwrap(), if stage == "cleanup" { "after\n" } else { "before\n" });

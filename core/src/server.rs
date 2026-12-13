@@ -3434,6 +3434,12 @@ async fn finalize_run_with_gate(
                     detail, tone: "warn".into(),
                 });
             }
+            // The review above spent part of the budget: re-derive it so the apply deadline always
+            // lands before the run's own execution deadline.
+            let budget = budget.min(
+                ctx.execution_deadline.saturating_duration_since(tokio::time::Instant::now())
+                    .saturating_sub(std::time::Duration::from_millis(250)),
+            );
             let applied = if risks.is_empty() {
                 tokio::task::spawn_blocking(move || wt.apply_to_base_bounded(budget))
                     .await.unwrap_or_else(|e| Err(format!("apply task panicked: {e}")))
