@@ -87,7 +87,7 @@ lingonberry check . "fix flaky sqlite concurrency test"
 
 What `lingonberry check` does in milliseconds:
 1. **Prompt Bloat Audit**: Scans workspace & global always-loaded files (`AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.windsurfrules`, `.github/copilot-instructions.md`) and flags files over `4 KB`.
-2. **Skill Usage & Staleness**: Cross-references `~/.lingonberry/router.db` FTS5 catalog with real `suggested` vs `read` telemetry to flag `stale_unused` (e.g. 0 reads in 30d or suggested repeatedly with 0 reads), `duplicate_trigger` across vaults, and `oversized` skills (`> 1000` tokens).
+2. **Skill Usage & Staleness**: Cross-references `~/.lingonberry/router.db` FTS5 catalog with `suggested` (skill appeared in a brief) vs `read` (skill body loaded via `lb_skill`) event counts to flag `stale_unused` (e.g. 0 reads in 30d or suggested repeatedly with 0 reads), `duplicate_trigger` across vaults, and `oversized` skills (`> 1000` tokens). Telemetry records suggestion and read events only; it does not verify the agent followed the skill's instructions.
 3. **Reversible Cold-Vault Unbloating**: Suggests archiving unused skills on explicit owner approval — never silently deleting:
    ```sh
    lingonberry check --apply --archive legacy-deploy-playbook
@@ -165,7 +165,7 @@ State lives in `~/.lingonberry` (override via `$LINGONBERRY_HOME`). Both `lingon
 
 - **Verified vs. Unverified**: A run is marked `done` **only** when a verification gate runs and passes (`--gate test|build|gitleaks|<cmd>`). Runs completing without a gate are recorded as `unverified`. User-terminated runs record `killed`.
 - **Strict Explicit Routing**: Passing `--worker` or `--model` (CLI `run`/`fanout`, MCP `lb_run`/`lb_fanout`, or `/v1/chat/completions`) pins the target strictly and returns an explicit error instead of silently falling back to another provider.
-- **Destructive-Word Guard**: AST/context-aware destructive detection catches real dangerous operations while allowing read-only prompts (`--read-only` or inspection queries) that merely mention such terms.
+- **Destructive-Action Guard**: dispatch does not refuse a task because its text mentions words like `delete` or `rm -rf`. After a worktree run, a diff review holds the patch for approval (`needs_approval`, worktree and patch kept) when it deletes tracked files, touches protected files or CI configuration, adds `DROP`/`TRUNCATE` to a migration, adds a symlink that leaves the repo, or the worker transcript has a line containing `rm -r`, `git push`, `curl|sh` or `dd if=` (`core/src/harness.rs`). These are plain text matches, not parsing: a transcript that only quotes such a command is held too. Chat-channel prompts containing `rm -rf`, `drop table`, `delete `, `deploy`, `force push`, `--paid` or `--approve` need explicit approval (substring match, `core/src/channels.rs`).
 - **Reference Attachments**: Attach untrusted read-only reference files cleanly on local workers:
   ```bash
   lingonberry-core run "Summarize the attached reference" --worker codex --read-only \
