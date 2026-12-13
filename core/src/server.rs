@@ -598,6 +598,11 @@ impl AppState {
                 });
             w.healthy = Some(w.cooling_remaining_s == 0);
         }
+        let readiness = {
+            let disc = self.discovery.lock().unwrap().clone();
+            let cfg = self.config.lock().unwrap().clone();
+            build_readiness_report_with_store(&disc, &cfg, &self.store)
+        };
         let sys = collect_system_info();
         let (jobs, cron_live) = self.store.list_jobs_with_live();
 
@@ -759,7 +764,7 @@ impl AppState {
             },
             system: sys,
             telemetry: Vec::new(),  // Empty in compact mode
-            readiness: ReadinessReport::default(),  // Empty in compact mode
+            readiness: readiness.clone(), // real checks: a defaulted report claimed daemon_ok=false
             overnight: OvernightSummary::default(),  // Empty in compact mode
             watchdog: None,
             sandbox: None,
@@ -770,8 +775,8 @@ impl AppState {
             graph_executions: Vec::new(),
             dispatch_events: Vec::new(),
             trusted_workspaces: Vec::new(),
-            indexed_skills_count: 0,
-            prompt_templates_count: 0,
+            indexed_skills_count: readiness.indexed_cold_skills_count,
+            prompt_templates_count: readiness.prompt_templates_count,
             selection_summary: None,
             hermes: None,
         }
@@ -6955,6 +6960,28 @@ mod tests {
             assert_ne!(r.failure_class.as_deref(), Some("missing_required_capability"), "{r:?}");
             assert_ne!(r.state, RunState::Blocked, "{r:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn compact_status_reports_real_readiness() {
+        let _env = crate::HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("LINGONBERRY_HOME", home.path());
+        std::fs::write(home.path().join("api.token"), "t").unwrap();
+        let state = test_state();
+        state.discovery.lock().unwrap().agents.push(crate::types::Agent {
+            id: "pi".into(), path: Some("/usr/bin/true".into()),
+        });
+        state.store.replace_skills_catalog(&[crate::types::SkillIndexEntry {
+            id: "s:1".into(), kind: "skill".into(), name: "s".into(), aliases: vec![], description: "d".into(),
+            tags: vec![], negative_triggers: vec![], use_case: None, vault_path: "v".into(), skill_path: "p".into(),
+            est_tokens: 1, sha256: "x".into(), source_kind: "global".into(), invocation: None, gate: None, score: 1.0,
+        }]).unwrap();
+        let snap = state.build_compact_snapshot();
+        std::env::remove_var("LINGONBERRY_HOME");
+        assert!(snap.readiness.daemon_ok, "api token and mini harness exist");
+        assert!(snap.readiness.pi_installed);
+        assert_eq!(snap.indexed_skills_count, 1);
     }
 
     #[tokio::test]
