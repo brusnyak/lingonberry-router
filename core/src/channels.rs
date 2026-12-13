@@ -409,6 +409,7 @@ pub fn parse_and_execute_channel_command(
                         worktree: false,
                         allow_keys: true,
                         allow_paid: item.allow_paid,
+                        allow_apply: false,
                         read_only: false,
                         live_api: Some(state.execution == crate::config::ExecutionMode::Live),
                         parent_run_id: None,
@@ -427,6 +428,7 @@ pub fn parse_and_execute_channel_command(
                         live_api: state.execution == crate::config::ExecutionMode::Live,
                         allow_keys: true,
                         allow_paid: item.allow_paid,
+                        allow_apply: false,
                         ..Default::default()
                     },
                 );
@@ -478,6 +480,7 @@ pub fn parse_and_execute_channel_command(
                         worktree: false,
                         allow_keys: true,
                         allow_paid: false,
+                        allow_apply: false,
                         read_only: false,
                         live_api: Some(state.execution == crate::config::ExecutionMode::Live),
                         parent_run_id: None,

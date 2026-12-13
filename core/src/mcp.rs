@@ -61,7 +61,7 @@ pub fn mcp_tools_catalog() -> Value {
             {
                 "name": "lb_run",
                 "annotations": { "title": "Delegate a gated task to a worker", "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true },
-                "description": "Hand a bounded read-only, bulk or well-specified subtask (code sweep, audit, test generation, summary) to a cheaper worker in an isolated git worktree, with a gate command that decides done vs unverified. Use instead of spawning a generic subagent. dry_run=true returns the routing receipt without running.",
+                "description": "Hand a bounded read-only, bulk or well-specified subtask (code sweep, audit, test generation, summary) to a cheaper worker. Non-read-only runs in a git repo use an isolated worktree by default (worktree=false opts out); the diff is applied only after the gate passes and a diff review finds nothing risky, else the run ends needs_approval with the worktree and patch kept (approve_apply=true pre-approves). A gate command decides done vs unverified. Use instead of spawning a generic subagent. dry_run=true returns the routing receipt without running.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -71,9 +71,11 @@ pub fn mcp_tools_catalog() -> Value {
                         "caller": { "type": "string" },
                         "gate": { "type": "string" },
                         "phase": { "type": "string", "default": "execute" },
-                        "worktree": { "type": "boolean", "default": false },
+                        "worktree": { "type": "boolean", "default": true, "description": "Default true for any non-read-only run inside a git repo: the worker edits an isolated worktree and the diff is applied only after the gate passes and the diff review finds nothing risky." },
                         "read_only": { "type": "boolean", "default": false },
-                        "approve": { "type": "boolean", "default": false },
+                        "approve_paid": { "type": "boolean", "default": false, "description": "Allow metered/paid keys." },
+                        "approve_apply": { "type": "boolean", "default": false, "description": "Pre-approve applying a risky worktree diff (deleted tracked files, env/.git/CI edits, DROP/TRUNCATE migrations, destructive worker commands). Otherwise the run ends needs_approval with the worktree and patch kept." },
+                        "approve": { "type": "boolean", "default": false, "description": "Deprecated alias of approve_paid." },
                         "live_api": { "type": "boolean" },
                         "dry_run": { "type": "boolean", "default": false },
                         "cwd": { "type": "string" },
@@ -96,9 +98,11 @@ pub fn mcp_tools_catalog() -> Value {
                         "model": { "type": "string" },
                         "caller": { "type": "string" },
                         "gate": { "type": "string" },
-                        "worktree": { "type": "boolean", "default": false },
+                        "worktree": { "type": "boolean", "default": true, "description": "Default true for non-read-only runs inside a git repo." },
                         "read_only": { "type": "boolean", "default": false },
-                        "approve": { "type": "boolean", "default": false },
+                        "approve_paid": { "type": "boolean", "default": false },
+                        "approve_apply": { "type": "boolean", "default": false },
+                        "approve": { "type": "boolean", "default": false, "description": "Deprecated alias of approve_paid." },
                         "live_api": { "type": "boolean" },
                         "cwd": { "type": "string" },
                         "fnox_profiles": { "type": "array", "items": { "type": "string" } },
@@ -139,6 +143,14 @@ pub fn mcp_tools_catalog() -> Value {
             }
         ]
     })
+}
+
+/// `approve_paid`, or the deprecated `approve` alias. Never implies `approve_apply`.
+fn approve_paid_arg(args: &Value) -> bool {
+    args["approve_paid"]
+        .as_bool()
+        .or_else(|| args["approve"].as_bool())
+        .unwrap_or(false)
 }
 
 fn string_vec(v: &Value) -> Vec<String> {
@@ -504,10 +516,10 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                 let prompt = args["prompt"].as_str().unwrap_or("health check");
                 let phase = args["phase"].as_str().unwrap_or("plan");
                 let caller = args["caller"].as_str();
-                let worktree = args["worktree"].as_bool().unwrap_or(false);
                 let read_only = args["read_only"].as_bool().unwrap_or(false);
-                let allow_paid =
-                    args["approve"].as_bool().unwrap_or(false) || !cfg.paid_keys_require_approval;
+                let worktree = crate::server::effective_worktree_default(
+                    args["worktree"].as_bool(), read_only, args["cwd"].as_str());
+                let allow_paid = approve_paid_arg(&args) || !cfg.paid_keys_require_approval;
                 let cwd_path = args["cwd"].as_str().map(PathBuf::from);
                 let profiles = string_vec(&args["fnox_profiles"]);
                 let scope = resolve_env_scope(
@@ -566,12 +578,17 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                     worker_id: args["worker"].as_str().map(str::to_string),
                     model_override,
                     phase: args["phase"].as_str().unwrap_or("execute").to_string(),
-                    use_worktree: args["worktree"].as_bool().unwrap_or(false),
+                    use_worktree: crate::server::effective_worktree_default(
+                        args["worktree"].as_bool(),
+                        args["read_only"].as_bool().unwrap_or(false),
+                        args["cwd"].as_str(),
+                    ),
                     simulate_fault: None,
                     live_api,
                     fanout_group: None,
                     allow_keys: true,
-                    allow_paid: args["approve"].as_bool().unwrap_or(false),
+                    allow_paid: approve_paid_arg(&args),
+                    allow_apply: args["approve_apply"].as_bool().unwrap_or(false),
                     gate_cmd: args["gate"].as_str().map(str::to_string),
                     read_only: args["read_only"].as_bool().unwrap_or(false),
                     cwd: args["cwd"].as_str().map(str::to_string),
@@ -743,9 +760,11 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                     worker,
                     model,
                     gate: args["gate"].as_str().map(str::to_string),
-                    worktree: args["worktree"].as_bool().unwrap_or(false),
+                    worktree: crate::server::effective_worktree_default(
+                        args["worktree"].as_bool(), read_only, args["cwd"].as_str()),
                     allow_keys: true,
-                    allow_paid: args["approve"].as_bool().unwrap_or(false),
+                    allow_paid: approve_paid_arg(&args),
+                    allow_apply: args["approve_apply"].as_bool().unwrap_or(false),
                     read_only,
                     live_api: args["live_api"].as_bool(),
                     parent_run_id: None,

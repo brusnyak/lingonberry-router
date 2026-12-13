@@ -829,6 +829,8 @@ pub fn pi_agent_dir(_home: &Path) -> PathBuf {
 pub fn configure_pi_rust(home: &Path, disc: &DiscoveryData) -> Result<(), Box<dyn std::error::Error>> {
     let pi_agent_dir = pi_agent_dir(home);
     std::fs::create_dir_all(pi_agent_dir.join("sessions"))?;
+    // pi writes docs/codemode.md at startup; the sandbox allows exactly that file.
+    std::fs::create_dir_all(pi_agent_dir.join("docs"))?;
 
     let cfg = load_config().unwrap_or_default();
     let local_token = ensure_proxy_token()?;

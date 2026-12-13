@@ -164,6 +164,8 @@ pub struct DispatchOptions {
     pub fanout_group: Option<String>,
     pub allow_keys: bool,
     pub allow_paid: bool,
+    /// Owner pre-approves applying a risky worktree diff (deleted files, CI/env/.git edits...).
+    pub allow_apply: bool,
     pub gate_cmd: Option<String>,
     pub read_only: bool,
     pub reference_files: Vec<PathBuf>,
@@ -860,6 +862,7 @@ pub struct RouteBody {
     pub caller: Option<String>,
     pub worktree: Option<bool>,
     pub approve: Option<bool>,
+    pub approve_paid: Option<bool>,
     pub cwd: Option<String>,
     pub fnox_profiles: Option<Vec<String>>,
 }
@@ -875,7 +878,10 @@ pub struct RunBody {
     pub simulate_fault: Option<String>,
     pub live_api: Option<bool>,
     pub gate: Option<String>,
+    /// Deprecated alias of `approve_paid` (no longer approves worktree apply).
     pub approve: Option<bool>,
+    pub approve_paid: Option<bool>,
+    pub approve_apply: Option<bool>,
     pub read_only: Option<bool>,
     pub path_globs: Option<Vec<String>>,
     pub sandbox_tier: Option<String>,
@@ -913,6 +919,8 @@ pub struct FanoutBody {
     pub gate: Option<String>,
     pub worktree: Option<bool>,
     pub approve: Option<bool>,
+    pub approve_paid: Option<bool>,
+    pub approve_apply: Option<bool>,
     pub read_only: Option<bool>,
     pub live_api: Option<bool>,
     pub parent_run_id: Option<String>,
@@ -983,6 +991,22 @@ struct VersionResp {
 fn local_proxy_listening(port: u16) -> bool {
     let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(60)).is_ok()
+}
+
+/// Isolation default: every non-read-only run gets a git worktree unless the caller says
+/// `worktree=false`. A directory that is not a git repository cannot be isolated, so it stays
+/// direct rather than failing closed on a default the caller never chose.
+pub fn effective_worktree_default(explicit: Option<bool>, read_only: bool, cwd: Option<&str>) -> bool {
+    if read_only {
+        return false;
+    }
+    explicit.unwrap_or_else(|| {
+        let base = cwd
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .or_else(|| std::env::current_dir().ok());
+        base.is_some_and(|b| crate::harness::git_repo_root(&b).is_some())
+    })
 }
 
 pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
@@ -1716,6 +1740,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     let server_port = cfg.port;
     let simulate_fault = opts.simulate_fault.clone();
     let read_only = opts.read_only;
+    let allow_apply = opts.allow_apply;
 
     let scope_for_task = env_scope.clone();
     let opts_cwd_for_task = opts.cwd.clone();
@@ -1905,6 +1930,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             execution_deadline,
             simulate_fault: simulate_fault.as_deref(),
             read_only,
+            allow_apply,
             explicit_worker: explicit_worker_requested,
             worker: &worker,
             paid_allowed,
@@ -2951,9 +2977,41 @@ fn read_log_tail(path: &std::path::Path, max_bytes: usize) -> Option<String> {
     }
 }
 
+/// Drop pi's cosmetic `Warning:` lines so they cannot decide the failure class.
+fn strip_cli_warnings(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.trim_start().to_ascii_lowercase().starts_with("warning:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// HTTP status quoted by the proxy as `Provider HTTP 429: ...` or `HTTP 502`.
+fn quoted_http_status(lower: &str) -> Option<u16> {
+    let i = lower.find("http ")?;
+    let digits: String = lower[i + 5..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok().filter(|n| (100..600).contains(n))
+}
+
+fn classify_http_text(lower: &str) -> Option<&'static str> {
+    let status = quoted_http_status(lower)?;
+    Some(match status {
+        400 if lower.contains("thought_signature") || lower.contains("function call") || lower.contains("tool") => {
+            "upstream_400_tool_schema"
+        }
+        401 | 403 => "auth_401",
+        404 => "provider_404",
+        429 if lower.contains("no free key") || lower.contains("cooldown") || lower.contains("cooling") => "key_cooling",
+        429 => "rate_limited_429",
+        502 | 503 | 504 => "provider_502",
+        _ => return None,
+    })
+}
+
 fn classify_cli_failure(agent: &str, code: Option<i32>, stderr: &str, stdout: &str) -> String {
-    let lower = format!("{stderr}\n{stdout}").to_ascii_lowercase();
-    if lower.contains("mapping values are not allowed") {
+    let lower = format!("{}\n{}", strip_cli_warnings(stderr), strip_cli_warnings(stdout)).to_ascii_lowercase();
+    if let Some(class) = classify_http_text(&lower) {
+        class.to_string()
+    } else if lower.contains("mapping values are not allowed") {
         "yaml_frontmatter_parse".to_string()
     } else if lower.contains("sandbox_apply") || lower.contains("operation not permitted") {
         "sandbox_denied".to_string()
@@ -2979,7 +3037,9 @@ fn classify_cli_failure(agent: &str, code: Option<i32>, stderr: &str, stdout: &s
 
 fn classify_api_failure(err: &str) -> String {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("empty_reasoning_exhaustion") || lower.contains("empty content") {
+    if let Some(class) = classify_http_text(&lower) {
+        class.to_string()
+    } else if lower.contains("empty_reasoning_exhaustion") || lower.contains("empty content") {
         "empty_reasoning_exhaustion".to_string()
     } else if lower.contains("401") || lower.contains("unauthorized") {
         "auth_401".to_string()
@@ -3030,6 +3090,7 @@ struct FinalizeGateCtx<'a> {
     execution_deadline: tokio::time::Instant,
     simulate_fault: Option<&'a str>,
     read_only: bool,
+    allow_apply: bool,
     explicit_worker: bool,
     worker: &'a crate::types::DiscoveredWorker,
     paid_allowed: bool,
@@ -3200,9 +3261,45 @@ async fn finalize_run_with_gate(
             let remaining = ctx.execution_deadline.saturating_duration_since(tokio::time::Instant::now())
                 .saturating_sub(std::time::Duration::from_millis(250));
             let budget = std::time::Duration::from_secs(ctx.cfg.cli_timeout_s.clamp(1, 30)).min(remaining);
-            let applied = tokio::task::spawn_blocking(move || wt.apply_to_base_bounded(budget))
-                .await.unwrap_or_else(|e| Err(format!("apply task panicked: {e}")));
+            // Judge after the run: a risky diff waits for the owner instead of being refused up front.
+            let (wt, risks) = if ctx.allow_apply {
+                (wt, Vec::new())
+            } else {
+                let transcript = full_out.clone();
+                tokio::task::spawn_blocking(move || { let r = wt.review_risk(&transcript); (wt, r) })
+                    .await
+                    .unwrap_or_else(|e| (
+                        WorktreeHandle { repo_root: PathBuf::new(), worktree_path: PathBuf::new() },
+                        vec![format!("diff review panicked: {e}")],
+                    ))
+            };
+            if !risks.is_empty() {
+                let wt_for_patch = WorktreeHandle { repo_root: wt.repo_root.clone(), worktree_path: wt.worktree_path.clone() };
+                let patch = tokio::task::spawn_blocking(move || wt_for_patch.save_patch()).await.ok().flatten();
+                let detail = format!(
+                    "needs_approval: {}. Worktree kept at {}{}. Re-run with approve_apply=true, or apply by hand.",
+                    risks.join("; "),
+                    wt.worktree_path.display(),
+                    patch.map(|p| format!(", patch {}", p.display())).unwrap_or_default(),
+                );
+                final_state = RunState::Blocked;
+                err = Some(detail.clone());
+                ctx.state.store.set_run_failure_class(ctx.run_id, Some("needs_approval".into()));
+                ctx.state.store.set_run_worktree_status(ctx.run_id, Some("needs_approval".into()), None);
+                ctx.state.store.append_step(ctx.run_id, SessionStep {
+                    ts: now_sec(), stage: "worktree".into(),
+                    title: "Worktree held for owner approval".into(),
+                    detail, tone: "warn".into(),
+                });
+            }
+            let applied = if risks.is_empty() {
+                tokio::task::spawn_blocking(move || wt.apply_to_base_bounded(budget))
+                    .await.unwrap_or_else(|e| Err(format!("apply task panicked: {e}")))
+            } else {
+                Err(String::new())
+            };
             match applied {
+                Err(ref e) if e.is_empty() => {}
                 Ok(()) => {
                     ctx.state.store.set_run_worktree_status(
                         ctx.run_id, Some("applied".into()), Some(String::new()),
@@ -4133,7 +4230,7 @@ async fn post_route(
         state.discovery.lock().unwrap().clone()
     };
     let owner = is_owner_request(&headers, &state.api_token);
-    let allow_paid = body.approve.unwrap_or(false) || !cfg.paid_keys_require_approval;
+    let allow_paid = body.approve_paid.or(body.approve).unwrap_or(false) || !cfg.paid_keys_require_approval;
     let receipt = route_prompt_with_context(
         &body.prompt,
         body.phase.as_deref().unwrap_or("plan"),
@@ -4200,7 +4297,7 @@ async fn post_run(
                         gate_status: Some("deferred_to_dag".into()),
                         worktree_path: None,
                         cost_tier: Some("free_tier".into()),
-                        budget_approved: Some(body.approve.unwrap_or(false)),
+                        budget_approved: Some(body.approve_paid.or(body.approve).unwrap_or(false)),
                         error: None,
                         output: Some(format!(
                             "Auto-promoted to GraphBuilder DAG '{}' ({} nodes, execution '{}'). Child waves execute asynchronously.",
@@ -4283,12 +4380,13 @@ async fn post_run(
             worker_id: body.worker,
             model_override: body.model,
             phase: body.phase.unwrap_or_else(|| "execute".into()),
-            use_worktree: body.worktree.unwrap_or(false),
+            use_worktree: effective_worktree_default(body.worktree, body.read_only.unwrap_or(false), body.cwd.as_deref()),
             simulate_fault: body.simulate_fault,
             live_api: body.live_api.unwrap_or(false),
             fanout_group: None,
             allow_keys: owner,
-            allow_paid: body.approve.unwrap_or(false),
+            allow_paid: body.approve_paid.or(body.approve).unwrap_or(false),
+            allow_apply: body.approve_apply.unwrap_or(false),
             gate_cmd: body.gate,
             read_only: body.read_only.unwrap_or(false),
             path_globs: body.path_globs,
@@ -4313,6 +4411,7 @@ pub struct FanoutRequest {
     pub worktree: bool,
     pub allow_keys: bool,
     pub allow_paid: bool,
+    pub allow_apply: bool,
     pub read_only: bool,
     pub live_api: Option<bool>,
     pub parent_run_id: Option<String>,
@@ -4383,6 +4482,7 @@ pub fn dispatch_fanout_batch(state: AppState, req: FanoutRequest) -> (String, Ve
                 fanout_group: Some(group.clone()),
                 allow_keys: req.allow_keys,
                 allow_paid: req.allow_paid,
+                allow_apply: req.allow_apply,
                 gate_cmd: req.gate.clone(),
                 read_only: req.read_only,
                 parent_run_id: req.parent_run_id.clone(),
@@ -4438,9 +4538,10 @@ async fn post_fanout(
             worker: body.worker,
             model: body.model,
             gate: body.gate,
-            worktree: body.worktree.unwrap_or(false),
+            worktree: effective_worktree_default(body.worktree, body.read_only.unwrap_or(false), body.cwd.as_deref()),
             allow_keys: owner,
-            allow_paid: body.approve.unwrap_or(false),
+            allow_paid: body.approve_paid.or(body.approve).unwrap_or(false),
+            allow_apply: body.approve_apply.unwrap_or(false),
             read_only: body.read_only.unwrap_or(false),
             live_api: body.live_api,
             parent_run_id: body.parent_run_id,
@@ -6703,6 +6804,27 @@ pub async fn serve(addr: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::{classify_api_failure, classify_cli_failure};
+
+    const PI_WARN: &str = "Warning: could not write ~/.lingonberry/pi/agent/docs/codemode.md: Operation not permitted\n";
+
+    #[test]
+    fn pi_docs_warning_does_not_mask_http_status() {
+        let err = format!("{PI_WARN}Provider HTTP 400: Function call is missing a thought_signature in functionCall parts");
+        assert_eq!(classify_cli_failure("pi", Some(1), &err, ""), "upstream_400_tool_schema");
+        let err = format!("{PI_WARN}Provider HTTP 429: no free key (provider=groq, max_inflight=3, rpm_limit=30)");
+        assert_eq!(classify_cli_failure("pi", Some(1), &err, ""), "key_cooling");
+        assert_eq!(classify_api_failure("Provider HTTP 429: no free key (provider=groq, max_inflight=3, rpm_limit=30)"), "key_cooling");
+        assert_eq!(classify_api_failure("Provider HTTP 400: Function call is missing a thought_signature"), "upstream_400_tool_schema");
+    }
+
+    #[test]
+    fn only_warning_lines_are_ignored_for_sandbox_denial() {
+        assert_eq!(classify_cli_failure("pi", Some(1), PI_WARN, ""), "pi_exit_1");
+        assert_eq!(classify_cli_failure("pi", Some(1), "write failed: Operation not permitted", ""), "sandbox_denied");
+        assert_eq!(classify_cli_failure("pi", Some(1), "Provider HTTP 429: quota", ""), "rate_limited_429");
+    }
+
     use super::*;
 
     #[test]
@@ -6834,7 +6956,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn destructive_guard_judges_the_task_not_the_playbook() {
+    async fn destructive_words_in_the_task_are_not_gated_at_dispatch() {
         let state = test_state();
         state.discovery.lock().unwrap().agents.push(crate::types::Agent {
             id: "codex".into(), path: Some("/usr/bin/true".into()),
@@ -6848,11 +6970,11 @@ mod tests {
             ..Default::default()
         });
         assert_ne!(dispatch("add a docs row").state, RunState::Blocked);
-        assert_eq!(dispatch("delete all files").state, RunState::Blocked);
+        assert_ne!(dispatch("write a FastAPI spec with a DELETE endpoint; drop results and delete the cache").state, RunState::Blocked);
     }
 
     #[tokio::test]
-    async fn reference_data_never_bypasses_destructive_instruction_guard() {
+    async fn reference_data_never_grants_cli_workers_attachment_access() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("data.txt");
         std::fs::write(&file, "ordinary reference text").unwrap();
@@ -6862,15 +6984,6 @@ mod tests {
         });
         let discovery = state.discovery.lock().unwrap().clone();
         let state = AppState::new(Config::default(), discovery, SqliteStore::open_in_memory().unwrap());
-        // Mutating destructive instruction without --approve still blocks even with reference files omitted:
-        let blocked_mut = dispatch_run_async(state.clone(), DispatchOptions {
-            prompt: "delete all files".into(),
-            worker_id: Some("codex".into()),
-            read_only: false,
-            ..Default::default()
-        });
-        assert_eq!(blocked_mut.state, RunState::Blocked);
-        assert!(blocked_mut.error.as_deref().unwrap().contains("destructive prompt requires owner approval"));
         // Read-only wording never grants a filesystem-capable CLI access to attachments:
         let blocked_packet = dispatch_run_async(state, DispatchOptions {
             prompt: "summarize why delete all files failed".into(),

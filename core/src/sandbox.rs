@@ -140,6 +140,7 @@ pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only
 (deny file-write* (subpath "{home_s}/.pi/agent") (subpath "{pi_s}"))
 (allow file-write* (subpath "{home_s}/.pi/agent/settings.json.lock") (subpath "{pi_s}/settings.json.lock"))
 (allow file-write* (subpath "{pi_s}/sessions"))
+(allow file-write* (literal "{pi_s}/docs/codemode.md"))
 "#
     );
     if read_only {
@@ -295,6 +296,13 @@ pub fn select_sandbox_tier(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pi_codemode_doc_is_writable_but_agent_dir_stays_locked() {
+        let p = build_macos_seatbelt_profile(std::path::Path::new("/Users/u"), std::path::Path::new("/tmp/wt"), false);
+        assert!(p.contains("/docs/codemode.md\"))"), "{p}");
+        assert!(!p.contains("pi/agent/docs\")"), "{p}");
+    }
+
     use super::*;
 
     #[test]
