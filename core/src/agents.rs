@@ -79,7 +79,10 @@ pub fn nim_default_model(configured: Option<&str>, task_class: &str) -> (Option<
     let builtin = crate::discovery::PI_NIM_MODEL;
     match configured {
         Some(m) if m != builtin => (Some(m.to_string()), "configured model kept"),
-        _ if is_reasoning_task_class(task_class) => (Some(NIM_ULTRA_MODEL.to_string()), "reasoning class -> Ultra"),
+        // 2026-12-13: Nemotron 3.5 Super VL is newer than Ultra and finishes faster. Ultra timed out
+        // at the 300 s deadline on reasoning tasks; Super ran 95% ok on 248 research_plan runs. Ultra
+        // is now opt-in (configured model or --model). TODO: pick by observed (model, task_class) stats.
+        _ if is_reasoning_task_class(task_class) => (Some(builtin.to_string()), "reasoning class -> Super 3.5 (newest)"),
         _ => (Some(builtin.to_string()), "light class -> Super"),
     }
 }
@@ -2673,6 +2676,7 @@ async fn call_provider_api_attempts(
 /// key slot without exposing the raw API key to `pi-rust`.
 /// Upstream is always called without streaming. Providers reject `stream_options` in that case.
 /// Pi always sends `store`; Gemini's compatibility endpoint rejects unknown fields with HTTP 400.
+/// Non-OpenAI providers (e.g., Groq) also reject `tool_calls` on `role:system` messages.
 fn drop_openai_only_fields(base_url: &str, payload: &mut serde_json::Value) {
     if !base_url.contains("api.openai.com") {
         if let Some(obj) = payload.as_object_mut() {
@@ -2682,11 +2686,17 @@ fn drop_openai_only_fields(base_url: &str, payload: &mut serde_json::Value) {
                     if message["role"] == "developer" {
                         message["role"] = "system".into();
                     }
+                    // Strip tool_calls from system messages: providers like Groq reject them.
+                    if message["role"] == "system" {
+                        message.as_object_mut().map(|m| m.remove("tool_calls"));
+                    }
                 }
             }
         }
     }
 }
+
+
 
 #[cfg(test)]
 mod proxy_payload_tests {
@@ -2700,6 +2710,42 @@ mod proxy_payload_tests {
         };
         assert!(!run("https://generativelanguage.googleapis.com/v1beta/openai"));
         assert!(run("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn tool_calls_stripped_from_system_messages_for_non_openai() {
+        let mut p = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "sys", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "fn", "arguments": "{}"}}]},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        super::drop_openai_only_fields("https://api.groq.com/openai/v1", &mut p);
+        assert!(p["messages"][0].get("tool_calls").is_none(), "tool_calls should be removed from system message");
+        assert_eq!(p["messages"][0]["role"], "system");
+        assert_eq!(p["messages"][1]["role"], "user");
+        // user message tool_calls should remain untouched
+        let mut p2 = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": "hi", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "fn", "arguments": "{}"}}]}
+            ]
+        });
+        super::drop_openai_only_fields("https://api.groq.com/openai/v1", &mut p2);
+        assert!(p2["messages"][0].get("tool_calls").is_some(), "tool_calls should remain on assistant message");
+    }
+
+    #[test]
+    fn tool_calls_preserved_on_system_for_openai() {
+        let mut p = serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "sys", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "fn", "arguments": "{}"}}]}
+            ]
+        });
+        super::drop_openai_only_fields("https://api.openai.com/v1", &mut p);
+        assert!(p["messages"][0].get("tool_calls").is_some(), "tool_calls should be preserved for OpenAI");
     }
 }
 
@@ -3992,10 +4038,11 @@ mod nim_default_model_tests {
     use super::*;
 
     #[test]
-    fn reasoning_classes_get_ultra_light_classes_keep_super() {
+    fn all_classes_default_to_newest_super_ultra_is_opt_in() {
         let builtin = crate::discovery::PI_NIM_MODEL;
-        assert_eq!(nim_default_model(Some(builtin), "debug_fix").0.as_deref(), Some(NIM_ULTRA_MODEL));
-        assert_eq!(nim_default_model(None, "research_plan").0.as_deref(), Some(NIM_ULTRA_MODEL));
+        assert_eq!(nim_default_model(Some(builtin), "debug_fix").0.as_deref(), Some(builtin));
+        assert_eq!(nim_default_model(None, "research_plan").0.as_deref(), Some(builtin));
+        assert_eq!(nim_default_model(Some(NIM_ULTRA_MODEL), "debug_fix").0.as_deref(), Some(NIM_ULTRA_MODEL));
         assert_eq!(nim_default_model(Some(builtin), "general_synthesis").0.as_deref(), Some(builtin));
     }
 
