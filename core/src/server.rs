@@ -2060,6 +2060,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             format!("[simulated recovery on {} ({fb_key})]", fallback.id),
                             Some(120),
                             Some(64),
+                            String::new(),
                         )
                         .await;
                         return;
@@ -2323,6 +2324,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                         stdout_text,
                                         Some(chars_in / 4),
                                         Some(chars_out / 4),
+                                        stderr_text.clone(),
                                     )
                                     .await;
                                     return;
@@ -2498,6 +2500,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                 text,
                                 Some(chars_in / 4),
                                 Some(chars_out / 4),
+                                String::new(),
                             )
                             .await;
                             return;
@@ -2591,6 +2594,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                                                 retry_text,
                                                 Some(fb_chars_in / 4),
                                                 Some(fb_chars_out / 4),
+                                                String::new(),
                                             )
                                             .await;
                                             return;
@@ -3234,6 +3238,7 @@ async fn finalize_run_with_gate(
     output_text: String,
     tokens_in: Option<u64>,
     tokens_out: Option<u64>,
+    worker_stderr: String,
 ) {
     let worker_output = output_text.clone();
     let mut full_out = output_text;
@@ -3405,7 +3410,11 @@ async fn finalize_run_with_gate(
             let (wt, risks, patch) = if ctx.allow_apply {
                 (wt, Vec::new(), None)
             } else {
-                let transcript = full_out.clone();
+                let mut transcript = full_out.clone();
+                if !worker_stderr.trim().is_empty() {
+                    transcript.push_str("\n\n[worker stderr]\n");
+                    transcript.push_str(&redact_secrets(&worker_stderr));
+                }
                 tokio::task::spawn_blocking(move || {
                     let (r, p) = wt.review_bounded(&transcript, budget);
                     (wt, r, p)
