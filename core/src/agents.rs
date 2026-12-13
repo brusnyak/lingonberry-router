@@ -121,7 +121,7 @@ pub fn reference_data(paths: &[std::path::PathBuf], read_only: bool) -> anyhow::
         anyhow::ensure!(path.is_absolute() && path.canonicalize()? == *path,
             "reference path must be canonical and absolute; symlink/relative escapes are not allowed");
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        anyhow::ensure!(!crate::sandbox::credential_read_paths(&home).iter().any(|p| path.starts_with(p)),
+        anyhow::ensure!(!crate::sandbox::is_credential_path(&home, path),
             "sensitive reference target refused");
         let file = std::fs::File::open(path)?;
         let mut bytes = Vec::new();

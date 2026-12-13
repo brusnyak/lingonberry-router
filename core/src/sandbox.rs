@@ -97,12 +97,22 @@ pub fn probe_sandbox_health() -> SandboxHealth {
         .clone()
 }
 
-/// Builds a strict macOS Seatbelt SBPL profile confining file writes strictly to `worktree_path`
-/// and scratch `/tmp`, while denying reads across SSH/cloud/Keychain/token directories.
+/// Single source of truth for paths no sandboxed worker may read (also used by `reference_data`).
+/// Network is intentionally NOT denied: read-only pi runs need web research.
+/// Per-worker exceptions (a worker reads its OWN auth) are applied in
+/// `worker_credential_exceptions`: claude -> ~/.claude.json and ~/.claude/.credentials.json;
+/// codex -> ~/.codex/auth.json (see `codex_state_rules`). All other tools stay denied for every worker.
 pub(crate) fn credential_read_paths(home: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = [".ssh", ".aws", ".gnupg", ".config/gh", "Library/Keychains",
         ".env", ".codex/auth.json", ".claude.json", ".claude/.credentials.json",
-        ".lingonberry/api.token", ".lingonberry/secrets.env", ".lingonberry/secrets"]
+        ".lingonberry/api.token", ".lingonberry/secrets.env", ".lingonberry/secrets",
+        ".netrc", ".git-credentials", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pypirc",
+        ".docker/config.json", ".config/gcloud", ".kube", ".cargo/credentials",
+        ".cargo/credentials.toml", ".azure", ".oci", ".terraform.d/credentials.tfrc.json",
+        ".zsh_history", ".bash_history", ".local/share/fish/fish_history",
+        "Library/Application Support/Google/Chrome", "Library/Application Support/BraveSoftware",
+        "Library/Application Support/Firefox/Profiles", "Library/Safari",
+        "Library/Containers/com.apple.Safari", "Library/Messages", "Library/Mail"]
         .iter().map(|p| home.join(p)).collect();
     let router = lingonberry_home();
     paths.extend([router.join("api.token"), router.join("secrets.env"), router.join("secrets")]);
@@ -112,7 +122,54 @@ pub(crate) fn credential_read_paths(home: &Path) -> Vec<PathBuf> {
     paths
 }
 
+fn regex_escape(s: &str) -> String {
+    let mut o = String::new();
+    for c in s.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) { o.push('\\'); }
+        o.push(c);
+    }
+    o
+}
+
+/// Filename-pattern credentials directly under home: `.env`, `.env.*` (not `*.example`),
+/// `.yarnrc*`, `.cargo/credentials*`, `.terraform.d/credentials*`.
+fn credential_name_match(home: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(home) else { return false };
+    let r = rel.to_string_lossy();
+    let is_example = r.ends_with(".example");
+    (r.starts_with(".env.") && !r.contains('/') && !is_example)
+        || (r.starts_with(".yarnrc") && !r.contains('/'))
+        || r.strip_prefix(".cargo/credentials").is_some_and(|x| !x.contains('/'))
+        || r.strip_prefix(".terraform.d/credentials").is_some_and(|x| !x.contains('/'))
+}
+
+/// True when `path` is a credential location (listed paths, or name patterns above).
+pub(crate) fn is_credential_path(home: &Path, path: &Path) -> bool {
+    credential_read_paths(home).iter().any(|p| path.starts_with(p)) || credential_name_match(home, path)
+}
+
+/// SBPL regex deny rules for the glob-style credentials, plus `.example` re-allow.
+fn credential_regex_rules(home: &Path) -> String {
+    let h = regex_escape(&home.to_string_lossy()).replace('"', "\\\"");
+    format!(
+        "(deny file-read*\n  (regex #\"^{h}/\\.env(\\.[^/]*)?$\")\n  (regex #\"^{h}/\\.yarnrc[^/]*$\")\n  (regex #\"^{h}/\\.cargo/credentials[^/]*$\")\n  (regex #\"^{h}/\\.terraform\\.d/credentials[^/]*$\"))\n(allow file-read* (regex #\"^{h}/\\.env(\\.[^/]*)?\\.example$\"))\n"
+    )
+}
+
+/// Reads a worker legitimately needs for its OWN login; applied after the deny rules (last match wins).
+fn worker_credential_exceptions(agent: &str, home: &Path) -> String {
+    let h = home.to_string_lossy().replace('"', "\\\"");
+    match agent {
+        "claude" => format!("(allow file-read* (literal \"{h}/.claude.json\") (literal \"{h}/.claude/.credentials.json\"))\n"),
+        _ => String::new(),
+    }
+}
+
 pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only: bool) -> String {
+    build_macos_seatbelt_profile_for("", home, worktree_path, read_only)
+}
+
+pub fn build_macos_seatbelt_profile_for(agent: &str, home: &Path, worktree_path: &Path, read_only: bool) -> String {
     let home_s = home.to_string_lossy().replace('"', "\\\"");
     let pi_s = crate::discovery::pi_agent_dir(home).to_string_lossy().replace('"', "\\\"");
     let wt_s = worktree_path.to_string_lossy().replace('"', "\\\"");
@@ -120,6 +177,8 @@ pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only
         let p = p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
         format!("  (subpath \"{p}\")")
     }).collect::<Vec<_>>().join("\n");
+    let regex_rules = credential_regex_rules(home);
+    let exceptions = worker_credential_exceptions(agent, home);
     let worktree_rule = if worktree_path.is_absolute() && worktree_path.components().count() > 1 {
         format!("  (subpath \"{wt_s}\")")
     } else {
@@ -137,7 +196,7 @@ pub fn build_macos_seatbelt_profile(home: &Path, worktree_path: &Path, read_only
   (literal "/dev/null"))
 (deny file-read*
 {credential_rules})
-(deny file-write* (subpath "{home_s}/.pi/agent") (subpath "{pi_s}"))
+{regex_rules}{exceptions}(deny file-write* (subpath "{home_s}/.pi/agent") (subpath "{pi_s}"))
 (allow file-write* (subpath "{home_s}/.pi/agent/settings.json.lock") (subpath "{pi_s}/settings.json.lock"))
 (allow file-write* (subpath "{pi_s}/sessions"))
 (allow file-write* (literal "{pi_s}/docs/codemode.md"))
@@ -169,7 +228,7 @@ pub fn write_seatbelt_profile(agent: &str, run_id: &str, home: &Path, worktree_p
     }
     let dir = lingonberry_home().join("sandboxes");
     fs::create_dir_all(&dir).ok()?;
-    let mut sbpl = build_macos_seatbelt_profile(home, &resolved, read_only);
+    let mut sbpl = build_macos_seatbelt_profile_for(agent, home, &resolved, read_only);
     if agent == "codex" {
         sbpl.push_str(&codex_state_rules(home));
     }
@@ -181,15 +240,30 @@ pub fn write_seatbelt_profile(agent: &str, run_id: &str, home: &Path, worktree_p
     Some((path, hash))
 }
 
+/// Writes `OPENAI_API_KEY=<token>` to a 0600 file so the token never appears in `docker run` argv (`ps`).
+pub fn write_docker_env_file(run_id: &str, scoped_token: &str) -> Option<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = lingonberry_home().join("sandboxes");
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("docker-{run_id}.env"));
+    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path).ok()?;
+    writeln!(f, "OPENAI_API_KEY={scoped_token}").ok()?;
+    Some(path)
+}
+
 /// Builds non-shell `docker run` argument vector for isolated container execution.
-/// Secrets remain on host loopback proxy (`host.docker.internal:<port>/v1`).
+/// Secrets remain on host loopback proxy (`host.docker.internal:<port>/v1`); the scoped token
+/// is passed via `--env-file`. `read_only` mounts the workspace `:ro` (writable tmpfs at /tmp).
 pub fn build_docker_sandbox_args(
     worktree_path: &Path,
     image: &str,
     proxy_port: u16,
-    scoped_token: &str,
+    env_file: &Path,
+    read_only: bool,
     worker_cmd: &[String],
 ) -> Vec<String> {
+    let mode = if read_only { "ro" } else { "rw" };
     let mut args = vec![
         "run".into(),
         "--rm".into(),
@@ -202,13 +276,13 @@ pub fn build_docker_sandbox_args(
         "--tmpfs".into(),
         "/tmp:rw,noexec,nosuid,size=512m".into(),
         "-v".into(),
-        format!("{}:/workspace:rw", worktree_path.display()),
+        format!("{}:/workspace:{mode}", worktree_path.display()),
         "-w".into(),
         "/workspace".into(),
         "-e".into(),
         format!("OPENAI_BASE_URL=http://host.docker.internal:{proxy_port}/v1"),
-        "-e".into(),
-        format!("OPENAI_API_KEY={scoped_token}"),
+        "--env-file".into(),
+        env_file.display().to_string(),
         image.into(),
     ];
     args.extend(worker_cmd.iter().cloned());
@@ -404,12 +478,91 @@ mod tests {
             Path::new("/tmp/wt-9"),
             "lingonberry/worker:latest",
             8799,
-            "ephemeral-tok",
+            Path::new("/h/sandboxes/docker-r.env"),
+            false,
             &["pi".into(), "-p".into(), "check".into()],
         );
         assert!(args.contains(&"--cap-drop=ALL".to_string()));
         assert!(args.contains(&"--read-only".to_string()));
         assert!(args.contains(&"OPENAI_BASE_URL=http://host.docker.internal:8799/v1".to_string()));
+        assert!(args.contains(&"/tmp/wt-9:/workspace:rw".to_string()));
+        assert!(!args.iter().any(|a| a.contains("OPENAI_API_KEY") || a.contains("tok")));
+    }
+
+    #[test]
+    fn docker_read_only_mounts_workspace_ro_with_tmpfs_and_env_file() {
+        let args = build_docker_sandbox_args(Path::new("/tmp/wt"), "img", 1, Path::new("/x/e.env"), true, &["w".into()]);
+        assert!(args.contains(&"/tmp/wt:/workspace:ro".to_string()), "{args:?}");
+        assert!(!args.iter().any(|a| a.ends_with(":rw") && a.contains("/workspace")));
+        assert!(args.iter().any(|a| a.starts_with("/tmp:rw")), "writable tmpfs for /tmp");
+        let i = args.iter().position(|a| a == "--env-file").unwrap();
+        assert_eq!(args[i + 1], "/x/e.env");
+    }
+
+    #[test]
+    fn docker_env_file_is_0600_and_holds_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = write_docker_env_file("unit-env-test", "tok-123").unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "OPENAI_API_KEY=tok-123\n");
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn credential_list_covers_extended_secrets_and_shared_with_reference_check() {
+        let home = Path::new("/Users/fixture");
+        let p = build_macos_seatbelt_profile(home, Path::new("/workspace/fixture"), true);
+        for rel in [".netrc", ".git-credentials", ".npmrc", ".yarnrc", ".pypirc", ".docker/config.json",
+            ".config/gcloud", ".kube", ".cargo/credentials", ".config/gh", ".aws", ".ssh", ".gnupg", ".azure",
+            ".oci", ".zsh_history", ".bash_history", ".local/share/fish/fish_history",
+            "Library/Application Support/Google/Chrome", "Library/Application Support/BraveSoftware",
+            "Library/Application Support/Firefox/Profiles", "Library/Safari", "Library/Keychains",
+            "Library/Messages", "Library/Mail", ".claude.json", ".codex/auth.json"] {
+            assert!(p.contains(&format!("(subpath \"{}\")", home.join(rel).display())), "missing {rel}");
+            assert!(is_credential_path(home, &home.join(rel)), "reference check misses {rel}");
+        }
+        assert!(p.contains("\\.env(\\.[^/]*)?$") && p.contains("\\.yarnrc[^/]*$"));
+        assert!(is_credential_path(home, &home.join(".env.local")));
+        assert!(is_credential_path(home, &home.join(".yarnrc.yml")));
+        assert!(is_credential_path(home, &home.join(".terraform.d/credentials.tfrc.json")));
+        assert!(!is_credential_path(home, &home.join(".env.example")));
+        assert!(!is_credential_path(home, &home.join("projects/app/readme.md")));
+        // Network is deliberately not denied (read-only pi runs do web research).
+        assert!(!p.contains("network"), "network must stay allowed");
+    }
+
+    #[test]
+    fn claude_worker_keeps_own_auth_others_denied() {
+        let home = Path::new("/Users/fixture");
+        let c = build_macos_seatbelt_profile_for("claude", home, Path::new("/workspace/f"), true);
+        assert!(c.contains("(allow file-read* (literal \"/Users/fixture/.claude.json\")"));
+        let pi = build_macos_seatbelt_profile_for("pi", home, Path::new("/workspace/f"), true);
+        assert!(!pi.contains("(allow file-read* (literal \"/Users/fixture/.claude.json\")"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_profile_parses_and_denies_fake_credential_reads() {
+        let home = tempfile::tempdir().unwrap();
+        let wt = tempfile::tempdir().unwrap();
+        let h = home.path().canonicalize().unwrap();
+        for f in [".netrc", ".env", ".env.local", ".env.example", ".yarnrc.yml", "notes.txt"] {
+            fs::write(h.join(f), "FAKE").unwrap();
+        }
+        fs::create_dir_all(h.join(".kube")).unwrap();
+        fs::write(h.join(".kube/config"), "FAKE").unwrap();
+        let w = wt.path().canonicalize().unwrap();
+        let prof = build_macos_seatbelt_profile_for("pi", &h, &w, true);
+        let run = |args: &[&str]| Command::new("/usr/bin/sandbox-exec").arg("-p").arg(&prof).args(args).output().unwrap();
+        assert!(run(&["/usr/bin/true"]).status.success(), "profile must parse");
+        for f in [".netrc", ".env", ".env.local", ".yarnrc.yml", ".kube/config"] {
+            let o = run(&["/bin/cat", h.join(f).to_str().unwrap()]);
+            assert!(!o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("FAKE"), "{f} readable");
+        }
+        for f in [".env.example", "notes.txt"] {
+            let o = run(&["/bin/cat", h.join(f).to_str().unwrap()]);
+            assert!(o.status.success(), "{f} should stay readable");
+        }
     }
 
     #[test]

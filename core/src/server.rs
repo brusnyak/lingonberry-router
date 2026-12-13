@@ -46,7 +46,7 @@ use crate::keychain::{delete_secret, make_slot_name, store_secret};
 use crate::library::{index_skill_catalog, list_prompts, read_cold_skill, render_prompt_template};
 use crate::registry::{now_sec, LeaseGuard, Registry};
 use crate::sandbox::{
-    build_docker_sandbox_args, build_linux_bwrap_args, probe_sandbox_health, select_sandbox_tier,
+    build_docker_sandbox_args, write_docker_env_file, build_linux_bwrap_args, probe_sandbox_health, select_sandbox_tier,
     write_seatbelt_profile, SandboxTier,
 };
 use crate::spec_engine::{
@@ -2125,6 +2125,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
 
                     // `codex` runs its own Seatbelt inside macOS; wrapping it in `/usr/bin/sandbox-exec`
                     // fails with `sandbox_apply: Operation not permitted`. Let codex enforce `--sandbox` natively.
+                    let mut docker_env_file: Option<std::path::PathBuf> = None;
                     let use_seatbelt_wrapper = selected_sandbox == SandboxTier::Seatbelt && worker.agent != "codex";
                     let mut cmd = if use_seatbelt_wrapper {
                         if let Some((sb_path, _)) = dirs::home_dir()
@@ -2164,13 +2165,16 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     } else if selected_sandbox == SandboxTier::Docker {
                         let mut full_worker_cmd = vec![bin_path.to_string()];
                         full_worker_cmd.extend(args.clone());
+                        let env_file = write_docker_env_file(&run_id, &state.proxy_token);
                         let d_args = build_docker_sandbox_args(
                             &work_dir,
                             "lingonberry/worker:latest",
                             server_port,
-                            &state.proxy_token,
+                            env_file.as_deref().unwrap_or(std::path::Path::new("/dev/null")),
+                            read_only,
                             &full_worker_cmd,
                         );
+                        docker_env_file = env_file;
                         let mut c = TokioCommand::new("docker");
                         c.args(&d_args);
                         c
@@ -2286,6 +2290,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                             .await;
                             state.active_os_pids.lock().unwrap().remove(&pid);
                             state.store.release_run_os_pid(&run_id);
+                            if let Some(f) = docker_env_file.take() { let _ = std::fs::remove_file(f); }
 
                             let stdout_text = match tokio::time::timeout(
                                 std::time::Duration::from_millis(400),
