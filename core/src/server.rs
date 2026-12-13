@@ -2721,7 +2721,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             // A failed or held apply already explained itself; previewing again would re-run hooks unbounded.
             let settled = matches!(finished.as_ref().and_then(|r| r.failure_class.as_deref()), Some("apply_failed" | "needs_approval"));
             if !settled && !matches!(status.as_deref(), Some("applied" | "clean_noop" | "conflict" | "needs_approval")) {
-                match wt.preview_merge() {
+                match wt.preview_merge_bounded(std::time::Duration::from_secs(30)) {
                     Ok("clean_noop") => {
                         wt.cleanup();
                         state.store.set_run_worktree_status(&run_id, Some("clean_noop".into()), Some(String::new()));

@@ -571,7 +571,8 @@ impl WorktreeHandle {
                 .args([
                     "-c", "user.name=Lingonberry Router",
                     "-c", "user.email=lingonberry@local",
-                    "commit", "--no-gpg-sign", "-q", "-m", "lingonberry-worktree-snapshot",
+                    "-c", "core.hooksPath=/dev/null",
+                    "commit", "--no-verify", "--no-gpg-sign", "-q", "-m", "lingonberry-worktree-snapshot",
                 ])
                 .current_dir(&self.worktree_path)
                 .worktree_output()
@@ -592,17 +593,27 @@ impl WorktreeHandle {
         Ok(None)
     }
 
-    /// Stage everything in the worktree and run a read-only `git diff --cached` against its HEAD.
-    /// No commit is made, so repository hooks never run during review.
+    /// Stage everything in the worktree (intent-to-add) and run a read-only `git diff` from the fork
+    /// point (merge-base of base HEAD and the worktree HEAD) through the working tree, so commits the
+    /// worker made are reviewed too. No commit is made, so repository hooks never run during review.
     fn staged_diff(&self, args: &[&str]) -> Option<String> {
         let add = Command::new("git").args(["add", "-N", "."]).current_dir(&self.worktree_path).worktree_output().ok()?;
         if !add.status.success() {
             return None;
         }
+        let base = Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&self.repo_root).worktree_output().ok()
+            .filter(|o| o.status.success())?;
+        let base = String::from_utf8_lossy(&base.stdout).trim().to_string();
+        let fork = Command::new("git").args(["merge-base", &base, "HEAD"]).current_dir(&self.worktree_path).worktree_output().ok()
+            .filter(|o| o.status.success())?;
+        let fork = String::from_utf8_lossy(&fork.stdout).trim().to_string();
+        if fork.is_empty() {
+            return None;
+        }
         let out = Command::new("git")
             .args(["diff", "--no-renames"])
             .args(args)
-            .arg("HEAD")
+            .arg(&fork)
             .current_dir(&self.worktree_path)
             .worktree_output()
             .ok()
@@ -612,13 +623,15 @@ impl WorktreeHandle {
 
     /// Judge the finished worktree before it touches the base repo. Empty = safe to apply.
     pub fn review_risk(&self, transcript: &str) -> Vec<String> {
-        // If git cannot even stage the worktree, the apply step hits the same failure and reports it.
-        let Some(ns) = self.staged_diff(&["--name-status"]) else { return Vec::new() };
+        // Failing open would apply an unreviewed diff, so an unreadable diff is itself a risk.
+        let Some(ns) = self.staged_diff(&["--name-status"]) else {
+            return vec!["review unavailable: could not read the worktree diff".into()];
+        };
         if ns.trim().is_empty() {
             return Vec::new();
         }
         let Some(patch) = self.staged_diff(&[]) else {
-            return vec!["could not read the worktree diff for review".into()];
+            return vec!["review unavailable: could not read the worktree diff".into()];
         };
         assess_apply_risk(&ns, &patch, transcript)
     }
@@ -648,12 +661,48 @@ impl WorktreeHandle {
         Some(patch)
     }
 
+    /// Merge-base of the current base HEAD and `wt_rev`: the commit the worker's changes are relative to.
+    fn fork_base(&self, wt_rev: &str) -> Result<String, String> {
+        let fork = Command::new("git")
+            .args(["merge-base", "HEAD", wt_rev])
+            .current_dir(&self.repo_root)
+            .worktree_output()
+            .map_err(|e| format!("git merge-base failed: {e}"))?;
+        if !fork.status.success() {
+            return Err(format!("git merge-base failed: {}", String::from_utf8_lossy(&fork.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&fork.stdout).trim().to_string())
+    }
+
+    /// `preview_merge` under the same deadline as the apply path, so a hanging hook, filter or git
+    /// cannot stall the run on the failure path either.
+    pub fn preview_merge_bounded(&self, budget: std::time::Duration) -> Result<&'static str, String> {
+        let previous = APPLY_DEADLINE.with(|d| d.get());
+        APPLY_DEADLINE.with(|d| d.set(Some(std::time::Instant::now() + budget)));
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.preview_merge()));
+        APPLY_DEADLINE.with(|d| d.set(previous));
+        out.unwrap_or_else(|_| Err("preview_merge panicked; worktree preserved".into()))
+    }
+
     /// Previews whether this worktree contains changes and merges cleanly against current base `HEAD`
     /// using `git merge-tree --write-tree`. Returns `"clean_noop"`, `"ready_to_apply"`, or `Err("conflict: ...")`.
     pub fn preview_merge(&self) -> Result<&'static str, String> {
         let Some(wt_rev) = self.snapshot_worktree_commit()? else {
             return Ok("clean_noop");
         };
+        // Nothing changed relative to the fork point (e.g. the base advanced while the worker did
+        // nothing): there is no patch to apply, which is not a conflict.
+        let fork = self.fork_base(&wt_rev)?;
+        let same = Command::new("git")
+            .args(["diff", "--quiet", &fork, &wt_rev])
+            .current_dir(&self.repo_root)
+            .worktree_output()
+            .map_err(|e| format!("git diff failed: {e}"))?;
+        match same.status.code() {
+            Some(0) => return Ok("clean_noop"),
+            Some(1) => {}
+            _ => return Err(format!("git diff failed: {}", String::from_utf8_lossy(&same.stderr).trim())),
+        }
         let mt = Command::new("git")
             .args(["merge-tree", "--write-tree", "HEAD", &wt_rev])
             .current_dir(&self.repo_root)
@@ -741,26 +790,23 @@ impl WorktreeHandle {
         // A dirty base is the normal state of real work. Apply onto it when the touched paths do not
         // overlap; otherwise keep the worktree and save a patch the caller can apply by hand.
         let base_dirty = Command::new("git")
-            .args(["status", "--porcelain"])
+            .args(["status", "--porcelain", "-z"])
             .current_dir(&self.repo_root)
             .worktree_output()
             .map_err(|e| format!("git status failed: {e}"))?;
-        let dirty_paths: Vec<String> = String::from_utf8_lossy(&base_dirty.stdout)
-            .lines()
-            .filter(|l| l.len() > 3)
-            .flat_map(|l| l[3..].split(" -> ").map(|p| p.trim_matches('"').to_string()).collect::<Vec<_>>())
-            .collect();
+        let dirty_paths = parse_porcelain_z(&base_dirty.stdout);
         let base_is_dirty = !dirty_paths.is_empty();
         if base_is_dirty {
             let names = Command::new("git")
-                .args(["diff", "--name-only", &base_rev, &wt_rev])
+                .args(["diff", "--name-only", "-z", &base_rev, &wt_rev])
                 .current_dir(&self.repo_root)
                 .worktree_output()
                 .map_err(|e| format!("git diff failed: {e}"))?;
-            let touched: Vec<String> = String::from_utf8_lossy(&names.stdout).lines().map(str::to_string).collect();
+            let touched: Vec<String> = String::from_utf8_lossy(&names.stdout)
+                .split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect();
             let overlap: Vec<&String> = touched
                 .iter()
-                .filter(|t| dirty_paths.iter().any(|d| d == *t || d.trim_end_matches('/') == t.as_str() || t.starts_with(d.as_str())))
+                .filter(|t| dirty_paths.iter().any(|d| paths_overlap(t, d)))
                 .collect();
             if !overlap.is_empty() {
                 let dir = crate::config::lingonberry_home().join("patches");
@@ -824,6 +870,32 @@ impl WorktreeHandle {
             .current_dir(&self.repo_root)
             .worktree_output();
     }
+}
+
+/// Paths from `git status --porcelain -z` (unquoted, so non-ASCII names match). Rename/copy entries
+/// carry the original path as an extra NUL-separated field; both are returned.
+fn parse_porcelain_z(raw: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut fields = text.split('\0');
+    let mut out = Vec::new();
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        out.push(entry[3..].to_string());
+        if matches!(entry.as_bytes()[0], b'R' | b'C') || matches!(entry.as_bytes()[1], b'R' | b'C') {
+            if let Some(orig) = fields.next().filter(|p| !p.is_empty()) {
+                out.push(orig.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// A touched path collides with a dirty entry when it is the same path, or lies inside a dirty
+/// directory entry (one ending in '/', as git reports a wholly untracked directory).
+fn paths_overlap(touched: &str, dirty: &str) -> bool {
+    touched == dirty || (dirty.ends_with('/') && touched.starts_with(dirty))
 }
 
 #[derive(Debug, Clone)]
@@ -1327,6 +1399,96 @@ mod gate_language_tests {
             "o\nowner commit\n",
             "apply must not revert commits the base gained after the worktree was created"
         );
+    }
+
+    fn fixture(name: &str, files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        for (f, c) in files {
+            if let Some(parent) = repo.join(f).parent() { std::fs::create_dir_all(parent).unwrap(); }
+            std::fs::write(repo.join(f), c).unwrap();
+        }
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        git(&repo, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap(), "HEAD"]);
+        (tmp, repo, wt)
+    }
+
+    #[test]
+    fn untracked_dir_in_base_does_not_block_unrelated_worker_files() {
+        let (_t, repo, wt) = fixture("wt-untracked-dir", &[("a.txt", "a\n")]);
+        std::fs::create_dir_all(wt.join("docs")).unwrap();
+        std::fs::write(wt.join("docs/new.md"), "n\n").unwrap();
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::write(repo.join("docs/other.md"), "o\n").unwrap();
+        let handle = WorktreeHandle { repo_root: repo.clone(), worktree_path: wt };
+        handle.apply_to_base().unwrap();
+        assert!(repo.join("docs/new.md").exists() && repo.join("docs/other.md").exists());
+    }
+
+    #[test]
+    fn dirty_file_does_not_match_a_longer_sibling_name() {
+        let (_t, repo, wt) = fixture("wt-prefix", &[("a.txt", "a\n")]);
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join("src/ab.rs"), "x\n").unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a"), "dirty\n").unwrap();
+        let handle = WorktreeHandle { repo_root: repo.clone(), worktree_path: wt };
+        handle.apply_to_base().unwrap();
+        assert!(repo.join("src/ab.rs").exists());
+    }
+
+    #[test]
+    fn non_ascii_paths_still_detect_real_overlap() {
+        let (_t, repo, wt) = fixture("wt-unicode", &[("caf\u{e9}.txt", "1\n2\n3\n")]);
+        std::fs::write(wt.join("caf\u{e9}.txt"), "1\n2\n3\nworker\n").unwrap();
+        std::fs::write(repo.join("caf\u{e9}.txt"), "1\n2\n3\nowner\n").unwrap();
+        let handle = WorktreeHandle { repo_root: repo.clone(), worktree_path: wt };
+        let err = handle.apply_to_base().unwrap_err();
+        assert!(err.contains("overlap uncommitted base edits"), "{err}");
+    }
+
+    #[test]
+    fn review_sees_changes_the_worker_committed() {
+        let (_t, _repo, wt) = fixture("wt-committed", &[("keep.txt", "k\n"), ("gone.txt", "g\n")]);
+        std::fs::remove_file(wt.join("gone.txt")).unwrap();
+        git(&wt, &["commit", "-qam", "worker deletes"]);
+        let handle = WorktreeHandle { repo_root: _repo.clone(), worktree_path: wt };
+        let r = handle.review_risk("");
+        assert!(r.iter().any(|x| x.contains("gone.txt")), "committed deletion must be reviewed: {r:?}");
+    }
+
+    #[test]
+    fn review_that_cannot_run_is_held_not_waved_through() {
+        let handle = WorktreeHandle { repo_root: PathBuf::from("/nonexistent-lb"), worktree_path: PathBuf::from("/nonexistent-lb/wt") };
+        let r = handle.review_risk("");
+        assert!(r.iter().any(|x| x.contains("review unavailable")), "{r:?}");
+    }
+
+    #[test]
+    fn noop_worker_after_base_advanced_is_clean_noop() {
+        let (_t, repo, wt) = fixture("wt-noop", &[("f.txt", "1\n")]);
+        std::fs::write(repo.join("f.txt"), "1\n2\n").unwrap();
+        git(&repo, &["commit", "-qam", "base moves"]);
+        let handle = WorktreeHandle { repo_root: repo.clone(), worktree_path: wt };
+        assert_eq!(handle.preview_merge().unwrap(), "clean_noop");
+        handle.apply_to_base().unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("f.txt")).unwrap(), "1\n2\n");
+    }
+
+    #[test]
+    fn preview_merge_does_not_run_repo_hooks() {
+        let (_t, repo, wt) = fixture("wt-hooks", &[("f.txt", "1\n")]);
+        let hook = repo.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        std::fs::write(wt.join("g.txt"), "g\n").unwrap();
+        let handle = WorktreeHandle { repo_root: repo.clone(), worktree_path: wt };
+        assert_eq!(handle.preview_merge().unwrap(), "ready_to_apply");
     }
 }
 
