@@ -1848,7 +1848,10 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             .map(|w| w.worktree_path.clone())
             .unwrap_or_else(|| base_cwd.clone());
 
-        if effective_worktree {
+        // Only runs that declare their paths (spec globs) take an exclusive lease. Undeclared runs
+        // each work in their own worktree; overlap is caught at apply by merge-tree, and applies to
+        // one repo are serialised. A default "*" lease used to block every parallel run in a repo.
+        if effective_worktree && !spec_allowed_globs.is_empty() {
             if let Err(conflict) = state.swarm.acquire_path_lease(
                 &run_id,
                 &base_cwd,
@@ -2102,7 +2105,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         }
                     }
                     let worker_prompt = format!("{}{}", cooked.cooked_prompt, reference_data);
-                    let args = build_worker_cli_args(
+                    // An OS sandbox that denies writes (Seatbelt fails closed; bwrap only when present)
+                    // lets read-only workers keep a shell for web research and inspection.
+                    let os_sandboxed = selected_sandbox == SandboxTier::Seatbelt
+                        || (selected_sandbox == SandboxTier::Bubblewrap && which::which("bwrap").is_ok());
+                    let mut args = build_worker_cli_args(
                         &worker.agent,
                         &worker.provider,
                         worker.model.as_deref(),
@@ -2110,6 +2117,9 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         read_only,
                         &worker_prompt,
                     );
+                    if worker.agent == "pi" && read_only && os_sandboxed {
+                        grant_sandboxed_read_only_shell(&mut args);
+                    }
 
                     // `codex` runs its own Seatbelt inside macOS; wrapping it in `/usr/bin/sandbox-exec`
                     // fails with `sandbox_apply: Operation not permitted`. Let codex enforce `--sandbox` natively.
@@ -3092,12 +3102,40 @@ fn classify_api_failure(err: &str) -> String {
 
 /// Apply lean context flags across ALL `pi` providers so `~/.claude/skills` with broken YAML
 /// frontmatter never crash `pi` and starter context stays under budget.
+/// Read-only pi runs get `bash` only inside a write-denying OS sandbox (see call site).
+fn grant_sandboxed_read_only_shell(args: &mut [String]) {
+    if let Some(i) = args.iter().position(|a| a == "--tools") {
+        if let Some(tools) = args.get_mut(i + 1) {
+            if !tools.split(',').any(|t| t == "bash") {
+                tools.push_str(",bash");
+            }
+        }
+    }
+}
+
 fn lean_pi_args(_provider: &str, read_only: bool) -> Vec<String> {
     let tools = if read_only { "read,grep,find,ls" } else { "read,grep,find,ls,edit,write,bash" };
     ["--no-skills", "--no-mcp", "--no-prompt-templates", "--thinking", "high", "--tools", tools]
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+#[cfg(test)]
+mod read_only_shell_tests {
+    #[test]
+    fn read_only_pi_shell_is_added_once_and_only_to_tools() {
+        let mut a = super::lean_pi_args("nim", true);
+        assert!(!a.iter().any(|t| t.contains("bash")), "read-only default has no shell");
+        super::grant_sandboxed_read_only_shell(&mut a);
+        super::grant_sandboxed_read_only_shell(&mut a);
+        let i = a.iter().position(|t| t == "--tools").unwrap();
+        assert_eq!(a[i + 1], "read,grep,find,ls,bash");
+        let mut w = super::lean_pi_args("nim", false);
+        let before = w.clone();
+        super::grant_sandboxed_read_only_shell(&mut w);
+        assert_eq!(w, before, "write runs already have bash");
+    }
 }
 
 fn state_after_gate(requested: Option<&str>, status: &str) -> RunState {

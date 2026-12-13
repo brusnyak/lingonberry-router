@@ -242,6 +242,15 @@ pub fn git_repo_root(cwd: &Path) -> Option<PathBuf> {
 }
 
 // A single deadline covers all Git commands in an apply, including hooks/filters.
+/// One lock per base repository, shared by every run in this process.
+fn repo_apply_lock(repo_root: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    let key = repo_root.canonicalize().unwrap_or_else(|_| repo_root.to_path_buf());
+    let mut map = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+    map.entry(key).or_default().clone()
+}
+
 thread_local! {
     static APPLY_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
@@ -654,6 +663,20 @@ impl WorktreeHandle {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let deadline = std::time::Instant::now() + budget;
             APPLY_DEADLINE.with(|d| d.set(Some(deadline)));
+            // Parallel worktree runs share one base repo; applies to it must not interleave.
+            let lock = repo_apply_lock(&self.repo_root);
+            let _held = loop {
+                match lock.try_lock() {
+                    Ok(g) => break g,
+                    Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err("apply deadline exceeded waiting for another apply to this repo; worktree preserved".into());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            };
             let result = self.apply_to_base();
             // Legacy cleanup is best-effort; its timeout still fails a bounded apply.
             if std::time::Instant::now() >= deadline {
