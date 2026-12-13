@@ -275,7 +275,7 @@ pub fn preference_score(w: &DiscoveredWorker) -> f64 {
 
 /// Resolve required + preferred capabilities from the declarative catalog's
 /// task_policy, falling back to None when no entry matches the task class.
-fn catalog_task_policy(
+pub(crate) fn catalog_task_policy(
     catalog: &crate::types::CapabilitiesCatalog,
     task_class: &str,
 ) -> Option<(Vec<String>, Vec<String>)> {
@@ -288,7 +288,7 @@ fn catalog_task_policy(
 
 /// Match a discovered worker to its catalog declaration.
 /// Priority: exact id match, then agent+provider pair, then provider alone.
-fn catalog_worker_decl<'a>(
+pub(crate) fn catalog_worker_decl<'a>(
     catalog: &'a crate::types::CapabilitiesCatalog,
     worker: &DiscoveredWorker,
 ) -> Option<&'a crate::types::CapabilityWorkerDecl> {

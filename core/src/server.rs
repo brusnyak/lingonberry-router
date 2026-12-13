@@ -6,7 +6,9 @@ use crate::agents::{
     select_escalation_candidate, serialize_brief_under_limit, validate_explicit_worker_policy_with_mode,
     ProxyTraceHeaders,
 };
-use crate::capabilities::capability_matrix_payload;
+use crate::capabilities::{
+    capability_matrix_payload, probe_model_capabilities,
+};
 use crate::channels::{
     append_shared_memory_note, build_channel_gateway_status, normalize_channel_session_key,
     spawn_channel_adapters,
@@ -1314,6 +1316,56 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         Some(excl.code.to_ascii_lowercase()),
                         format!("Policy blocked ({})", excl.code),
                         excl.evidence,
+                    );
+                }
+                // --- Hard capability filter (Slice B): an explicit worker lacking any
+                // required capability is blocked, just like auto-selected workers.
+                // (preferred capabilities only affect scoring in the auto path; explicit
+                // workers are admitted/rejected on required capabilities alone.)
+                let catalog_req =
+                    crate::agents::catalog_task_policy(&cfg.capabilities_catalog, &cooked.task_class)
+                        .map(|(req, _)| req)
+                        .unwrap_or_default();
+                let mut keyword_req = BTreeSet::new();
+                let lower = opts.prompt.to_ascii_lowercase();
+                if ["screenshot", "diagram", "image", "mockup", "vision", "ui snapshot"]
+                    .iter()
+                    .any(|kw| lower.contains(kw))
+                {
+                    keyword_req.insert("vision".to_string());
+                }
+                let mut req_caps: BTreeSet<String> = catalog_req.into_iter().collect();
+                req_caps.extend(keyword_req);
+                let mut worker_caps: BTreeSet<String> = if w.capabilities.is_empty() {
+                    probe_model_capabilities(w.model.as_deref(), &w.provider, &w.agent)
+                        .into_iter()
+                        .collect()
+                } else {
+                    w.capabilities.iter().cloned().collect()
+                };
+                if let Some(decl) = crate::agents::catalog_worker_decl(
+                    &cfg.capabilities_catalog,
+                    &w,
+                ) {
+                    worker_caps.extend(decl.capabilities.iter().cloned());
+                }
+                let missing: Vec<String> = req_caps
+                    .iter()
+                    .filter(|cap| !worker_caps.contains(cap.as_str()))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    return make_rejected_run(
+                        w.id.clone(),
+                        Some(w.provider.clone()),
+                        Some(w.cost_tier.as_str().to_string()),
+                        RunState::Blocked,
+                        Some("missing_required_capability".into()),
+                        format!(
+                            "explicit worker lacks required capability for task class {}",
+                            cooked.task_class
+                        ),
+                        format!("worker {} lacks required capabilities {:?}", w.id, missing),
                     );
                 }
                 if let Some(ref m) = requested_model {
