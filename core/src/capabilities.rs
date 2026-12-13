@@ -101,8 +101,45 @@ pub fn probe_model_capabilities(model_id: Option<&str>, provider: &str, agent: &
 }
 
 /// Derives required and preferred capabilities from task classification and prompt signals.
+/// True when `word` occurs in `lower` as a whole word (ASCII alphanumerics are word chars), so
+/// "provisioning" does not match "vision" and "dagger" does not match "dag". Matches plurals ("images").
+fn has_word(lower: &str, word: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(word) {
+        let start = from + pos;
+        let end = start + word.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let rest = &lower[end..];
+        let after_ok = rest.is_empty()
+            || !bytes[end].is_ascii_alphanumeric()
+            || ((rest.starts_with('s') || rest.starts_with("es"))
+                && rest.trim_start_matches("es").trim_start_matches('s').chars().next().map_or(true, |c| !c.is_ascii_alphanumeric()));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Prompt signals that the task needs an image-capable model.
+pub fn prompt_needs_vision(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    ["screenshot", "diagram", "image", "mockup", "vision", "ui snapshot"]
+        .iter()
+        .any(|kw| has_word(&lower, kw))
+}
+
+/// Prompt signals that an orchestrator-class model is preferred (scoring only, never a gate).
+pub fn prompt_prefers_orchestrator(prompt: &str) -> bool {
+    let lower = prompt.to_ascii_lowercase();
+    ["orchestrate", "architecture", "multi-repo", "swarm", "dag"]
+        .iter()
+        .any(|kw| has_word(&lower, kw))
+}
+
 pub fn derive_task_capabilities(task_class: &str, raw_prompt: &str) -> (Vec<String>, Vec<String>) {
-    let lower = raw_prompt.to_ascii_lowercase();
     let mut required: BTreeSet<ModelCapability> = BTreeSet::new();
     let mut preferred: BTreeSet<ModelCapability> = BTreeSet::new();
 
@@ -134,16 +171,10 @@ pub fn derive_task_capabilities(task_class: &str, raw_prompt: &str) -> (Vec<Stri
     }
 
     // Intent overrides from prompt signals
-    if ["screenshot", "diagram", "image", "mockup", "vision", "ui snapshot"]
-        .iter()
-        .any(|kw| lower.contains(kw))
-    {
+    if prompt_needs_vision(raw_prompt) {
         required.insert(ModelCapability::Vision);
     }
-    if ["orchestrate", "architecture", "multi-repo", "swarm", "dag"]
-        .iter()
-        .any(|kw| lower.contains(kw))
-    {
+    if prompt_prefers_orchestrator(raw_prompt) {
         preferred.insert(ModelCapability::Orchestrator);
     }
 
@@ -357,5 +388,17 @@ mod tests {
             missing.contains(&"vision".to_string()),
             "non-vision worker must be missing vision: missing={missing:?}"
         );
+    }
+
+    #[test]
+    fn keyword_capabilities_match_whole_words_only() {
+        assert!(!prompt_needs_vision("implement dependency provisioning for gates"));
+        assert!(!prompt_needs_vision("revision history and imagery-free text"));
+        assert!(prompt_needs_vision("compare this screenshot with the mockup"));
+        assert!(prompt_needs_vision("Describe the images in docs/"));
+        assert!(prompt_needs_vision("vision: check the UI snapshot"));
+        assert!(!prompt_prefers_orchestrator("use a dagger to cut the adage"));
+        assert!(prompt_prefers_orchestrator("build a DAG of tasks"));
+        assert!(prompt_prefers_orchestrator("review the architecture"));
     }
 }

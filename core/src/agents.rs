@@ -911,19 +911,12 @@ pub fn route_prompt_with_context_mode(
         Some((req, pref)) => (req, pref),
         None => crate::capabilities::derive_task_capabilities(&cooked.task_class, prompt),
     };
-    let lower = prompt.to_ascii_lowercase();
     let mut keyword_req: BTreeSet<String> = BTreeSet::new();
     let mut keyword_pref: BTreeSet<String> = BTreeSet::new();
-    if ["screenshot", "diagram", "image", "mockup", "vision", "ui snapshot"]
-        .iter()
-        .any(|kw| lower.contains(kw))
-    {
+    if crate::capabilities::prompt_needs_vision(prompt) {
         keyword_req.insert("vision".to_string());
     }
-    if ["orchestrate", "architecture", "multi-repo", "swarm", "dag"]
-        .iter()
-        .any(|kw| lower.contains(kw))
-    {
+    if crate::capabilities::prompt_prefers_orchestrator(prompt) {
         keyword_pref.insert("orchestrator".to_string());
     }
     let mut req_caps: BTreeSet<String> = catalog_req.into_iter().collect();

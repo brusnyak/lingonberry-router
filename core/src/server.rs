@@ -1372,17 +1372,18 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                         .map(|(req, _)| req)
                         .unwrap_or_default();
                 let mut keyword_req = BTreeSet::new();
-                let lower = opts.prompt.to_ascii_lowercase();
-                if ["screenshot", "diagram", "image", "mockup", "vision", "ui snapshot"]
-                    .iter()
-                    .any(|kw| lower.contains(kw))
-                {
+                if crate::capabilities::prompt_needs_vision(&opts.prompt) {
                     keyword_req.insert("vision".to_string());
                 }
                 let mut req_caps: BTreeSet<String> = catalog_req.into_iter().collect();
                 req_caps.extend(keyword_req);
                 let mut worker_caps: BTreeSet<String> = if w.capabilities.is_empty() {
-                    probe_model_capabilities(w.model.as_deref(), &w.provider, &w.agent)
+                    // Probe the model that will actually run: an explicit --model beats the worker default.
+                    probe_model_capabilities(
+                        requested_model.as_deref().or(w.model.as_deref()),
+                        &w.provider,
+                        &w.agent,
+                    )
                         .into_iter()
                         .collect()
                 } else {
@@ -1399,18 +1400,13 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     .filter(|cap| !worker_caps.contains(cap.as_str()))
                     .cloned()
                     .collect();
+                // The caller chose this worker explicitly. Required capabilities here are inferred
+                // (task-class policy, prompt keywords, model-name probes), so a gap is a warning in the
+                // daemon log, never a refusal: inference must not override an explicit choice.
                 if !missing.is_empty() {
-                    return make_rejected_run(
-                        w.id.clone(),
-                        Some(w.provider.clone()),
-                        Some(w.cost_tier.as_str().to_string()),
-                        RunState::Blocked,
-                        Some("missing_required_capability".into()),
-                        format!(
-                            "explicit worker lacks required capability for task class {}",
-                            cooked.task_class
-                        ),
-                        format!("worker {} lacks required capabilities {:?}", w.id, missing),
+                    eprintln!(
+                        "lingonberry: explicit worker {} may lack inferred capabilities {:?} for task class {}; dispatching as requested",
+                        w.id, missing, cooked.task_class
                     );
                 }
                 if let Some(ref m) = requested_model {
