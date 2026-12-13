@@ -790,7 +790,7 @@ impl WorktreeHandle {
         // A dirty base is the normal state of real work. Apply onto it when the touched paths do not
         // overlap; otherwise keep the worktree and save a patch the caller can apply by hand.
         let base_dirty = Command::new("git")
-            .args(["status", "--porcelain", "-z"])
+            .args(["status", "--porcelain", "-z", "-uall"])
             .current_dir(&self.repo_root)
             .worktree_output()
             .map_err(|e| format!("git status failed: {e}"))?;
