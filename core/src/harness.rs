@@ -718,7 +718,18 @@ impl WorktreeHandle {
             .current_dir(&self.repo_root)
             .worktree_output()
             .map_err(|e| format!("git rev-parse failed: {e}"))?;
-        let base_rev = String::from_utf8_lossy(&base_head.stdout).trim().to_string();
+        let head_rev = String::from_utf8_lossy(&base_head.stdout).trim().to_string();
+        // Diff from the fork point, not from the current HEAD: when the base gained commits while the
+        // worker ran, `HEAD..wt` would also contain the reverse of those commits and silently undo them.
+        let fork = Command::new("git")
+            .args(["merge-base", &head_rev, &wt_rev])
+            .current_dir(&self.repo_root)
+            .worktree_output()
+            .map_err(|e| format!("git merge-base failed: {e}"))?;
+        if !fork.status.success() {
+            return Err(format!("git merge-base failed: {}", String::from_utf8_lossy(&fork.stderr).trim()));
+        }
+        let base_rev = String::from_utf8_lossy(&fork.stdout).trim().to_string();
         let diff = Command::new("git")
             .args(["diff", "--binary", &base_rev, &wt_rev])
             .current_dir(&self.repo_root)
@@ -1290,6 +1301,32 @@ mod gate_language_tests {
         git(&repo, &["apply", patch]);
         assert_eq!(std::fs::read_to_string(repo.join("f")).unwrap(), "one\n2\n3\n4\n5\n6\n7\n8\nnine\n");
         std::fs::remove_file(patch).unwrap();
+    }
+
+    #[test]
+    fn apply_keeps_base_commits_made_while_the_worker_ran() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let wt = tmp.path().join("wt-fork-test");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("worker.txt"), "w\n").unwrap();
+        std::fs::write(repo.join("owner.txt"), "o\n").unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        git(&repo, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap(), "HEAD"]);
+        // The worker edits one file; meanwhile the owner commits a change to another file on the base.
+        std::fs::write(wt.join("worker.txt"), "w\nworker edit\n").unwrap();
+        std::fs::write(repo.join("owner.txt"), "o\nowner commit\n").unwrap();
+        git(&repo, &["commit", "-qam", "owner work during the run"]);
+        let handle = WorktreeHandle { repo_root: repo.clone(), worktree_path: wt };
+        handle.apply_to_base().unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("worker.txt")).unwrap(), "w\nworker edit\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("owner.txt")).unwrap(),
+            "o\nowner commit\n",
+            "apply must not revert commits the base gained after the worktree was created"
+        );
     }
 }
 
