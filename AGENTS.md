@@ -36,6 +36,11 @@ lingonberry-core run "Review auth guard" --worker pi:nim --model nvidia/nemotron
 ## Workers & Reranker
 ```
 pi:nim         → NVIDIA NIM pool (+ optional nvidia/nemotron-3.5-rerank-1b reranker)
+               Default model by task class: Ultra (nvidia/nemotron-3-ultra-550b-a55b)
+               for reasoning classes (research_plan, security_audit, debug_fix,
+               engineering_build); Super (nvidia/nemotron-3.5-super-vl-120b-a12b)
+               for light classes (general_synthesis, summaries, chat).
+               Explicit --model always wins.
 pi:google      → gemini-2.5-flash / gemini-2.5-pro
 pi:deepseek    → deepseek-chat / deepseek-reasoner
 pi:groq        → llama-3.3-70b-versatile / llama-3.1-8b-instant

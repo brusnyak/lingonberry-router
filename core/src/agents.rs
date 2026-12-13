@@ -58,6 +58,32 @@ pub fn capability_for_task_class(task_class: &str) -> Option<String> {
     Some(cap.to_string())
 }
 
+/// Returns true for task classes that need reasoning capability and should default
+/// to the Ultra model when using pi:nim without an explicit model override.
+/// Reasoning classes: research_plan, security_audit, debug_fix, engineering_build.
+/// Light classes (general_synthesis, summaries, chat) return false.
+pub fn is_reasoning_task_class(task_class: &str) -> bool {
+    matches!(
+        task_class,
+        "research_plan" | "security_audit" | "debug_fix" | "engineering_build"
+    )
+}
+
+pub const NIM_ULTRA_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b";
+
+/// Default model for a pi:nim worker that still carries the built-in default model: Ultra for
+/// reasoning classes (96% vs 77% success over 244 measured runs), the built-in Super otherwise.
+/// A model the user configured for the worker is kept unchanged; an explicit --model is handled
+/// by the caller before this is consulted.
+pub fn nim_default_model(configured: Option<&str>, task_class: &str) -> (Option<String>, &'static str) {
+    let builtin = crate::discovery::PI_NIM_MODEL;
+    match configured {
+        Some(m) if m != builtin => (Some(m.to_string()), "configured model kept"),
+        _ if is_reasoning_task_class(task_class) => (Some(NIM_ULTRA_MODEL.to_string()), "reasoning class -> Ultra"),
+        _ => (Some(builtin.to_string()), "light class -> Super"),
+    }
+}
+
 /// Capabilities a selected worker is able to offer, for `what.capabilities_offered`.
 fn capabilities_offered_for(worker: &DiscoveredWorker) -> Vec<String> {
     let mut caps: Vec<String> = crate::capabilities::probe_model_capabilities(
@@ -1163,11 +1189,29 @@ pub fn route_prompt_with_context_mode(
             .then_with(|| a.worker.id.cmp(&b.worker.id))
     });
 
+
     let to_sel = |cand: &EvaluatedCandidate| {
         let caps = capabilities_offered_for(&cand.worker);
+        let (model, model_reason) = if cand.worker.id == "pi:nim" {
+            nim_default_model(cand.worker.model.as_deref(), &cooked.task_class)
+        } else {
+            (cand.worker.model.clone(), "")
+        };
+        let base_reason = format!(
+            "score={:.2} · cap={:.2} · tier={} · skill={}",
+            cand.total_score,
+            cand.cap_score,
+            cand.worker.cost_tier.as_str(),
+            cooked.selected_skill
+        );
+        let reason = if model_reason.is_empty() {
+            base_reason
+        } else {
+            format!("{} · model: {}", base_reason, model_reason)
+        };
         ReceiptSelection {
             worker: cand.worker.id.clone(),
-            model: cand.worker.model.clone(),
+            model,
             capabilities: caps,
             missing_capabilities: cand.missing.clone(),
             effort: Some(
@@ -1179,13 +1223,7 @@ pub fn route_prompt_with_context_mode(
                 .to_string(),
             ),
             gate: Some(cooked.gate_policy.clone()),
-            reason: format!(
-                "score={:.2} · cap={:.2} · tier={} · skill={}",
-                cand.total_score,
-                cand.cap_score,
-                cand.worker.cost_tier.as_str(),
-                cooked.selected_skill
-            ),
+            reason,
             capability_score: Some(cand.cap_score),
             total_score: Some(cand.total_score),
         }
@@ -1198,19 +1236,32 @@ pub fn route_prompt_with_context_mode(
     let alternatives_scores: Vec<ReceiptAlternativeScore> = scored
         .iter()
         .skip(1)
-        .map(|cand| ReceiptAlternativeScore {
-            worker: cand.worker.id.clone(),
-            model: cand.worker.model.clone(),
-            score: cand.total_score,
-            reason: format!(
+        .map(|cand| {
+            let (model, model_reason) = if cand.worker.id == "pi:nim" {
+            nim_default_model(cand.worker.model.as_deref(), &cooked.task_class)
+        } else {
+                (cand.worker.model.clone(), "")
+            };
+            let base_reason = format!(
                 "score={:.2} · cap={:.2} · tier={} · skill={}",
                 cand.total_score,
                 cand.cap_score,
                 cand.worker.cost_tier.as_str(),
                 cooked.selected_skill
-            ),
-            excluded: false,
-            exclusion_code: None,
+            );
+            let reason = if model_reason.is_empty() {
+                base_reason
+            } else {
+                format!("{} · model: {}", base_reason, model_reason)
+            };
+            ReceiptAlternativeScore {
+                worker: cand.worker.id.clone(),
+                model,
+                score: cand.total_score,
+                reason,
+                excluded: false,
+                exclusion_code: None,
+            }
         })
         .collect();
     let exclusions_summary: Vec<ReceiptExclusionSummary> = exclusions
@@ -3935,3 +3986,24 @@ mod brief_hook_tests {
         assert!(text.contains("systematic-debugging") || text.contains("python-testing"), "{text}");
     }
 }
+
+#[cfg(test)]
+mod nim_default_model_tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_classes_get_ultra_light_classes_keep_super() {
+        let builtin = crate::discovery::PI_NIM_MODEL;
+        assert_eq!(nim_default_model(Some(builtin), "debug_fix").0.as_deref(), Some(NIM_ULTRA_MODEL));
+        assert_eq!(nim_default_model(None, "research_plan").0.as_deref(), Some(NIM_ULTRA_MODEL));
+        assert_eq!(nim_default_model(Some(builtin), "general_synthesis").0.as_deref(), Some(builtin));
+    }
+
+    #[test]
+    fn a_model_the_user_configured_is_never_replaced() {
+        let (m, why) = nim_default_model(Some("meta/llama-4-maverick"), "security_audit");
+        assert_eq!(m.as_deref(), Some("meta/llama-4-maverick"));
+        assert_eq!(why, "configured model kept");
+    }
+}
+

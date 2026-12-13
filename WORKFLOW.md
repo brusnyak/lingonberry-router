@@ -85,6 +85,11 @@ For parallel fanout / DAG branches with disjoint `path_globs` + gate checks.
 | `pi:nim` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Vision + reasoning |
 | `pi:groq` | `llama-3.3-70b-versatile` | General, cheap |
 
+**Default `pi:nim` model by task class** (when `--model` not specified):
+- Reasoning classes (`research_plan`, `security_audit`, `debug_fix`, `engineering_build`) → Ultra (`nvidia/nemotron-3-ultra-550b-a55b`)
+- Light classes (`general_synthesis`, `summaries`, `chat`) → Super (`nvidia/nemotron-3.5-super-vl-120b-a12b`)
+- Explicit `--model` always wins. Choice visible in routing receipt with reason string.
+
 ```bash
 # Single task to a specific worker
 ./target/release/lingonberry-core run "Fix the timeout bug" \

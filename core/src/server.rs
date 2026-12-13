@@ -1526,6 +1526,9 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     // Honor explicit `--model` across both keyed API workers (`pi`) and CLI workers (`codex`/`claude`/`opencode`).
     if let Some(ref m) = requested_model {
         worker.model = Some(m.clone());
+    } else if worker.id == "pi:nim" {
+        // No explicit --model: Ultra for reasoning classes unless the user configured a model.
+        worker.model = crate::agents::nim_default_model(worker.model.as_deref(), &cooked.task_class).0;
     }
 
     worker.cost_tier = model_cost_tier(&worker.provider, worker.model.as_deref(), worker.cost_tier);

@@ -106,6 +106,11 @@ Lingonberry is not "which model is fastest." It is **constraint-first routing**:
 |-------------------------|-----------------------|
 | `claude`, `pi:google --model gemini-2.5-pro`, `pi:nim --model nvidia/nemotron-3-ultra-550b-a55b` | `pi:deepseek --model deepseek-chat`, `pi:nim --model nvidia/nemotron-3.5-bolt-e4b`, `pi:nim --model nvidia/nemotron-3.5-super-vl-120b-a12b`, `pi:groq --model llama-3.3-70b-versatile` |
 
+**Default NIM model by task class** (when `--model` not specified):
+- Reasoning classes (`research_plan`, `security_audit`, `debug_fix`, `engineering_build`) → Ultra (`nvidia/nemotron-3-ultra-550b-a55b`)
+- Light classes (`general_synthesis`, `summaries`, `chat`) → Super (`nvidia/nemotron-3.5-super-vl-120b-a12b`)
+- Explicit `--model` always wins. Choice visible in routing receipt with reason string.
+
 ### Capability-based routing (implemented: `~/.lingonberry/capabilities.json`)
 
 OpenRouter cost is resolved through `harness::model_cost_tier`: IDs ending in `:free` and exact `openrouter/free` are `free_tier`; all other or missing IDs are `metered_paid`. Discovery, registry creation/refresh, readiness, saved key metadata, dispatch overrides and the proxy use this rule after tier overrides. Pool status follows the provider worker’s configured/default model; each request is checked against its actual model.
