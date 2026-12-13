@@ -1,5 +1,5 @@
 use crate::config::{ensure_proxy_token, load_config};
-use crate::harness::{ensure_mini_harness, infer_cost_tier, mini_harness_skills_dir};
+use crate::harness::{ensure_mini_harness, infer_cost_tier, model_cost_tier, mini_harness_skills_dir};
 use crate::keychain::{load_keychain_index, resolve_keychain_secret};
 use crate::types::{Agent, DiscoveredWorker, DiscoveryData, KeyCostTier, Provider};
 use std::collections::{BTreeMap, BTreeSet};
@@ -634,6 +634,14 @@ pub fn ensure_tool_path() {
     std::env::set_var("PATH", parts.join(":"));
 }
 
+/// The provider worker and its key pool share the same configured/default model.
+pub fn provider_default_model<'a>(d: &'a DiscoveryData, provider: &str) -> Option<&'a str> {
+    d.keychain_slots.iter()
+        .find(|m| m.provider == provider && m.model.is_some())
+        .and_then(|m| m.model.as_deref())
+        .or_else(|| known_provider(provider).and_then(|(_, _, m)| m))
+}
+
 pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
     let mut out = Vec::new();
     let cfg_tiers = load_config().map(|c| c.key_tiers).unwrap_or_default();
@@ -644,13 +652,7 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
         if keys.is_empty() {
             continue;
         }
-        let custom_model = d
-            .keychain_slots
-            .iter()
-            .find(|m| m.provider == *prov && m.model.is_some())
-            .and_then(|m| m.model.clone());
-        let default_model =
-            custom_model.or_else(|| known_provider(prov).and_then(|(_, _, m)| m.map(str::to_string)));
+        let default_model = provider_default_model(d, prov).map(str::to_string);
         let pi_agent = d.agents.iter().find(|a| a.id == "pi");
         let tier = cfg_tiers
             .get(prov)
@@ -662,15 +664,7 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
                     .map(|m| KeyCostTier::from_str(&m.cost_tier))
             })
             .unwrap_or_else(|| infer_cost_tier(prov, None));
-        let tier = if prov == "openrouter" {
-            if default_model.as_deref().is_some_and(|m| m.ends_with(":free")) {
-                KeyCostTier::FreeTier
-            } else {
-                KeyCostTier::MeteredPaid
-            }
-        } else {
-            tier
-        };
+        let tier = model_cost_tier(prov, default_model.as_deref(), tier);
         let caps = crate::capabilities::probe_model_capabilities(
             default_model.as_deref(),
             prov,
@@ -752,6 +746,7 @@ pub fn provider_models(provider: &str, default_model: &str) -> Vec<String> {
             "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
         ],
         "openrouter" => &[
+            "openrouter/free",
             "nvidia/nemotron-3-ultra-550b-a55b:free",
             "google/gemma-4-31b-it:free",
         ],
@@ -788,7 +783,7 @@ pub fn provider_supports_model(provider: &str, model: &str, discovery: &Discover
     }
     if prov == "openrouter" {
         // Free models only: a paid id on this key would bill the owner.
-        return m.ends_with(":free");
+        return model_cost_tier(prov, Some(m), KeyCostTier::MeteredPaid) == KeyCostTier::FreeTier;
     }
     if let Some((_, _, def_m)) = known_provider(prov) {
         if def_m.is_some_and(|dm| provider_models(prov, dm).iter().any(|id| id == m)) {
@@ -943,6 +938,16 @@ pub fn recommended_pi_install_cmd() -> Option<(&'static str, Vec<&'static str>)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openrouter_model_compatibility_includes_free_router() {
+        let disc = DiscoveryData { agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(),
+            library_dirs: vec![], ssh_hosts: vec![], git_projects: vec![], browsers: vec![],
+            stores: vec![], keychain_slots: vec![] };
+        assert!(provider_supports_model("openrouter", "openrouter/free", &disc));
+        assert!(provider_supports_model("openrouter", "vendor/model:free", &disc));
+        assert!(!provider_supports_model("openrouter", "vendor/model", &disc));
+    }
 
     #[test]
     fn provider_mapping_covers_named_and_generic_keys() {

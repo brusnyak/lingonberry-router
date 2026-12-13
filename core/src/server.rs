@@ -35,7 +35,7 @@ use crate::graph_builder::{
 };
 use crate::harness::{
     build_readiness_report, build_readiness_report_with_store, ensure_mini_harness, execute_verification_gate,
-    git_repo_root, infer_cost_tier, WorktreeHandle,
+    git_repo_root, infer_cost_tier, model_cost_tier, WorktreeHandle,
 };
 use crate::hermes::{
     apply_patch_proposal, build_hermes_summary, detect_stalls_and_loops,
@@ -1338,7 +1338,8 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
     // Explicit --worker MUST pass lookup AND policy checks (no silent fallback or policy bypass).
     let chosen = match opts.worker_id.as_deref() {
         Some(id) => match state.registry.find_worker(id) {
-            Some(w) => {
+            Some(mut w) => {
+                w.cost_tier = model_cost_tier(&w.provider, requested_model.as_deref().or(w.model.as_deref()), w.cost_tier);
                 if let Err(excl) = validate_explicit_worker_policy_with_mode(
                     &w,
                     &opts.prompt,
@@ -1448,6 +1449,10 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                     .registry
                     .list_workers()
                     .into_iter()
+                    .map(|mut w| {
+                        w.cost_tier = model_cost_tier(&w.provider, Some(m), w.cost_tier);
+                        w
+                    })
                     .find(|w| {
                         (paid_allowed || w.cost_tier != KeyCostTier::MeteredPaid)
                             && !state.registry.is_worker_down(&w.id)
@@ -1527,6 +1532,7 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         worker.model = Some(m.clone());
     }
 
+    worker.cost_tier = model_cost_tier(&worker.provider, worker.model.as_deref(), worker.cost_tier);
     if !paid_allowed && worker.cost_tier == KeyCostTier::MeteredPaid {
         return make_rejected_run(
             worker.id.clone(),
@@ -4083,6 +4089,40 @@ async fn post_key_rpm(
     }
 }
 
+fn key_add_metadata(
+    body: &KeyAddBody,
+    prov: &str,
+    slot: &str,
+    label: &str,
+    default_base: Option<String>,
+    discovered_models: &[String],
+) -> KeychainSlotMeta {
+    let tier = body
+        .cost_tier
+        .as_deref()
+        .map(KeyCostTier::from_str)
+        .unwrap_or_else(|| infer_cost_tier(prov, Some(slot)));
+    let chosen_model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| discovered_models.first().cloned())
+        .or_else(|| known_provider(prov).and_then(|(_, _, m)| m.map(str::to_string)));
+
+    let tier = model_cost_tier(prov, chosen_model.as_deref(), tier);
+    KeychainSlotMeta {
+        slot: slot.to_string(),
+        provider: prov.to_string(),
+        label: label.to_string(),
+        cost_tier: tier.as_str().to_string(),
+        rpm_limit: body.rpm_limit,
+        base_url: default_base,
+        model: chosen_model,
+    }
+}
+
 async fn post_key_add(
     State(state): State<AppState>,
     Json(body): Json<KeyAddBody>,
@@ -4130,29 +4170,8 @@ async fn post_key_add(
         }
     }
 
-    let tier = body
-        .cost_tier
-        .as_deref()
-        .map(KeyCostTier::from_str)
-        .unwrap_or_else(|| infer_cost_tier(&prov, Some(&slot)));
-    let chosen_model = body
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| discovered_models.first().cloned())
-        .or_else(|| known_provider(&prov).and_then(|(_, _, m)| m.map(str::to_string)));
-
-    let meta = KeychainSlotMeta {
-        slot: slot.clone(),
-        provider: prov.clone(),
-        label: label.to_string(),
-        cost_tier: tier.as_str().to_string(),
-        rpm_limit: body.rpm_limit,
-        base_url: default_base,
-        model: chosen_model,
-    };
+    let meta = key_add_metadata(&body, &prov, &slot, label, default_base, &discovered_models);
+    let tier = KeyCostTier::from_str(&meta.cost_tier);
 
     if let Err(e) = store_secret(&slot, body.api_key.trim(), meta) {
         return (
@@ -6512,16 +6531,7 @@ async fn post_v1_chat_completions(
         .get(&provider)
         .map(|s| KeyCostTier::from_str(s))
         .unwrap_or_else(|| infer_cost_tier(&provider, None));
-    // OpenRouter is decided per model: only ":free" ids skip the paid gate.
-    let tier = if provider == "openrouter" {
-        if stripped_model.as_deref().unwrap_or(&requested_model).ends_with(":free") {
-            KeyCostTier::FreeTier
-        } else {
-            KeyCostTier::MeteredPaid
-        }
-    } else {
-        tier
-    };
+    let tier = model_cost_tier(&provider, Some(stripped_model.as_deref().unwrap_or(&requested_model)), tier);
     if cfg.paid_keys_require_approval && !allow_paid_header && tier == KeyCostTier::MeteredPaid {
         return (
             StatusCode::PAYMENT_REQUIRED,
@@ -6883,6 +6893,80 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn openrouter_key_metadata_uses_selected_model() {
+        for (requested, discovered, expected) in [
+            (Some("openrouter/free"), vec![], "free_tier"),
+            (Some("vendor/model:free"), vec![], "free_tier"),
+            (Some("vendor/paid"), vec![], "metered_paid"),
+            (None, vec!["vendor/paid".into()], "metered_paid"),
+            (None, vec![], "free_tier"),
+        ] {
+            let body: KeyAddBody = serde_json::from_value(serde_json::json!({
+                "provider": "openrouter", "api_key": "fixture", "model": requested,
+                "cost_tier": "free_tier"
+            })).unwrap();
+            let meta = key_add_metadata(&body, "openrouter", "fixture", "test", None, &discovered);
+            assert_eq!(meta.cost_tier, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn openrouter_proxy_gates_the_requested_model() {
+        // No keys: free requests reach leasing (429), paid requests stop at approval (402).
+        for (model, provider_header, approved, expected) in [
+            ("vendor/model:free", true, false, StatusCode::TOO_MANY_REQUESTS),
+            ("openrouter/free", true, false, StatusCode::TOO_MANY_REQUESTS),
+            ("vendor/model", true, false, StatusCode::PAYMENT_REQUIRED),
+            ("", true, false, StatusCode::PAYMENT_REQUIRED),
+            ("vendor/model", true, true, StatusCode::TOO_MANY_REQUESTS),
+            ("openrouter/free", false, false, StatusCode::TOO_MANY_REQUESTS),
+            ("openrouter/vendor/model:free", false, false, StatusCode::TOO_MANY_REQUESTS),
+            ("openrouter/vendor/paid", false, false, StatusCode::PAYMENT_REQUIRED),
+        ] {
+            let st = test_state();
+            st.discovery.lock().unwrap().keys.insert("openrouter".into(), vec![]);
+            st.config.lock().unwrap().key_tiers.insert("openrouter".into(), "free_tier".into());
+            let mut headers = axum::http::HeaderMap::new();
+            if provider_header { headers.insert("x-lingonberry-provider", "openrouter".parse().unwrap()); }
+            if approved { headers.insert("x-lingonberry-allow-paid", "true".parse().unwrap()); }
+            let response = post_v1_chat_completions(State(st), headers,
+                Json(serde_json::json!({"model": model, "messages": []}))).await.into_response();
+            assert_eq!(response.status(), expected, "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn openrouter_dispatch_gates_model_overrides_before_policy() {
+        for (default, requested, blocked) in [
+            ("vendor/paid", "openrouter/free", false),
+            ("vendor/paid", "vendor/model:free", false),
+            ("vendor/model:free", "vendor/paid", true),
+        ] {
+            for explicit in [true, false] {
+                let mut disc = test_state().discovery.lock().unwrap().clone();
+                disc.keys.insert("openrouter".into(), vec!["UNSET_OPENROUTER_TEST".into()]);
+                disc.keychain_slots.push(KeychainSlotMeta {
+                    slot: "UNSET_OPENROUTER_TEST".into(), provider: "openrouter".into(), label: "test".into(),
+                    cost_tier: "metered_paid".into(), rpm_limit: None, base_url: None, model: Some(default.into()),
+                });
+                let st = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+                let run = dispatch_run_async(st, DispatchOptions {
+                    prompt: "Summarize this change".into(), worker_id: explicit.then(|| "pi:openrouter".into()),
+                    model_override: Some(requested.into()), allow_keys: true, read_only: true,
+                    simulate_fault: Some("none".into()), ..Default::default()
+                });
+                if blocked {
+                    assert_eq!(run.failure_class.as_deref(), Some(if explicit { "paid_approval_required" } else { "model_unsupported" }));
+                } else {
+                    assert_ne!(run.state, RunState::Blocked, "{:?}", run.error);
+                    assert_eq!(run.model.as_deref(), Some(requested));
+                    assert_eq!(run.cost_tier.as_deref(), Some("free_tier"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn synthetic_prompts_are_hidden_but_real_work_is_not() {

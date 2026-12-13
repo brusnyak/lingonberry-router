@@ -1,6 +1,6 @@
 use crate::config::Config;
-use crate::discovery::build_workers;
-use crate::harness::infer_cost_tier;
+use crate::discovery::{build_workers, provider_default_model};
+use crate::harness::{infer_cost_tier, model_cost_tier};
 use crate::types::{
     DiscoveredWorker, DiscoveryData, KeyCostTier, KeyRpmMetric, RpmCheckResult, WorkerStatus,
 };
@@ -102,6 +102,8 @@ fn build_key_state(
         })
         .unwrap_or_else(|| infer_cost_tier(provider, Some(name)));
 
+    let tier = model_cost_tier(provider, provider_default_model(discovery, provider), tier);
+
     let source = if name.starts_with("kc:") {
         "keychain".to_string()
     } else if let Some(rest) = name.strip_prefix("store:") {
@@ -140,6 +142,7 @@ impl Registry {
                     &w.agent,
                     w.cost_tier,
                 );
+                w.cost_tier = model_cost_tier(&w.provider, w.model.as_deref(), w.cost_tier);
                 w
             })
             .collect();
@@ -186,6 +189,7 @@ impl Registry {
                     &w.agent,
                     w.cost_tier,
                 );
+                w.cost_tier = model_cost_tier(&w.provider, w.model.as_deref(), w.cost_tier);
                 w
             })
             .collect();
@@ -774,6 +778,43 @@ mod tests {
             browsers: vec![],
             stores: vec![],
             keychain_slots: vec![],
+        }
+    }
+
+    #[test]
+    fn openrouter_key_pool_and_workers_use_model_tier_on_new_and_refresh() {
+        let mut disc = sample_discovery();
+        disc.keys.clear();
+        let names = vec!["OPENROUTER_API_KEY".to_string(), "store:.local/share/kilo/auth.json|openrouter.key".to_string()];
+        disc.keys.insert("openrouter".into(), names.clone());
+        let mut cfg = Config::default();
+        let defaults = Registry::new(&disc, &cfg);
+        assert!(defaults.key_status().iter().all(|k| k.cost_tier.as_deref() == Some("free_tier")));
+        cfg.key_tiers.insert("openrouter".into(), "free_tier".into());
+        cfg.capabilities_catalog.workers.push(serde_json::from_value(serde_json::json!({
+            "id": "pi:openrouter", "cost_tier": "free_tier"
+        })).unwrap());
+        let reg = Registry::new(&disc, &cfg);
+        assert!(reg.key_status().iter().all(|k| k.cost_tier.as_deref() == Some("free_tier")));
+        for (model, expected) in [
+            ("nvidia/nemotron-3.5-super-vl:free", KeyCostTier::FreeTier),
+            ("openrouter/free", KeyCostTier::FreeTier),
+            ("openai/gpt-4o", KeyCostTier::MeteredPaid),
+        ] {
+            let stale = if expected == KeyCostTier::FreeTier { "metered_paid" } else { "free_tier" };
+            cfg.key_tiers.insert("openrouter".into(), stale.into());
+            cfg.capabilities_catalog.workers[0].cost_tier = Some(stale.into());
+            disc.keychain_slots = vec![crate::types::KeychainSlotMeta {
+                slot: names[1].clone(), provider: "openrouter".into(), label: "test".into(),
+                cost_tier: "metered_paid".into(), rpm_limit: None, base_url: None,
+                model: Some(model.into()),
+            }];
+            for registry in [Registry::new(&disc, &cfg), { reg.refresh(&disc, &cfg); reg.clone() }] {
+                for key in registry.key_status() {
+                    assert_eq!(key.cost_tier.as_deref(), Some(expected.as_str()), "{model}: {}", key.name);
+                }
+                assert_eq!(registry.find_worker("pi:openrouter").unwrap().cost_tier, expected, "{model}");
+            }
         }
     }
 

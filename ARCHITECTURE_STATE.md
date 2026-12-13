@@ -100,6 +100,8 @@ Lingonberry is not "which model is fastest." It is **constraint-first routing**:
 
 ### Capability-based routing (implemented: `~/.lingonberry/capabilities.json`)
 
+OpenRouter cost is resolved through `harness::model_cost_tier`: IDs ending in `:free` and exact `openrouter/free` are `free_tier`; all other or missing IDs are `metered_paid`. Discovery, registry creation/refresh, readiness, saved key metadata, dispatch overrides and the proxy use this rule after tier overrides. Pool status follows the provider worker’s configured/default model; each request is checked against its actual model.
+
 Routing is now constraint-first: classify the task via `cook_prompt()`, filter workers by required capabilities + cost-tier ceiling + approval, score the remainder (capability fit dominates; cost tier next; preference is a tie-break), dispatch, gate, record a receipt.
 
 - Worker capabilities come from `~/.lingonberry/capabilities.json` (merged with probe-based inference), keyed by worker id → agent → provider.

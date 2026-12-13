@@ -75,6 +75,19 @@ pub fn infer_cost_tier(provider: &str, _slot: Option<&str>) -> KeyCostTier {
     }
 }
 
+/// OpenRouter billing follows the actual model, never a provider/key/catalog override.
+/// Missing model IDs fail closed. Other providers preserve their resolved tier.
+pub fn model_cost_tier(provider: &str, model: Option<&str>, fallback: KeyCostTier) -> KeyCostTier {
+    if provider == "openrouter" {
+        match model {
+            Some(m) if m.ends_with(":free") || m == "openrouter/free" => KeyCostTier::FreeTier,
+            _ => KeyCostTier::MeteredPaid,
+        }
+    } else {
+        fallback
+    }
+}
+
 pub fn detect_mcp_configured_agents() -> Vec<String> {
     let mut configured = Vec::new();
     let Some(home) = dirs::home_dir() else {
@@ -149,6 +162,7 @@ fn build_readiness_report_inner(
                         .map(|m| KeyCostTier::from_str(&m.cost_tier))
                 })
                 .unwrap_or_else(|| infer_cost_tier(prov, Some(slot)));
+            let tier = model_cost_tier(prov, crate::discovery::provider_default_model(disc, prov), tier);
             match tier {
                 KeyCostTier::Local | KeyCostTier::FreeTier => free_keys_count += 1,
                 KeyCostTier::MeteredPaid => paid_keys_count += 1,
@@ -1136,6 +1150,33 @@ mod tests {
             assert_eq!(out.status, "not_run", "spec={spec:?}");
             assert_eq!(out.passed, None, "spec={spec:?}");
             assert_eq!(out.detail, "no verification gate requested", "spec={spec:?}");
+        }
+    }
+
+    #[test]
+    fn openrouter_model_tiers_fail_closed_and_preserve_other_providers() {
+        for model in [Some("vendor/model:free"), Some("openrouter/free")] {
+            assert_eq!(model_cost_tier("openrouter", model, KeyCostTier::MeteredPaid), KeyCostTier::FreeTier);
+        }
+        for model in [None, Some(""), Some("openrouter/auto"), Some("vendor/free"), Some("vendor/model:free-extra")] {
+            assert_eq!(model_cost_tier("openrouter", model, KeyCostTier::FreeTier), KeyCostTier::MeteredPaid);
+        }
+        assert_eq!(model_cost_tier("openai", Some("vendor/model:free"), KeyCostTier::MeteredPaid), KeyCostTier::MeteredPaid);
+        assert_eq!(model_cost_tier("nim", None, KeyCostTier::FreeTier), KeyCostTier::FreeTier);
+    }
+
+    #[test]
+    fn openrouter_readiness_counts_model_tiers() {
+        let mut disc = DiscoveryData { agents: vec![], keys: std::collections::BTreeMap::new(),
+            providers: std::collections::BTreeMap::new(), library_dirs: vec![], ssh_hosts: vec![],
+            git_projects: vec![], browsers: vec![], stores: vec![], keychain_slots: vec![] };
+        disc.keys.insert("openrouter".into(), vec!["fixture".into()]);
+        for (model, free, paid) in [("openrouter/free", 1, 0), ("vendor/model:free", 1, 0), ("vendor/paid", 0, 1)] {
+            disc.keychain_slots = vec![crate::types::KeychainSlotMeta {
+                slot: "fixture".into(), provider: "openrouter".into(), label: "test".into(),
+                cost_tier: "free_tier".into(), rpm_limit: None, base_url: None, model: Some(model.into()) }];
+            let report = build_readiness_report_inner(&disc, &std::collections::BTreeMap::new(), 0, 0, 0);
+            assert_eq!((report.free_keys_count, report.paid_keys_count), (free, paid));
         }
     }
 

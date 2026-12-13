@@ -67,6 +67,28 @@ Built, tested with `cargo test`, and installed on the owner's Mac:
   (partial, model-timeout-limited); omp/codex 0.00 due to provider credential resolution in throwaway
   HOME (env limitation, not router).
 
+## OpenRouter model-tier fix (13 Dec 2026)
+
+Problem/user/evidence: router callers selecting free OpenRouter models can be blocked because
+key-pool tiers come from provider metadata while discovery and the proxy duplicate suffix checks.
+Scope: one shared model-tier classifier across discovery, registry, readiness, key metadata and
+proxy/dispatch policy. `:free` suffix and exact `openrouter/free` are free; paid or unknown models
+require approval regardless of tier overrides. Other providers retain their existing policy.
+Acceptance: regression tests cover pool creation/refresh, worker discovery, model compatibility,
+proxy approval (header, listed model and route prefix) and explicit/automatic dispatch overrides.
+Verification: `cargo test --locked --manifest-path core/Cargo.toml openrouter_ -- --test-threads=1`
+passed all 7 regressions; `cargo build --locked --manifest-path core/Cargo.toml` passed.
+`gitleaks detect --source . --redact --no-banner` and `gitleaks dir --redact --no-banner core/src`
+found no leaks. The full `cargo test --locked --manifest-path core/Cargo.toml` run recorded
+180 passed, 2 failed, 1 ignored: `mcp_fanout_and_run_honor_explicit_worker_and_model_or_reject`
+and `read_only_profile_blocks_writes_in_the_worktree` fail under nested sandbox-exec restrictions.
+An unsandboxed suite approval request was rejected; no alternative retry was attempted.
+Open: rerun the full suite with sandbox-exec permitted; this worktree has not been installed.
+Ticket creation is blocked by vault filesystem permissions (approval request rejected).
+Required command (outside this workspace’s write permissions):
+`~/.claude/scripts/ticket open --title 'Fix OpenRouter per-model free tier classification' --agent codex --model GPT-6 --area lingonberry`
+Close-out remains partial until the owning ticket can be created/logged.
+
 ## Next (in order)
 1. Slice A proof phase: five real gated tasks through `lb_run`/`lb_fanout` (observation→dream→validate→index→capacity→value-first surfaces done; proof pending). t03/t09 acceptance now passes; end-to-end `do` gated behind NIM/model network creds.
 2. False alarms <= 3/16: owner to rule on labels. Unseen gap 12-13/18 vs 15/18 still open.

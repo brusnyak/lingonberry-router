@@ -43,6 +43,8 @@ pi:openrouter  → openrouter/auto (metered_paid, requires --approve)
 claude, codex, opencode, kilo, omp  → Local CLIs (own auth)
 ```
 
+OpenRouter tiers use one shared `harness::model_cost_tier` classifier: exact `openrouter/free` or a `:free` suffix means `free_tier`; other/missing IDs mean `metered_paid`. Key-pool status uses the worker’s configured/default model; dispatch and proxy checks use the requested model. This rule takes precedence over key/provider/catalog tier declarations.
+
 Setting `smart_select` to true in the router config lets NVIDIA NIM models choose skills in `brief` (task text and asset descriptions leave the machine). Any failure falls back to word search.
 
 ## Lean MCP Surface (5 Tools)

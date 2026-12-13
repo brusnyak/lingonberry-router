@@ -16,6 +16,7 @@ prompt → classify task → required capabilities → hard-filter workers
 - **Hard filter**: any worker lacking a required capability is excluded outright, never scored (e.g. a vision-required task never routes to a non-vision worker).
 - **Cost ceiling**: `cost_ceiling.max_tier` in `~/.lingonberry/capabilities.json` excludes metered/paid workers unless `--approve` is passed.
 - **Score**: capability fit (dominant), cost tier (cheaper preferred), preference tie-break, provider headroom.
+- OpenRouter: `--model openrouter/free` or a model ending in `:free` uses `free_tier`. Other IDs require paid approval. The requested model is classified before worker approval checks; key and catalog tier overrides cannot mark a paid OpenRouter model free.
 - Routing is declarative via `~/.lingonberry/capabilities.json` (worker capabilities + cost tiers + per-task required/preferred policy), merged with probe-based inference.
 
 You invoke through `lingonberry-core` (the static Rust binary), never by calling a worker's internal subagent directly. Lingonberry enforces key isolation, gates, receipts, and escalation.
