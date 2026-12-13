@@ -111,9 +111,22 @@ if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconuti
 fi
 
 if command -v codesign >/dev/null 2>&1; then
-  SIGN_ID="${CODESIGN_IDENTITY:--}"
+  BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_DIR/Contents/Info.plist")"
+  SIGN_ID="${LINGONBERRY_SIGN_IDENTITY:-${CODESIGN_IDENTITY:-}}"
+  if [[ -z "$SIGN_ID" ]]; then
+    IDS="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    SIGN_ID="$(printf '%s\n' "$IDS" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1)"
+    [[ -n "$SIGN_ID" ]] || SIGN_ID="$(printf '%s\n' "$IDS" | sed -n 's/.*"\(Lingonberry Local Signing\)".*/\1/p' | head -1)"
+  fi
   step "Signing"
-  quiet codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+  if [[ -n "$SIGN_ID" ]]; then
+    echo "Signing with stable identity: $SIGN_ID (bundle id $BUNDLE_ID)"
+    quiet codesign --force --deep --identifier "$BUNDLE_ID" --sign "$SIGN_ID" "$APP_DIR"
+  else
+    echo "WARNING: no stable signing identity found; falling back to ad-hoc." >&2
+    echo "WARNING: macOS privacy (TCC) grants will RESET on every reinstall. See docs/macos-signing.md." >&2
+    quiet codesign --force --deep --identifier "$BUNDLE_ID" --sign - "$APP_DIR"
+  fi
   codesign --verify --deep --strict "$APP_DIR"
 fi
 
