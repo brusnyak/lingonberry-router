@@ -24,3 +24,5 @@ __pycache__/
 .pytest_cache/
 evals/.promptfoo/
 evals/results/
+
+core/target-fix/
