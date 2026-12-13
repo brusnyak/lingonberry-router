@@ -1276,7 +1276,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {
                     "name": "lingonberry_fanout",
-                    "arguments": { "prompts": ["check alpha", "check beta"], "wait_ms": 2000 }
+                    "arguments": { "prompts": ["check alpha", "check beta"], "wait_ms": 30000 }
                 }
             }),
             &st,

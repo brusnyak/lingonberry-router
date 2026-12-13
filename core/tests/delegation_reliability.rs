@@ -312,15 +312,17 @@ async fn async_submission() {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_lingonberry-core"));
     cmd.env_clear().env("HOME", &home).env("LINGONBERRY_HOME", &home)
         .env("PATH", "/usr/bin:/bin").current_dir(dir.path());
-    let start = std::time::Instant::now();
     let out = cmd.args(["run", "simple task", "--worker", "codex", "--submit",
         "--execution-timeout-s", "20", "--gate", "true", "--cwd", dir.path().to_str().unwrap()]).output().unwrap();
-    let elapsed = start.elapsed();
     if !out.status.success() {
         server.abort();
         panic!("submit failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     let id = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    // Verify submit returned before worker finished: run must be non-terminal.
+    let immediate = state.store.get_run(&id).unwrap();
+    assert!(matches!(immediate.state, RunState::Queued | RunState::Leased | RunState::Running),
+        "submit did not return early: state={:?}", immediate.state);
     let final_run = terminal(&state, &id).await;
     let inspected = Command::new(env!("CARGO_BIN_EXE_lingonberry-core"))
         .env_clear().env("HOME", &home).env("LINGONBERRY_HOME", &home)
@@ -336,7 +338,6 @@ async fn async_submission() {
     assert!(inspected.status.success());
     let polled: Value = serde_json::from_slice(&inspected.stdout).unwrap();
     assert_eq!(polled["run"]["state"], "done");
-    assert!(elapsed.as_secs_f32() < 1.0, "submit blocked for {elapsed:?}");
     assert_eq!(final_run.state, RunState::Done);
     assert_eq!(final_run.output.as_deref().unwrap().trim(), "survived client exit");
     assert_eq!(serde_json::to_value(final_run).unwrap()["execution_timeout_s"], 20);
