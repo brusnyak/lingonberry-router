@@ -2169,6 +2169,75 @@ fn is_small_talk(task: &str) -> bool {
         .all(|w| WORDS.contains(&w.to_lowercase().as_str()))
 }
 
+/// Automated harness text that is never a request: task/system notifications and reminders.
+pub fn is_system_notification(task: &str) -> bool {
+    let t = task.trim_start();
+    ["[SYSTEM NOTIFICATION", "<task-notification", "<system-reminder", "<system-notification"]
+        .iter()
+        .any(|p| t.len() >= p.len() && t[..p.len()].eq_ignore_ascii_case(p))
+}
+
+/// Nothing to suggest: chit-chat and automated notices get an empty brief without any scan.
+pub fn is_quiet_prompt(task: &str) -> bool {
+    task.trim().is_empty() || is_system_notification(task) || is_small_talk(task)
+}
+
+/// Lowest lexical score the UserPromptSubmit hook will speak up for. Real matches on the owner's
+/// catalog score 11-21; generic prompts that merely share a word land below 10.
+pub const HOOK_MIN_SCORE: f64 = 10.0;
+
+/// Trust order of where a skill file lives: 0 canonical roots, 1 other, 2 copies and vendor
+/// mirrors, 3 disabled (`*.off`). Lower wins when the same skill name appears more than once.
+pub fn skill_source_rank(path: &str, home: &Path) -> u8 {
+    let p = std::path::Path::new(path);
+    if p.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".off")) {
+        return 3;
+    }
+    let copy_markers = ["/.config/opencode/", "/vendor/", "/.agent-skills/", "/pi/core/", "/node_modules/"];
+    if copy_markers.iter().any(|m| path.contains(m)) {
+        return 2;
+    }
+    let canonical = [home.join(".agents/skills"), home.join(".claude/skills"), home.join(".claude/plugins")];
+    if canonical.iter().any(|root| p.starts_with(root)) {
+        return 0;
+    }
+    1
+}
+
+/// Keep one entry per skill name, preferring the canonical root over a copy, and drop disabled
+/// ones. Order of first appearance (the relevance order) is preserved.
+pub fn dedupe_prefer_canonical(
+    matched: Vec<(SkillIndexEntry, String)>,
+    home: &Path,
+) -> Vec<(SkillIndexEntry, String)> {
+    let mut out: Vec<(SkillIndexEntry, String)> = Vec::new();
+    for item in matched {
+        let rank = skill_source_rank(&item.0.skill_path, home);
+        if rank >= 3 {
+            continue;
+        }
+        let key = item.0.name.to_lowercase();
+        match out.iter().position(|(e, _)| e.name.to_lowercase() == key) {
+            Some(i) => {
+                if rank < skill_source_rank(&out[i].0.skill_path, home) {
+                    out[i] = item;
+                }
+            }
+            None => out.push(item),
+        }
+    }
+    out
+}
+
+/// The hook speaks only when the best hit is clearly relevant; weaker hits and failure hints go.
+pub fn quiet_hook_filter(resp: &mut BriefResponse) {
+    resp.hits.retain(|h| h.score >= HOOK_MIN_SCORE);
+    if resp.hits.is_empty() {
+        resp.abstained = true;
+        resp.past_failures.clear();
+    }
+}
+
 pub async fn build_brief_response(
     task: &str,
     force_rerank: bool,
@@ -2197,11 +2266,21 @@ pub async fn build_brief_response_with_options(
     trusted_cwd: Option<&Path>,
     record_telemetry: bool,
 ) -> BriefResponse {
+    if is_quiet_prompt(task) {
+        return BriefResponse {
+            task: take_chars(task.trim(), 180),
+            hits: Vec::new(),
+            abstained: true,
+            reranked: false,
+            fallback: None,
+            past_failures: Vec::new(),
+        };
+    }
     let disc = crate::discovery::scan_discovery();
     crate::library::refresh_skill_catalog_if_stale(cfg, &disc, trusted_cwd, store).await;
 
     let mut reranked = false;
-    let small_talk = is_small_talk(task);
+    let small_talk = false;
     let smart_on = cfg.smart_select && !small_talk;
     let smart = match smart_on.then(crate::smart::Nim::from_env).flatten() {
         Some(nim) => Some(crate::smart::select(&nim, task, store).await),
@@ -2229,8 +2308,8 @@ pub async fn build_brief_response_with_options(
         }
     };
     // A skill and its slash command share a name: keep the first so three hits are three choices.
-    let mut seen = std::collections::HashSet::new();
-    matched.retain(|(entry, _)| seen.insert(entry.name.to_lowercase()));
+    let home = dirs::home_dir().unwrap_or_default();
+    matched = dedupe_prefer_canonical(matched, &home);
     matched.truncate(3);
 
     let hits: Vec<BriefHit> = matched
@@ -2258,10 +2337,24 @@ pub async fn build_brief_response_with_options(
         }
     }
 
+    // A failure hint is only useful when it happened on the same kind of task.
+    let task_class = if hits.is_empty() {
+        String::new()
+    } else {
+        let empty = DiscoveryData {
+            agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(), library_dirs: vec![],
+            ssh_hosts: vec![], git_projects: vec![], browsers: vec![], stores: vec![], keychain_slots: vec![],
+        };
+        cook_prompt(task, &empty, "plan", false).task_class
+    };
     let past_failures: Vec<BriefFailureHint> = store
-        .search_runs_fts(task, 5)
+        .search_runs_fts(task, 8)
         .into_iter()
         .filter(|(_, _, _, error_sig, _)| !error_sig.trim().is_empty())
+        .filter(|(run_id, _, _, _, _)| {
+            !task_class.is_empty()
+                && store.get_run(run_id).and_then(|r| r.task_class).as_deref() == Some(task_class.as_str())
+        })
         .take(2)
         .map(|(run_id, _, worker, error_sig, _)| BriefFailureHint {
             run_id,
@@ -3691,5 +3784,99 @@ mod cost_tier_override_tests {
         let catalog = crate::types::CapabilitiesCatalog::default();
         let tier = catalog_worker_cost_tier(&catalog, "pi:openrouter", "pi", KeyCostTier::FreeTier);
         assert_eq!(tier, KeyCostTier::FreeTier, "no catalog entry means keep inferred");
+    }
+}
+
+#[cfg(test)]
+mod brief_hook_tests {
+    use super::*;
+
+    fn entry(name: &str, path: &str, desc: &str, tags: &[&str]) -> SkillIndexEntry {
+        SkillIndexEntry {
+            id: format!("{name}:{path}"), kind: "skill".into(), name: name.into(), aliases: vec![],
+            description: desc.into(), tags: tags.iter().map(|t| t.to_string()).collect(),
+            negative_triggers: vec![], use_case: None, vault_path: "v".into(), skill_path: path.into(),
+            est_tokens: 100, sha256: "x".into(), source_kind: "global".into(), invocation: None, gate: None, score: 1.0,
+        }
+    }
+
+    #[test]
+    fn notifications_and_small_talk_are_quiet() {
+        for t in ["[SYSTEM NOTIFICATION - NOT USER INPUT] task finished", "<task-notification><task-id>x</task-id>",
+                  "  <system-reminder>use tools</system-reminder>", "hi", "Thanks!", "ok, continue", ""] {
+            assert!(is_quiet_prompt(t), "{t:?}");
+        }
+        assert!(!is_quiet_prompt("debug a failing pytest in the fastapi service"));
+    }
+
+    #[tokio::test]
+    async fn notification_and_hi_produce_empty_hook_output() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let cfg = Config::default();
+        for t in ["[SYSTEM NOTIFICATION - NOT USER INPUT] background task done", "<task-notification>done</task-notification>", "hi"] {
+            let mut resp = build_brief_response_with_options(t, false, &cfg, &store, None, false).await;
+            quiet_hook_filter(&mut resp);
+            assert!(format_brief_hook_text(&resp).is_none(), "{t:?}");
+            assert!(resp.past_failures.is_empty());
+        }
+    }
+
+    #[test]
+    fn canonical_root_beats_copies_and_names_are_unique() {
+        let home = Path::new("/Users/u");
+        let matched = vec![
+            (entry("python-testing", "/Users/u/.config/opencode/skills/python-testing/SKILL.md", "d", &[]), "a".into()),
+            (entry("python-testing", "/Users/u/.agents/skills/python-testing/SKILL.md", "d", &[]), "a".into()),
+            (entry("fastapi-patterns", "/Users/u/.claude/plugins/cache/ecc/2.2.3/pi/core/skills/fastapi-patterns/SKILL.md", "d", &[]), "b".into()),
+            (entry("fastapi-patterns", "/Users/u/.claude/plugins/cache/ecc/2.2.3/skills/fastapi-patterns/SKILL.md", "d", &[]), "b".into()),
+            (entry("Brand", "/Users/u/.claude/skills.off/Brand/SKILL.md", "d", &[]), "c".into()),
+        ];
+        let out = dedupe_prefer_canonical(matched, home);
+        let paths: Vec<&str> = out.iter().map(|(e, _)| e.skill_path.as_str()).collect();
+        assert_eq!(paths, vec![
+            "/Users/u/.agents/skills/python-testing/SKILL.md",
+            "/Users/u/.claude/plugins/cache/ecc/2.2.3/skills/fastapi-patterns/SKILL.md",
+        ]);
+    }
+
+    #[test]
+    fn weak_scores_stay_silent_and_drop_failure_hints() {
+        let mut resp = BriefResponse {
+            task: "update the readme".into(),
+            hits: vec![BriefHit { id: "b".into(), kind: "skill".into(), name: "Brand".into(), one_line: "x".into(),
+                path: "p".into(), why: "update".into(), score: 9.56, invocation: None, gate: None }],
+            abstained: false, reranked: false, fallback: None,
+            past_failures: vec![BriefFailureHint { run_id: "r".into(), worker: "w".into(), error: "e".into() }],
+        };
+        quiet_hook_filter(&mut resp);
+        assert!(resp.abstained && resp.past_failures.is_empty());
+        assert!(format_brief_hook_text(&resp).is_none());
+    }
+
+    #[test]
+    fn debug_pytest_prompt_surfaces_a_debugging_or_testing_skill() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut catalog = vec![
+            entry("systematic-debugging", "/Users/u/.claude/skills/systematic-debugging/SKILL.md",
+                "Use when encountering any bug, test failure, or unexpected behavior, before proposing fixes", &["debugging", "test", "failure"]),
+            entry("python-testing", "/Users/u/.agents/skills/python-testing/SKILL.md",
+                "Python testing strategies using pytest, fixtures, mocking and coverage", &["python", "pytest", "testing"]),
+        ];
+        for i in 0..600 {
+            catalog.push(entry(&format!("filler-{i}"), &format!("/Users/u/.claude/skills/filler-{i}/SKILL.md"),
+                &format!("Unrelated topic number {i} about kitchens, gardens and travel"), &["misc"]));
+        }
+        store.replace_skills_catalog(&catalog).unwrap();
+        let matched = dedupe_prefer_canonical(
+            store.search_skills_brief("debug a failing pytest in the fastapi service", 6), Path::new("/Users/u"));
+        let mut resp = BriefResponse {
+            task: "t".into(), abstained: matched.is_empty(), reranked: false, fallback: None, past_failures: vec![],
+            hits: matched.into_iter().take(3).map(|(e, why)| BriefHit {
+                id: e.id, kind: e.kind, name: e.name, one_line: e.description, path: e.skill_path, why,
+                score: e.score, invocation: None, gate: None }).collect(),
+        };
+        quiet_hook_filter(&mut resp);
+        let text = format_brief_hook_text(&resp).expect("a real match must be suggested");
+        assert!(text.contains("systematic-debugging") || text.contains("python-testing"), "{text}");
     }
 }

@@ -1317,9 +1317,13 @@ async fn main() -> Result<()> {
             if hook {
                 cfg.smart_select = false;
             }
+            if hook && lingonberry_core::agents::is_quiet_prompt(&resolved_task) {
+                return Ok(());
+            }
             let store = SqliteStore::open_default().or_else(|_| SqliteStore::open_in_memory())?;
-            let resp = build_brief_response(&resolved_task, rerank, &cfg, &store).await;
+            let mut resp = build_brief_response(&resolved_task, rerank, &cfg, &store).await;
             if hook {
+                lingonberry_core::agents::quiet_hook_filter(&mut resp);
                 if let Some(txt) = format_brief_hook_text(&resp) {
                     println!("{txt}");
                 }
