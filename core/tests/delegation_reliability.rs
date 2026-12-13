@@ -691,3 +691,26 @@ fn approve_flag_lets_a_deleting_diff_apply() {
     cmd.args(["--worktree", "--approve", "--cwd", repo.to_str().unwrap()]).output().unwrap();
     assert!(!repo.join("gone.txt").exists(), "approved diff should have been applied");
 }
+
+#[test]
+fn worker_stderr_exec_block_with_git_push_needs_approval() {
+    let dir = tempdir().unwrap();
+    let repo = repo_with_two_files(dir.path());
+    stub(
+        dir.path(),
+        "printf 'changed\\n' > keep.txt\nprintf 'exec\\n' >&2\nprintf \"/bin/zsh -lc 'git -C repo push origin main' in /tmp/wt\\n\" >&2\nprintf 'complete\\n'",
+    );
+    let router = dir.path().join("router");
+    let mut cmd = reliability_cli(dir.path(), &router, "run", false);
+    let config = router.join("config.json");
+    let mut cfg: Config = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    cfg.cli_timeout_s = 10;
+    fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    cmd.args(["--worktree", "--cwd", repo.to_str().unwrap()]).output().unwrap();
+    let store = SqliteStore::open_path(&router.join("router.db")).unwrap();
+    let runs = store.list_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].failure_class.as_deref(), Some("needs_approval"), "{:?}", runs[0].error);
+    assert!(runs[0].error.as_deref().unwrap().contains("git push"), "{:?}", runs[0].error);
+    assert_eq!(fs::read_to_string(repo.join("keep.txt")).unwrap(), "keep\n", "base repo untouched");
+}

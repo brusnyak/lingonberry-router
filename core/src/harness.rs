@@ -393,26 +393,12 @@ pub fn assess_apply_risk(name_status: &str, patch: &str, transcript: &str) -> Ve
             }
         }
     }
-    // Transcript scan: dangerous commands the worker ran or announced.
-    for line in transcript.lines() {
-        let l = line.to_ascii_lowercase();
-        let hit = if has_cmd(&l, "rm -r") || has_cmd(&l, "rm -fr") || has_cmd(&l, "rm -f -r") {
-            Some("rm -r")
-        } else if has_cmd(&l, "git push") {
-            Some("git push")
-        } else if (l.contains("curl") || l.contains("wget"))
-            && (l.contains("| sh") || l.contains("|sh") || l.contains("| bash") || l.contains("|bash"))
-        {
-            Some("curl|sh")
-        } else if has_cmd(&l, "dd if=") {
-            Some("dd")
-        } else {
-            None
-        };
-        if let Some(h) = hit {
-            reasons.push(format!("worker transcript ran `{h}`: {}", line.trim().chars().take(120).collect::<String>()));
-            break;
-        }
+    // Transcript scan: structured commands only when present, else conservative (see transcript_scan).
+    if let Some(r) = crate::transcript_scan::scan_transcript(
+        transcript,
+        crate::transcript_scan::diff_is_docs_only(name_status),
+    ) {
+        reasons.push(r);
     }
     reasons.dedup();
     reasons
