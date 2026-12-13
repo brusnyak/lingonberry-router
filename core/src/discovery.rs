@@ -185,6 +185,31 @@ fn resolve_fnox_value_scoped(name: &str, scope: Option<&crate::types::EnvScope>)
     Some(value)
 }
 
+/// macOS TCC-protected locations (relative to home). Touching them from an app-attributed
+/// process triggers privacy prompts, so default discovery must never read them.
+pub const TCC_PROTECTED_DIRS: &[&str] = &[
+    "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures",
+    "Library/Mail", "Library/Messages", "Library/Safari", "Library/Mobile Documents",
+    "Library/Containers", "Library/Group Containers", "Library/Application Support/AddressBook",
+    "Library/Calendars", "Library/Photos",
+];
+
+/// Roots scanned for git projects. Defaults are unprotected; extra roots (including
+/// protected ones) only come from the explicit opt-in file `~/.lingonberry/project-roots.json`
+/// (a JSON array of paths relative to home).
+pub fn project_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = ["Developer", "Projects", "code", "src"]
+        .iter()
+        .map(|d| home.join(d))
+        .collect();
+    if let Ok(text) = fs::read_to_string(home.join(".lingonberry").join("project-roots.json")) {
+        if let Ok(extra) = serde_json::from_str::<Vec<String>>(&text) {
+            roots.extend(extra.iter().map(|p| home.join(p)));
+        }
+    }
+    roots
+}
+
 pub fn env_files(home: &Path) -> Vec<PathBuf> {
     vec![
         home.join(".env"),
@@ -578,12 +603,7 @@ pub fn scan_discovery_with_scope(scope: Option<&crate::types::EnvScope>) -> Disc
     }
 
     let mut git_projects = Vec::new();
-    for root in [
-        home.join("Developer"),
-        home.join("Projects"),
-        home.join("code"),
-        home.join("src"),
-    ] {
+    for root in project_roots(&home) {
         if let Ok(entries) = fs::read_dir(root) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -1066,5 +1086,23 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+}
+
+#[cfg(test)]
+mod tcc_tests {
+    use super::*;
+
+    #[test]
+    fn default_roots_exclude_tcc_protected_dirs() {
+        let home = PathBuf::from("/Users/x");
+        let mut all = project_roots(&home);
+        all.extend(env_files(&home));
+        all.extend(crate::stores::store_paths(&home));
+        for r in &all {
+            for p in TCC_PROTECTED_DIRS {
+                assert!(!r.starts_with(home.join(p)), "{} is TCC-protected", r.display());
+            }
+        }
     }
 }
