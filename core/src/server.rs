@@ -1378,7 +1378,6 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
                 let mut req_caps: BTreeSet<String> = catalog_req.into_iter().collect();
                 req_caps.extend(keyword_req);
                 let mut worker_caps: BTreeSet<String> = if w.capabilities.is_empty() {
-                    // Probe the model that will actually run: an explicit --model beats the worker default.
                     probe_model_capabilities(
                         requested_model.as_deref().or(w.model.as_deref()),
                         &w.provider,
