@@ -21,6 +21,10 @@ prompt → classify task → required capabilities → hard-filter workers
 
 You invoke through `lingonberry-core` (the static Rust binary), never by calling a worker's internal subagent directly. Lingonberry enforces key isolation, gates, receipts, and escalation.
 
+Failure receipts preserve provider HTTP errors ahead of sandbox write warnings. A short
+worker refusal with a confirmed empty diff and no passing gate is `failed` with
+`failure_class=worker_refused`; other ungated output remains `unverified`.
+
 ---
 
 ## 2. Prerequisites (one-time)

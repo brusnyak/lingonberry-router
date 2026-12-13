@@ -20,6 +20,14 @@ One local reasoning router for coding agents and free/local model pools on macOS
 
 ## 2. What's Done vs. What Remains
 
+- Provider HTTP failures take precedence over incidental sandbox write errors, including
+  `status 429`, `error code: 429`, `502 Bad Gateway`, and rate-limit messages. Generic HTTP 400
+  is `provider_400`; tool/schema HTTP 400 retains `upstream_400_tool_schema`.
+- Short worker refusals (trimmed output under 1500 characters, refusal near either end)
+  finish as `failed` / `worker_refused` when no gate passed and Git confirms no changes,
+  including untracked files and commits relative to the worktree's base HEAD. Unknown diff
+  inspection preserves the gate-derived state.
+
 ### Completed this session
 - **FTS dedup fix** (`core/src/storage.rs::replace_skills_catalog`): `skills_fts` now dedupes by `id` before inserting. Keeps highest-priority `source_kind` (`cold_vault` > `global` > `mini_harness`).
 - **Feature 1 — Eval gate pass**: All four gates pass — Precision@1 0.86 (≥0.70), Nothing accuracy 0.78 (≥0.70), duplicates 0/31, max response 1293 bytes (≤1500).

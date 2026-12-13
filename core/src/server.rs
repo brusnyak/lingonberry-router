@@ -3036,19 +3036,27 @@ fn strip_cli_warnings(text: &str) -> String {
         .join("\n")
 }
 
-/// HTTP status quoted by the proxy as `Provider HTTP 429: ...` or `HTTP 502`.
+/// HTTP status quoted by the proxy or provider SDK.
 fn quoted_http_status(lower: &str) -> Option<u16> {
-    let i = lower.find("http ")?;
-    let digits: String = lower[i + 5..].chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok().filter(|n| (100..600).contains(n))
+    ["http ", "status ", "error code: "].iter().find_map(|prefix| {
+        lower.match_indices(prefix).find_map(|(i, _)| {
+            let digits: String = lower[i + prefix.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok().filter(|n| (100..600).contains(n))
+        })
+    })
 }
 
 fn classify_http_text(lower: &str) -> Option<&'static str> {
-    let status = quoted_http_status(lower)?;
+    let status = quoted_http_status(lower).or_else(|| {
+        if lower.contains("bad gateway") { Some(502) }
+        else if lower.contains("rate limit") { Some(429) }
+        else { None }
+    })?;
     Some(match status {
         400 if lower.contains("thought_signature") || lower.contains("function call") || lower.contains("tool") => {
             "upstream_400_tool_schema"
         }
+        400 => "provider_400",
         401 | 403 => "auth_401",
         404 => "provider_404",
         429 if lower.contains("no free key") || lower.contains("cooldown") || lower.contains("cooling") => "key_cooling",
@@ -3060,7 +3068,7 @@ fn classify_http_text(lower: &str) -> Option<&'static str> {
 
 fn classify_cli_failure(agent: &str, code: Option<i32>, stderr: &str, stdout: &str) -> String {
     let lower = format!("{}\n{}", strip_cli_warnings(stderr), strip_cli_warnings(stdout)).to_ascii_lowercase();
-    if let Some(class) = classify_http_text(&lower) {
+    if let Some(class) = classify_http_text(&format!("{stderr}\n{stdout}").to_ascii_lowercase()) {
         class.to_string()
     } else if lower.contains("mapping values are not allowed") {
         "yaml_frontmatter_parse".to_string()
@@ -3156,6 +3164,48 @@ fn state_after_gate(requested: Option<&str>, status: &str) -> RunState {
     }
 }
 
+fn worker_completion_after_gate(
+    requested: Option<&str>, status: &str, output: &str, no_diff: bool,
+) -> (RunState, Option<&'static str>) {
+    if status != "passed" && no_diff && worker_output_refuses(output) {
+        return (RunState::Failed, Some("worker_refused"));
+    }
+    let state = state_after_gate(requested, status);
+    let failure = (state == RunState::Failed).then_some("gate_failed");
+    (state, failure)
+}
+
+fn worker_output_refuses(output: &str) -> bool {
+    let output = output.trim();
+    if output.chars().count() >= 1500 { return false; }
+    let lower = output.to_ascii_lowercase();
+    ["i cannot complete", "i cannot proceed", "i cannot continue", "i cannot access",
+        "i'm unable to", "i am unable to", "blocked:",
+        "i don't have access", "i do not have access", "permission denied, stopping"]
+        .iter().any(|pattern| lower.match_indices(pattern).any(|(i, _)| {
+            let before = lower[..i].trim_end();
+            let sentence_start = before.is_empty() || lower[..i].ends_with('\n')
+                || before.ends_with(['.', '!', '?']);
+            sentence_start && (lower[..i].chars().count() < 200
+                || lower[i..].chars().count() < 200)
+        }))
+}
+
+/// Require successful Git inspection; an unknown diff must never imply no work.
+/// Compare against the base HEAD as workers may have committed their edits.
+fn worker_has_no_diff(work_dir: &std::path::Path, base_dir: &std::path::Path) -> bool {
+    let git = |args: &[&str], dir: &std::path::Path| {
+        std::process::Command::new("git").args(args).current_dir(dir).output()
+    };
+    let Ok(status) = git(&["status", "--porcelain", "--untracked-files=normal"], work_dir) else { return false; };
+    if !status.status.success() || !status.stdout.is_empty() { return false; }
+    let Ok(head) = git(&["rev-parse", "HEAD"], base_dir) else { return false; };
+    if !head.status.success() { return false; }
+    let head = String::from_utf8_lossy(&head.stdout);
+    git(&["diff", "--quiet", head.trim(), "--"], work_dir)
+        .is_ok_and(|diff| diff.status.success())
+}
+
 struct FinalizeGateCtx<'a> {
     state: &'a AppState,
     cfg: &'a Config,
@@ -3185,6 +3235,7 @@ async fn finalize_run_with_gate(
     tokens_in: Option<u64>,
     tokens_out: Option<u64>,
 ) {
+    let worker_output = output_text.clone();
     let mut full_out = output_text;
     if let Some(wt) = ctx.worktree_handle {
         if let Some(diff) = wt.diff_summary() {
@@ -3278,9 +3329,18 @@ async fn finalize_run_with_gate(
         }
     }
 
-    let mut final_state = state_after_gate(ctx.effective_gate, gate_outcome.status);
+    let no_diff = gate_outcome.status != "passed" && worker_output_refuses(&worker_output)
+        && worker_has_no_diff(ctx.work_dir, ctx.worktree_handle.as_ref()
+            .map(|wt| wt.repo_root.as_path()).unwrap_or(ctx.work_dir));
+    let (mut final_state, failure_class) = worker_completion_after_gate(
+        ctx.effective_gate, gate_outcome.status, &worker_output, no_diff,
+    );
     let mut err = if final_state == RunState::Failed {
-        escalation_err.or_else(|| Some(gate_outcome.detail.clone()))
+        if failure_class == Some("worker_refused") {
+            Some("Worker refused or declared a block without producing changes".into())
+        } else {
+            escalation_err.or_else(|| Some(gate_outcome.detail.clone()))
+        }
     } else {
         None
     };
@@ -3314,6 +3374,7 @@ async fn finalize_run_with_gate(
             title: match gate_outcome.status {
                 "passed" => "Verification gate passed".into(),
                 "failed" => "Verification gate failed".into(),
+                _ if failure_class == Some("worker_refused") => "Worker refused without producing changes".into(),
                 _ => "Completed unverified (no gate run)".into(),
             },
             detail: gate_outcome.detail.clone(),
@@ -3327,7 +3388,7 @@ async fn finalize_run_with_gate(
         },
     );
     if final_state == RunState::Failed {
-        ctx.state.store.set_run_failure_class(ctx.run_id, Some("gate_failed".into()));
+        ctx.state.store.set_run_failure_class(ctx.run_id, failure_class.map(str::to_string));
     }
     // Keep the run nonterminal until the gated changes reach the base repository.
     // apply_to_base preserves the isolated worktree on every error.
@@ -6875,6 +6936,80 @@ mod tests {
     use super::{classify_api_failure, classify_cli_failure};
 
     const PI_WARN: &str = "Warning: could not write ~/.lingonberry/pi/agent/docs/codemode.md: Operation not permitted\n";
+
+    #[test]
+    fn provider_errors_win_over_sandbox_denial() {
+        for (error, expected) in [
+            ("Provider HTTP 401: invalid key", "auth_401"),
+            ("HTTP 400: invalid request", "provider_400"),
+            ("status 429", "rate_limited_429"),
+            ("error code: 429", "rate_limited_429"),
+            ("502 Bad Gateway", "provider_502"),
+            ("rate limit exceeded", "rate_limited_429"),
+        ] {
+            let mixed = format!("session write: Operation not permitted (os error 1)\n{error}");
+            assert_eq!(classify_cli_failure("pi", Some(1), &mixed, ""), expected, "{error}");
+            assert_eq!(classify_cli_failure("pi", Some(1), "Operation not permitted", error), expected);
+            assert_eq!(classify_api_failure(&mixed), expected);
+        }
+    }
+
+    #[test]
+    fn pure_operation_not_permitted_is_sandbox_denied() {
+        assert_eq!(classify_cli_failure("pi", Some(1), "Operation not permitted (os error 1)", ""), "sandbox_denied");
+    }
+
+    #[test]
+    fn short_worker_refusals_fail_without_diff_or_gate_pass() {
+        for output in [
+            "I cannot complete this task.", "I'm unable to modify the repository.",
+            "blocked: missing repository access", "I don't have access to the files.",
+            "permission denied, stopping", "Checked the environment.\nI cannot complete this.",
+        ] {
+            for gate in [None, Some("test")] {
+                assert_eq!(worker_completion_after_gate(gate, "not_run", output, true),
+                    (RunState::Failed, Some("worker_refused")), "{output}");
+            }
+        }
+    }
+
+    #[test]
+    fn worker_refusal_checks_preserve_work_and_normal_answers() {
+        let refusal = "I cannot complete this task.";
+        assert_eq!(worker_completion_after_gate(None, "not_run", refusal, false), (RunState::Unverified, None));
+        assert_eq!(worker_completion_after_gate(Some("test"), "passed", refusal, true), (RunState::Done, None));
+        let analysis = format!("{} The message quotes 'cannot' here. {}", "Analysis of the code. ".repeat(50), "The fix is valid. ".repeat(50));
+        let long_refusal_quote = format!("I cannot complete this is the quoted error. {}", "Explanation. ".repeat(150));
+        let middle_refusal_quote = format!("{} I cannot complete this. {}", "Analysis. ".repeat(30), "More context. ".repeat(30));
+        for output in [analysis.as_str(), long_refusal_quote.as_str(), middle_refusal_quote.as_str(),
+            "The documentation quotes 'I cannot complete this' as an example.",
+            "I cannot reproduce the bug; the test passes.", "Updated the implementation successfully."] {
+            assert_eq!(worker_completion_after_gate(None, "not_run", output, true), (RunState::Unverified, None));
+        }
+    }
+
+    #[test]
+    fn worker_diff_check_includes_untracked_and_committed_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let worker = tmp.path().join("worker");
+        std::fs::create_dir(&base).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&base, &["init"]);
+        git(&base, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base"]);
+        git(tmp.path(), &["clone", base.to_str().unwrap(), worker.to_str().unwrap()]);
+        assert!(worker_has_no_diff(&worker, &base));
+        std::fs::write(worker.join("result.txt"), "work").unwrap();
+        assert!(!worker_has_no_diff(&worker, &base));
+        git(&worker, &["add", "result.txt"]);
+        assert!(!worker_has_no_diff(&worker, &base));
+        git(&worker, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "worker change"]);
+        assert!(!worker_has_no_diff(&worker, &base));
+        assert!(!worker_has_no_diff(tmp.path(), &base));
+    }
 
     #[test]
     fn pi_docs_warning_does_not_mask_http_status() {

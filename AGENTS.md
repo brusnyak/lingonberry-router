@@ -62,6 +62,10 @@ Exposes 5 compact tools (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_stat
 - Raw Linux check: `./scripts/linux_smoke.sh` (or `--docker` from a Mac)
 
 ## Development
+Failure classification: provider HTTP errors outrank incidental sandbox warnings. Short
+worker refusals without a passing gate or any confirmed Git changes are `failed` /
+`worker_refused`; failed Git inspection must not be treated as an empty diff.
+
 ```bash
 ./scripts/check.sh
 ```

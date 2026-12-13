@@ -13,6 +13,27 @@ Superseded historical proposals and old specs live in [archive/](./archive/). Th
 
 ## State (7 Dec 2026, branch `agent/studio-compile`, committed; installed on the owner's Mac)
 
+### Failure classification repair (13 Dec 2026, local worktree)
+
+- Expanded shared provider error parsing so HTTP/status/code, bad gateway, and rate-limit
+  failures win over incidental sandbox write denials; generic HTTP 400 is `provider_400`.
+- Finalization records `failed` / `worker_refused` for short refusals near the output's
+  ends only with no passing gate and a confirmed empty Git diff (including untracked and
+  committed edits). Long analysis, real changes, and unknown diff inspection keep normal states.
+- Verification: `cargo test --locked --manifest-path core/Cargo.toml server::tests::`
+  passed (43 tests at that point); all five new regression tests passed, including the final
+  refusal refinements in `cargo test --locked --manifest-path core/Cargo.toml worker_`.
+  `cargo build --locked --manifest-path core/Cargo.toml` and `git diff --check` passed.
+- `bash scripts/check.sh` passed the 10 installer tests, then stopped at Rust library tests:
+  207 passed, 2 failed, 1 ignored. Failures: `sandbox::tests::read_only_profile_blocks_writes_in_the_worktree`
+  (writable sandbox could not write) and `mcp::tests::mcp_fanout_and_run_honor_explicit_worker_and_model_or_reject`
+  (`sandbox-exec: sandbox_apply: Operation not permitted`). Remaining check.sh stages were not run.
+  Full log: `/private/tmp/lingonberry-failure-classification-check.log`.
+- Open: automatic approval rejected the unsandboxed retry command
+  `cargo test --locked --manifest-path core/Cargo.toml worker_` and required local ticket
+  creation; no ticket was created or closed. Close-out is partial until those permissions
+  are available. No installation or deployment performed.
+
 Built, tested with `cargo test`, and installed on the owner's Mac:
 - `smart_select` (opt-in, `core/src/smart.rs`): word search + NIM embeddings shortlist. Gate runs
   first on its own 2 s deadline; a slow/erroring gate never kills the pick. The pick runs on the
