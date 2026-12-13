@@ -1530,7 +1530,12 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         worker.model = crate::agents::nim_default_model(worker.model.as_deref(), &cooked.task_class).0;
     }
 
-    worker.cost_tier = model_cost_tier(&worker.provider, worker.model.as_deref(), worker.cost_tier);
+    // Re-tier only when a concrete model is known. With no model the worker's discovered tier already
+    // reflects the provider default (e.g. an openrouter ':free' default); re-tiering on None wrongly
+    // flipped it to metered_paid and blocked 64 routed runs on 2026-12-13.
+    if worker.model.is_some() {
+        worker.cost_tier = model_cost_tier(&worker.provider, worker.model.as_deref(), worker.cost_tier);
+    }
     if !paid_allowed && worker.cost_tier == KeyCostTier::MeteredPaid {
         return make_rejected_run(
             worker.id.clone(),
@@ -1798,6 +1803,17 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
             .map(PathBuf::from)
             .filter(|p| p.exists())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        // A caller that passes no cwd inherits the MCP host's cwd, often "/" (FreeHand, launchd). The
+        // Seatbelt profile refuses "/" and the run died with sandbox_denied. Use a scratch dir instead
+        // so cwd-less read-only runs just work; writes still need a real repo cwd.
+        let base_cwd = match base_cwd.canonicalize() {
+            Ok(c) if c.parent().is_some() => base_cwd,
+            _ => {
+                let scratch = crate::config::lingonberry_home().join("scratch");
+                let _ = std::fs::create_dir_all(&scratch);
+                scratch
+            }
+        };
         let worktree_handle = if effective_worktree {
             WorktreeHandle::create(&run_id, &base_cwd)
         } else {

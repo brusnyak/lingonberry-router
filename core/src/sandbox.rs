@@ -193,6 +193,7 @@ pub fn build_macos_seatbelt_profile_for(agent: &str, home: &Path, worktree_path:
   (subpath "/private/tmp")
   (subpath "/tmp")
   (subpath "/var/folders")
+  (subpath "/private/var/folders")
   (literal "/dev/null"))
 (deny file-read*
 {credential_rules})
