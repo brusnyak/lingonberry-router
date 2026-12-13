@@ -1,6 +1,6 @@
 use crate::channels::dedup_memory_note;
 use crate::config::lingonberry_home;
-use crate::harness::git_repo_root;
+use crate::harness::WorktreeHandle;
 use crate::storage::SqliteStore;
 use crate::types::{HygieneReport, RunState};
 use chrono::Utc;
@@ -14,10 +14,16 @@ pub fn prune_stale_worktrees(store: &SqliteStore, max_age_days: u64) -> (usize, 
     if !wt_root.exists() {
         return (0, 0, Vec::new());
     }
+    // Worktrees of live runs, and of runs held for the owner (needs_approval / conflict /
+    // apply_failed), are never pruned: they are the only copy of unapplied work.
     let active_paths: BTreeSet<String> = store
-        .list_runs()
+        .list_runs_limited(1_000_000)
         .into_iter()
-        .filter(|r| matches!(r.state, RunState::Running | RunState::Leased))
+        .filter(|r| {
+            matches!(r.state, RunState::Running | RunState::Leased)
+                || matches!(r.failure_class.as_deref(), Some("needs_approval" | "apply_failed"))
+                || matches!(r.worktree_status.as_deref(), Some("needs_approval" | "conflict"))
+        })
         .filter_map(|r| r.worktree_path)
         .collect();
 
@@ -55,14 +61,34 @@ pub fn prune_stale_worktrees(store: &SqliteStore, max_age_days: u64) -> (usize, 
             continue;
         }
 
-        let removed_via_git = git_repo_root(&path)
-            .and_then(|root| {
-                Command::new("git")
+        // Resolve the owning repo from the worktree's common git dir (not the worktree itself).
+        let repo_root = Command::new("git")
+            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .current_dir(&path)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| std::path::PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            .and_then(|g| g.parent().map(|p| p.to_path_buf()));
+        if let Some(root) = &repo_root {
+            // Keep a fork-point patch before deleting anything.
+            let handle = WorktreeHandle { repo_root: root.clone(), worktree_path: path.clone() };
+            if handle.save_patch().is_none() {
+                errors.push(format!("not pruned, patch could not be saved: {}", path.display()));
+                continue;
+            }
+        }
+        let removed_via_git = repo_root
+            .as_ref()
+            .map(|root| {
+                let ok = Command::new("git")
                     .args(["worktree", "remove", "--force", &path_str])
                     .current_dir(root)
                     .status()
-                    .ok()
                     .map(|s| s.success())
+                    .unwrap_or(false);
+                let _ = Command::new("git").args(["worktree", "prune"]).current_dir(root).status();
+                ok
             })
             .unwrap_or(false);
 
@@ -114,6 +140,53 @@ pub fn run_hygiene(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let o = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args).current_dir(dir).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    fn held_run(id: &str, wt: &std::path::Path, status: Option<&str>) -> crate::types::Run {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "created_at": "2026-01-01T00:00:00Z", "worker": "w", "prompt": "p",
+            "state": "blocked", "worktree_path": wt.to_string_lossy(), "worktree_status": status,
+            "steps": [], "artifact_files": [], "recall_hits": [], "patch_proposal_ids": []
+        })).unwrap()
+    }
+
+    #[test]
+    fn prune_keeps_held_worktrees_and_saves_a_patch_before_pruning_others() {
+        let _env = crate::HOME_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("lb_home");
+        std::env::set_var("LINGONBERRY_HOME", &home);
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("f.txt"), "1\n").unwrap();
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let held = home.join("worktrees/held");
+        let stale = home.join("worktrees/stale");
+        fs::create_dir_all(home.join("worktrees")).unwrap();
+        for w in [&held, &stale] {
+            git(&repo, &["worktree", "add", "-q", "--detach", w.to_str().unwrap(), "HEAD"]);
+            fs::write(w.join("new.txt"), "work\n").unwrap();
+        }
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.insert_run(&held_run("r1", &held, Some("needs_approval"))).unwrap();
+        let (removed, _skipped, errors) = prune_stale_worktrees(&store, 0);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(removed, 1);
+        assert!(held.exists(), "held worktree must survive");
+        assert!(!stale.exists());
+        let patch = fs::read_to_string(home.join("patches/stale.patch")).unwrap();
+        assert!(patch.contains("new.txt"), "{patch}");
+        let list = Command::new("git").args(["worktree", "list"]).current_dir(&repo).output().unwrap();
+        assert!(!String::from_utf8_lossy(&list.stdout).contains("stale"), "stale metadata left behind");
+    }
 
     #[test]
     fn hygiene_runs_cleanly_on_empty_store() {
