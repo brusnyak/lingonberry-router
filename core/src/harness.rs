@@ -569,47 +569,59 @@ impl WorktreeHandle {
         Ok(None)
     }
 
+    /// Stage everything in the worktree and run a read-only `git diff --cached` against its HEAD.
+    /// No commit is made, so repository hooks never run during review.
+    fn staged_diff(&self, args: &[&str]) -> Option<String> {
+        let add = Command::new("git").args(["add", "-N", "."]).current_dir(&self.worktree_path).worktree_output().ok()?;
+        if !add.status.success() {
+            return None;
+        }
+        let out = Command::new("git")
+            .args(["diff", "--no-renames"])
+            .args(args)
+            .arg("HEAD")
+            .current_dir(&self.worktree_path)
+            .worktree_output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
     /// Judge the finished worktree before it touches the base repo. Empty = safe to apply.
     pub fn review_risk(&self, transcript: &str) -> Vec<String> {
-        let wt_rev = match self.snapshot_worktree_commit() {
-            Ok(Some(rev)) => rev,
-            Ok(None) => return Vec::new(),
-            Err(e) => return vec![format!("could not snapshot the worktree for review: {e}")],
-        };
-        let base = self.base_head_rev().unwrap_or_else(|| "HEAD".into());
-        let run = |args: &[&str]| {
-            Command::new("git")
-                .args(args)
-                .current_dir(&self.repo_root)
-                .worktree_output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        };
-        let (Some(ns), Some(patch)) = (
-            run(&["diff", "--name-status", "--no-renames", &base, &wt_rev]),
-            run(&["diff", "--no-renames", &base, &wt_rev]),
-        ) else {
+        // If git cannot even stage the worktree, the apply step hits the same failure and reports it.
+        let Some(ns) = self.staged_diff(&["--name-status"]) else { return Vec::new() };
+        if ns.trim().is_empty() {
+            return Vec::new();
+        }
+        let Some(patch) = self.staged_diff(&[]) else {
             return vec!["could not read the worktree diff for review".into()];
         };
         assess_apply_risk(&ns, &patch, transcript)
     }
 
+    /// `review_risk` plus a saved patch when something is held, all under one deadline so a hanging
+    /// hook or git cannot stall the run (same guard as `apply_to_base_bounded`).
+    pub fn review_bounded(&self, transcript: &str, budget: std::time::Duration) -> (Vec<String>, Option<PathBuf>) {
+        let previous = APPLY_DEADLINE.with(|d| d.get());
+        APPLY_DEADLINE.with(|d| d.set(Some(std::time::Instant::now() + budget)));
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let risks = self.review_risk(transcript);
+            let patch = if risks.is_empty() { None } else { self.save_patch() };
+            (risks, patch)
+        }));
+        APPLY_DEADLINE.with(|d| d.set(previous));
+        out.unwrap_or_else(|_| (vec!["diff review panicked".into()], None))
+    }
+
     /// Save the worktree diff next to the other patches so a held run can be applied by hand.
     pub fn save_patch(&self) -> Option<PathBuf> {
-        let wt_rev = self.snapshot_worktree_commit().ok()??;
-        let base = self.base_head_rev()?;
-        let out = Command::new("git")
-            .args(["diff", "--binary", &base, &wt_rev])
-            .current_dir(&self.repo_root)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
+        let diff = self.staged_diff(&["--binary"])?;
         let dir = crate::config::lingonberry_home().join("patches");
         std::fs::create_dir_all(&dir).ok()?;
         let name = self.worktree_path.file_name()?.to_string_lossy().into_owned();
         let patch = dir.join(format!("{name}.patch"));
-        std::fs::write(&patch, &out.stdout).ok()?;
+        std::fs::write(&patch, diff).ok()?;
         Some(patch)
     }
 
@@ -866,6 +878,55 @@ impl Drop for BorrowedModules {
     }
 }
 
+/// Gate used when a write run names none: `git diff --check` plus the test command detected for the
+/// changed languages. Passes only when a test command actually ran; a whitespace check alone is
+/// reported `not_run` so the run stays `unverified` instead of looking verified.
+pub fn default_gate(cwd: &Path) -> GateOutcome {
+    let check = Command::new("git").args(["diff", "--check", "HEAD"]).current_dir(cwd).output();
+    match check {
+        Ok(o) if !o.status.success() => {
+            let msg = String::from_utf8_lossy(&o.stdout);
+            return GateOutcome {
+                status: "failed",
+                passed: Some(false),
+                detail: format!(
+                    "default gate: git diff --check failed: {}",
+                    redact_secrets(&msg.lines().next().unwrap_or("whitespace errors").chars().take(160).collect::<String>())
+                ),
+            };
+        }
+        Err(e) => {
+            return GateOutcome { status: "failed", passed: Some(false), detail: format!("default gate: git diff --check could not run: {e}") };
+        }
+        Ok(_) => {}
+    }
+    let Some(cmd) = changed_language_checks(cwd) else {
+        return GateOutcome {
+            status: "not_run",
+            passed: None,
+            detail: "default gate: git diff --check ok; no test command detected for the changed files".into(),
+        };
+    };
+    match Command::new("sh").args(["-c", &cmd]).current_dir(cwd).output() {
+        Ok(o) if o.status.success() => GateOutcome {
+            status: "passed",
+            passed: Some(true),
+            detail: format!("default gate: git diff --check ok; `{}` exited 0", cmd.replace('\n', " ").chars().take(80).collect::<String>()),
+        },
+        Ok(o) => GateOutcome {
+            status: "failed",
+            passed: Some(false),
+            detail: format!(
+                "default gate: `{}` exited {}: {}",
+                cmd.replace('\n', " ").chars().take(80).collect::<String>(),
+                o.status.code().unwrap_or(1),
+                redact_secrets(&String::from_utf8_lossy(&o.stderr).chars().take(200).collect::<String>())
+            ),
+        },
+        Err(e) => GateOutcome { status: "failed", passed: Some(false), detail: format!("default gate: could not spawn: {e}") },
+    }
+}
+
 /// Executes a real verification gate command in `cwd`.
 /// Never marks `passed` without an actual exit code 0 execution.
 pub fn execute_verification_gate(gate_spec: Option<&str>, cwd: &Path) -> GateOutcome {
@@ -878,6 +939,9 @@ pub fn execute_verification_gate(gate_spec: Option<&str>, cwd: &Path) -> GateOut
     };
 
     let _modules = BorrowedModules::link(cwd);
+    if spec == "default" {
+        return default_gate(cwd);
+    }
     let by_language = (spec == "test").then(|| changed_language_checks(cwd)).flatten();
     let spec = match by_language.as_deref() {
         Some(s) => s,
@@ -1232,5 +1296,45 @@ mod apply_risk_tests {
         let patch = wt.save_patch().expect("patch saved");
         assert!(std::fs::read_to_string(patch).unwrap().contains("gone.txt"));
         assert!(wt.worktree_path.exists(), "worktree kept");
+    }
+}
+
+#[cfg(test)]
+mod default_gate_tests {
+    use super::*;
+
+    fn repo() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let o = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args).current_dir(tmp.path()).output().unwrap();
+            assert!(o.status.success(), "{args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(tmp.path().join("app.py"), "x = 1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        tmp
+    }
+
+    #[test]
+    fn default_gate_passes_clean_python_change_with_one_line_receipt() {
+        let tmp = repo();
+        std::fs::write(tmp.path().join("app.py"), "x = 2\n").unwrap();
+        let g = execute_verification_gate(Some("default"), tmp.path());
+        assert_eq!(g.status, "passed", "{}", g.detail);
+        assert!(g.detail.starts_with("default gate: git diff --check ok") && !g.detail.contains('\n'), "{}", g.detail);
+    }
+
+    #[test]
+    fn default_gate_fails_on_whitespace_error_and_is_not_run_without_a_test_command() {
+        let tmp = repo();
+        std::fs::write(tmp.path().join("app.py"), "x = 2   \n").unwrap();
+        let g = execute_verification_gate(Some("default"), tmp.path());
+        assert_eq!(g.status, "failed", "{}", g.detail);
+        std::fs::write(tmp.path().join("app.py"), "x = 1\n").unwrap();
+        std::fs::write(tmp.path().join("README.md"), "hello\n").unwrap();
+        let g = execute_verification_gate(Some("default"), tmp.path());
+        assert_eq!(g.status, "not_run", "{}", g.detail);
     }
 }

@@ -1102,10 +1102,25 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         cooked.selected_command = "data-only provider packet; no host tools".into();
     }
 
-    let effective_gate = opts
+    let explicit_no_gate = opts.gate_cmd.as_deref().map(str::trim) == Some("none");
+    let mut effective_gate = opts
         .gate_cmd
         .clone()
         .filter(|g| !g.trim().is_empty() && g.trim() != "none");
+    // A write run in a worktree that names no gate still gets one: diff hygiene plus the detected
+    // test command, for the task classes that change code.
+    if effective_gate.is_none()
+        && !explicit_no_gate
+        && effective_worktree
+        && !opts.read_only
+        && !packet_mode
+        && matches!(
+            receipt.cooked.as_ref().map(|c| c.task_class.as_str()),
+            Some("engineering_build") | Some("debug_fix")
+        )
+    {
+        effective_gate = Some("default".to_string());
+    }
 
     let complexity_tier = classify_complexity(&opts.prompt, effective_worktree)
         .as_str()
@@ -2689,8 +2704,11 @@ pub fn dispatch_run_async(state: AppState, mut opts: DispatchOptions) -> Run {
         if let Some(ref wt) = worktree_handle {
             // Successful finalization already applied/cleaned the worktree. Preserve
             // conflicts; only preview remaining failed or unverified work for review.
-            let status = state.store.get_run(&run_id).and_then(|r| r.worktree_status);
-            if !matches!(status.as_deref(), Some("applied" | "clean_noop" | "conflict")) {
+            let finished = state.store.get_run(&run_id);
+            let status = finished.as_ref().and_then(|r| r.worktree_status.clone());
+            // A failed or held apply already explained itself; previewing again would re-run hooks unbounded.
+            let settled = matches!(finished.as_ref().and_then(|r| r.failure_class.as_deref()), Some("apply_failed" | "needs_approval"));
+            if !settled && !matches!(status.as_deref(), Some("applied" | "clean_noop" | "conflict" | "needs_approval")) {
                 match wt.preview_merge() {
                     Ok("clean_noop") => {
                         wt.cleanup();
@@ -3274,20 +3292,22 @@ async fn finalize_run_with_gate(
                 .saturating_sub(std::time::Duration::from_millis(250));
             let budget = std::time::Duration::from_secs(ctx.cfg.cli_timeout_s.clamp(1, 30)).min(remaining);
             // Judge after the run: a risky diff waits for the owner instead of being refused up front.
-            let (wt, risks) = if ctx.allow_apply {
-                (wt, Vec::new())
+            let (wt, risks, patch) = if ctx.allow_apply {
+                (wt, Vec::new(), None)
             } else {
                 let transcript = full_out.clone();
-                tokio::task::spawn_blocking(move || { let r = wt.review_risk(&transcript); (wt, r) })
-                    .await
-                    .unwrap_or_else(|e| (
-                        WorktreeHandle { repo_root: PathBuf::new(), worktree_path: PathBuf::new() },
-                        vec![format!("diff review panicked: {e}")],
-                    ))
+                tokio::task::spawn_blocking(move || {
+                    let (r, p) = wt.review_bounded(&transcript, budget);
+                    (wt, r, p)
+                })
+                .await
+                .unwrap_or_else(|e| (
+                    WorktreeHandle { repo_root: PathBuf::new(), worktree_path: PathBuf::new() },
+                    vec![format!("diff review panicked: {e}")],
+                    None,
+                ))
             };
             if !risks.is_empty() {
-                let wt_for_patch = WorktreeHandle { repo_root: wt.repo_root.clone(), worktree_path: wt.worktree_path.clone() };
-                let patch = tokio::task::spawn_blocking(move || wt_for_patch.save_patch()).await.ok().flatten();
                 let detail = format!(
                     "needs_approval: {}. Worktree kept at {}{}. Re-run with approve_apply=true, or apply by hand.",
                     risks.join("; "),
@@ -6532,6 +6552,7 @@ async fn post_v1_chat_completions(
         let slot = guard.key_name().to_string();
         let _ = state.store.record_rpm_hit(&slot, &provider);
 
+        crate::agents::restore_thought_signatures(&mut clean_payload);
         match proxy_provider_chat_with_headers(
             &base_url,
             &slot,
@@ -6552,6 +6573,7 @@ async fn post_v1_chat_completions(
                         .or(outcome.rate_headers.reset_after_s),
                 );
                 if let Some(json) = outcome.body {
+                    crate::agents::remember_thought_signatures(&json);
                     guard.complete(true, None);
                     match trace.run_id {
                         Some(ref rid) => state.store.set_run_key(rid, &slot),

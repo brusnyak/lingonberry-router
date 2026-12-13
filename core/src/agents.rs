@@ -2667,6 +2667,53 @@ fn force_non_stream(payload: &mut serde_json::Value) {
 }
 
 /// Replays a complete chat response as server-sent events for clients that asked to stream.
+/// Gemini's OpenAI-compatible endpoint attaches a `thought_signature` to a tool call
+/// (`extra_content.google`) and answers HTTP 400 when a later turn replays that call without it.
+/// Clients that rebuild assistant messages from known fields drop it, so the proxy keeps the
+/// signature by tool-call id and puts it back.
+static THOUGHT_SIGNATURES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>> =
+    std::sync::OnceLock::new();
+
+fn signature_store() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, serde_json::Value>> {
+    THOUGHT_SIGNATURES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Remember `extra_content` of every tool call in a provider completion.
+pub fn remember_thought_signatures(completion: &serde_json::Value) {
+    let mut store = signature_store();
+    for choice in completion["choices"].as_array().into_iter().flatten() {
+        for call in choice["message"]["tool_calls"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(extra)) = (call["id"].as_str(), call.get("extra_content")) {
+                if store.len() >= 4096 {
+                    store.clear();
+                }
+                store.insert(id.to_string(), extra.clone());
+            }
+        }
+    }
+}
+
+/// Re-attach remembered `extra_content` to replayed assistant tool calls that lack it.
+pub fn restore_thought_signatures(request: &mut serde_json::Value) {
+    let store = signature_store();
+    if store.is_empty() {
+        return;
+    }
+    for msg in request["messages"].as_array_mut().into_iter().flatten() {
+        for call in msg["tool_calls"].as_array_mut().into_iter().flatten() {
+            if call.get("extra_content").is_some() {
+                continue;
+            }
+            if let Some(extra) = call["id"].as_str().and_then(|id| store.get(id)) {
+                call["extra_content"] = extra.clone();
+            }
+        }
+    }
+}
+
 pub fn completion_to_sse(full: &serde_json::Value) -> String {
     use serde_json::{json, Value};
     let chunk = |choices: Value, usage: Value| {
@@ -2988,6 +3035,21 @@ mod tests {
         let cooked = cook_prompt("smallest change to the Rust crate task files", &disc, "execute", false);
         assert!(!cooked.cooked_prompt.contains("DEPLOY-TO-PRODUCTION-STEPS"), "{}", cooked.cooked_prompt);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn thought_signature_survives_a_client_that_drops_extra_content() {
+        let done = serde_json::json!({ "choices": [{ "message": { "tool_calls": [{
+            "id": "call-sig-1", "type": "function", "function": { "name": "ls", "arguments": "{}" },
+            "extra_content": { "google": { "thought_signature": "SIG" } } }] } }] });
+        super::remember_thought_signatures(&done);
+        let mut next = serde_json::json!({ "messages": [
+            { "role": "assistant", "tool_calls": [{ "id": "call-sig-1", "type": "function", "function": { "name": "ls", "arguments": "{}" } }] },
+            { "role": "assistant", "tool_calls": [{ "id": "other-call", "type": "function", "function": { "name": "ls", "arguments": "{}" } }] },
+        ] });
+        super::restore_thought_signatures(&mut next);
+        assert_eq!(next["messages"][0]["tool_calls"][0]["extra_content"]["google"]["thought_signature"], "SIG");
+        assert!(next["messages"][1]["tool_calls"][0].get("extra_content").is_none());
     }
 
     #[test]

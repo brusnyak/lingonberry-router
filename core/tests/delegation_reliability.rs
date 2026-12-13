@@ -475,7 +475,7 @@ fn apply_never_hangs() {
         let out = cmd.args(["--worktree", "--cwd", repo.to_str().unwrap()]).output().unwrap();
         assert!(!out.status.success(), "{subcommand} accepted hanging apply");
         // The hook sleeps 30s, so anything under 25s proves the deadline fired.
-        assert!(start.elapsed().as_secs_f32() < 25.0, "{subcommand}/{stage}: apply deadline was not enforced");
+        assert!(start.elapsed().as_secs_f32() < 25.0, "{subcommand}/{stage}: apply deadline was not enforced ({:?})", start.elapsed());
         let pid = fs::read_to_string(pid_file).unwrap_or_else(|e| panic!(
             "{subcommand}/{stage} hook never ran: {e}; stderr={}", String::from_utf8_lossy(&out.stderr)));
         assert!(!Command::new("/bin/kill").args(["-0", pid.trim()]).output().unwrap().status.success(),
@@ -630,4 +630,54 @@ async fn packet_rejects_cli_and_symlink() {
     let cli_result = cli(dir.path(), "run", &["--read-only", "--model", "fixture-model", "--reference-file", file.to_str().unwrap()]);
     assert!(!cli_result.status.success());
     assert!(String::from_utf8_lossy(&cli_result.stderr).contains("reference packets require a provider API worker"));
+}
+
+fn repo_with_two_files(dir: &Path) -> std::path::PathBuf {
+    let repo = dir.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    fs::write(repo.join("keep.txt"), "keep\n").unwrap();
+    fs::write(repo.join("gone.txt"), "gone\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "initial"]);
+    repo
+}
+
+#[test]
+fn worker_diff_that_deletes_a_tracked_file_needs_approval() {
+    let dir = tempdir().unwrap();
+    let repo = repo_with_two_files(dir.path());
+    stub(dir.path(), "rm gone.txt\nprintf 'complete\\n'");
+    let router = dir.path().join("router");
+    let mut cmd = reliability_cli(dir.path(), &router, "run", false);
+    let config = router.join("config.json");
+    let mut cfg: Config = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    cfg.cli_timeout_s = 10; // 1s expires on a loaded macOS runner before git finishes
+    fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    cmd.args(["--worktree", "--cwd", repo.to_str().unwrap()]).output().unwrap();
+    let store = SqliteStore::open_path(&router.join("router.db")).unwrap();
+    let runs = store.list_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].failure_class.as_deref(), Some("needs_approval"), "{:?}", runs[0].error);
+    assert_eq!(runs[0].worktree_status.as_deref(), Some("needs_approval"));
+    assert!(runs[0].error.as_deref().unwrap().contains("gone.txt"));
+    assert!(repo.join("gone.txt").exists(), "the base repo must be untouched");
+    assert!(Path::new(runs[0].worktree_path.as_deref().unwrap()).join("keep.txt").exists(), "worktree kept");
+}
+
+#[test]
+fn approve_flag_lets_a_deleting_diff_apply() {
+    let dir = tempdir().unwrap();
+    let repo = repo_with_two_files(dir.path());
+    stub(dir.path(), "rm gone.txt\nprintf 'complete\\n'");
+    let router = dir.path().join("router");
+    let mut cmd = reliability_cli(dir.path(), &router, "run", false);
+    let config = router.join("config.json");
+    let mut cfg: Config = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    cfg.cli_timeout_s = 10; // 1s expires on a loaded macOS runner before git finishes
+    fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    cmd.args(["--worktree", "--approve", "--cwd", repo.to_str().unwrap()]).output().unwrap();
+    assert!(!repo.join("gone.txt").exists(), "approved diff should have been applied");
 }
