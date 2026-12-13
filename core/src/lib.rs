@@ -10,6 +10,7 @@ pub mod env_scope;
 pub mod events;
 pub mod graph_builder;
 pub mod harness;
+pub mod transcript_scan;
 pub mod hermes;
 pub mod hygiene;
 pub mod keychain;
