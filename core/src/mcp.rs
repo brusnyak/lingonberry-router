@@ -317,8 +317,7 @@ async fn wait_for_runs(state: &AppState, run_ids: &[String], wait_ms: u64) -> Ve
         while std::time::Instant::now() < deadline {
             let still_active = run_ids.iter().any(|rid| {
                 state
-                    .store
-                    .get_run(rid)
+                    .get_run_result(rid)
                     .map(|r| r.state == RunState::Running || r.state == RunState::Leased)
                     .unwrap_or(false)
             });
@@ -330,7 +329,7 @@ async fn wait_for_runs(state: &AppState, run_ids: &[String], wait_ms: u64) -> Ve
     }
     run_ids
         .iter()
-        .filter_map(|rid| state.store.get_run(rid))
+        .filter_map(|rid| state.get_run_result(rid))
         .collect()
 }
 
@@ -1108,6 +1107,7 @@ pub async fn proxy_mcp_stdio_to_daemon(cfg: &Config) -> anyhow::Result<()> {
 /// Job rows carry whole prompts and log tails; the compact view keeps only what flags a problem.
 fn compact_jobs(mut snapshot: Value) -> Value {
     if let Some(jobs) = snapshot.get_mut("jobs").and_then(Value::as_array_mut) {
+        jobs.retain(|job| job["scope"] != "discovered" && !matches!(job["source"].as_str(), Some("launchd" | "cron" | "systemd" | "schtasks")));
         for job in jobs.iter_mut() {
             let Some(fields) = job.as_object_mut() else { continue };
             fields.retain(|k, v| matches!(k.as_str(), "name" | "health" | "paused" | "last_error" | "running_pid") && !v.is_null());
@@ -1575,6 +1575,14 @@ mod tests {
     async fn mcp_lb_status_snapshot_stays_compact_under_load() {
         let st = test_mcp_state();
 
+        for i in 0..300 {
+            st.store.upsert_job(serde_json::from_value(json!({
+                "name": format!("host-job-{i}"), "source": "launchd", "scope": "discovered", "read_only": true,
+                "schedule": "daily", "command": "host command", "health": "discovered",
+                "crash_count": 0, "restart_count": 0, "auto_restart": false, "log_tail": []
+            })).unwrap());
+        }
+
         let long_prompt: String = "Investigate flaky sqlite concurrency test in CI with full stack traces, logs, and reproduction steps. ".repeat(8);
         for i in 0..200 {
             let run = crate::types::Run {
@@ -1649,6 +1657,9 @@ mod tests {
             snapshot_json.len()
         );
         assert_eq!(payload["overview"]["completed_24h"], 200);
+        assert!(!payload["jobs"].as_array().unwrap().iter().any(|j| j["name"].as_str().unwrap_or("").starts_with("host-job-")));
+        let full = serde_json::to_value(st.build_snapshot()).unwrap();
+        assert!(full["jobs"].as_array().unwrap().iter().any(|j| j["name"] == "host-job-299"));
 
         let sessions = payload["sessions"].as_array().unwrap();
         assert!(sessions.len() <= 10, "Compact sessions should be capped at 10, got {}", sessions.len());

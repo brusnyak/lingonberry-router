@@ -13,6 +13,43 @@ Superseded historical proposals and old specs live in [archive/](./archive/). Th
 
 ## State (7 Dec 2026, branch `agent/studio-compile`, committed; installed on the owner's Mac)
 
+### Runtime worker reliability (14 Dec 2026, local worktree)
+
+- Problem/user/evidence: routed callers could stop on transient provider failures, and status
+  reported workers healthy despite repeated infrastructure failures. Runtime completion had no
+  failover path; health only checked key cooldowns. Reused the wt-46896f4e cooldown draft.
+- Scope: retry a non-pinned run once on the next eligible worker after `upstream_400_tool_schema`,
+  `provider_400`, `provider_502`, `rate_limited_429`, `key_cooling`, or `execution_timeout`.
+  Preserve paid approval and run options; the replacement records `failover_from` and is pinned
+  to prevent another retry. Original run retains its failure and links the replacement in steps.
+  CLI/MCP, graph and overnight completion paths wait for and return the replacement result.
+  Fallback eligibility preserves model compatibility, key policy and required capabilities;
+  CLI waits allow both attempts and bounded cleanup.
+- Three consecutive infrastructure failures cool a worker for 600 seconds. Other outcomes reset
+  the streak. Selection excludes cooling workers and snapshots report them unhealthy. Cooldowns
+  survive registry refresh, expire automatically, and are in-memory (daemon restart resets them).
+- Compact MCP snapshots omit discovered host jobs; full snapshots retain them.
+- Acceptance: unit tests cover six failure classes, pinning, one retry, paid approval, cooldown
+  threshold/reset/expiry/selection/health, and a <10 KB compact snapshot with 300 host jobs.
+- Validation: the unfiltered serial Rust run passed 242 tests, failed three sandbox execution
+  tests, and ignored one Keychain test. An unsandboxed retry was rejected (`approval request failed`).
+  Final validation: `cargo test --locked --manifest-path core/Cargo.toml --lib -- --test-threads=1
+  --skip openrouter_proxy_gates_the_requested_model
+  --skip mcp_fanout_and_run_honor_explicit_worker_and_model_or_reject
+  --skip read_only_profile_blocks_writes_in_the_worktree
+  --skip seatbelt_profile_parses_and_denies_fake_credential_reads` passed 243 tests, ignored one,
+  filtered four. The extra filtered test passed in the full run and waits on empty key pools.
+  This includes the six failure classes, real queued timeout/replacement completion, paid/model
+  eligibility, cooldown/reset/expiry/health, and compact/full snapshots with 300 discovered jobs.
+  `cargo build --locked --manifest-path core/Cargo.toml`, the built CLI `--help`, and
+  `git diff --check` passed. No installation, commit, push or deployment performed.
+  Router-delegated review timed out; independent read-only review found completion/eligibility
+  gaps, which were fixed and re-reviewed without further findings.
+- Ticket creation was blocked: approval request failed for
+  `~/.claude/scripts/ticket open --title 'Lingonberry runtime failover, worker cooldown and compact status'
+  --agent codex --model gpt-6 --scope 'core/src/registry.rs, core/src/server.rs, core/src/mcp.rs and required behavior documentation; reuse wt-46896f4e draft; gate cargo test'
+  --parent T-20261205-39 --area Lingonberry`.
+
 ### Failure classification repair (13 Dec 2026, local worktree)
 
 - Expanded shared provider error parsing so HTTP/status/code, bad gateway, and rate-limit

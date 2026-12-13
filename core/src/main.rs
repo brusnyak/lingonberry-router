@@ -459,7 +459,7 @@ async fn run_subcommand(
     } else {
         scan_discovery()
     };
-    let wait_s = execution_timeout_s.unwrap_or(cfg.cli_timeout_s).clamp(5, 3600) + 5;
+    let wait_s = 2 * execution_timeout_s.unwrap_or(cfg.cli_timeout_s).clamp(5, 3600) + 65;
     let state = AppState::new(cfg, disc, store);
     let _ = build_router(state.clone());
     let run = dispatch_run_async(
@@ -493,15 +493,14 @@ async fn run_subcommand(
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_s);
     while state
-        .store
-        .get_run(&run.id)
+        .get_run_result(&run.id)
         .map(|r| r.state == RunState::Running || r.state == RunState::Leased)
         .unwrap_or(true)
         && std::time::Instant::now() < deadline
     {
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     }
-    let final_run = state.store.get_run(&run.id).unwrap_or(run);
+    let final_run = state.get_run_result(&run.id).unwrap_or(run);
     match final_run.state {
         RunState::Done => {
             if let Some(output) = &final_run.output {
@@ -908,7 +907,7 @@ async fn main() -> Result<()> {
             } else {
                 scan_discovery()
             };
-            let wait_s = cfg.cli_timeout_s.clamp(5, 3600) + 5;
+            let wait_s = 2 * cfg.cli_timeout_s.clamp(5, 3600) + 65;
             let state = AppState::new(cfg, disc, store);
             let (_group, dispatched) = dispatch_fanout_batch(
                 state.clone(),
@@ -933,24 +932,23 @@ async fn main() -> Result<()> {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_s);
             while std::time::Instant::now() < deadline && ids.iter().any(|id| {
                 state
-                    .store
-                    .get_run(id)
+                    .get_run_result(id)
                     .map(|r| r.state == RunState::Running || r.state == RunState::Leased)
                     .unwrap_or(false)
             }) {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             }
             for id in &ids {
-                if let Some(run) = state.store.get_run(id).filter(|r| matches!(r.state, RunState::Running | RunState::Leased)) {
+                if let Some(run) = state.get_run_result(id).filter(|r| matches!(r.state, RunState::Running | RunState::Leased)) {
                     if let Some(tx) = run.pid.and_then(|pid| state.active_cancels.lock().unwrap().remove(&pid)) {
                         let _ = tx.send(());
                     }
-                    state.store.set_run_failure_class(id, Some("fanout_wait_timeout".into()));
-                    state.store.finish_run_with_gate(id, RunState::Failed, None, Some(false), Some("not_run"),
+                    state.store.set_run_failure_class(&run.id, Some("fanout_wait_timeout".into()));
+                    state.store.finish_run_with_gate(&run.id, RunState::Failed, None, Some(false), Some("not_run"),
                         Some("fanout wait deadline exceeded; worktree preserved for review".into()), None, None, None);
                 }
             }
-            let final_runs: Vec<_> = ids.iter().filter_map(|id| state.store.get_run(id)).collect();
+            let final_runs: Vec<_> = ids.iter().filter_map(|id| state.get_run_result(id)).collect();
             println!("{}", serde_json::to_string_pretty(&final_runs)?);
             if final_runs.len() != ids.len() || final_runs.is_empty() || final_runs.iter().any(|r| {
                 r.state != RunState::Done && !(accept_unverified && r.state == RunState::Unverified)

@@ -37,6 +37,9 @@ pub struct RegistryInner {
     pub workers: Vec<DiscoveredWorker>,
     pub keys: BTreeMap<String, KeyState>,
     pub down_workers: BTreeSet<String>,
+    /// Worker cooldowns: worker_id -> cooling_until timestamp (seconds since epoch)
+    pub worker_cooldowns: BTreeMap<String, f64>,
+    pub consecutive_infra_failures: BTreeMap<String, usize>,
     pub rpm_limit: usize,
     pub provider_rpm_caps: BTreeMap<String, usize>,
     pub cooldown_s: u64,
@@ -167,6 +170,8 @@ impl Registry {
                 workers,
                 keys,
                 down_workers: BTreeSet::new(),
+                worker_cooldowns: BTreeMap::new(),
+                consecutive_infra_failures: BTreeMap::new(),
                 rpm_limit: cfg.rpm_per_key,
                 provider_rpm_caps,
                 cooldown_s: cfg.cooldown_s,
@@ -207,6 +212,7 @@ impl Registry {
         guard.cooldown_s = cfg.cooldown_s;
         guard.max_inflight = cfg.max_inflight_per_key;
         guard.default_worker = cfg.default_worker.clone();
+        // Preserve existing worker cooldowns on refresh
 
         let mut live_names = BTreeSet::new();
         for (provider, names) in &discovery.keys {
@@ -433,6 +439,15 @@ impl Registry {
         exclude: Option<&str>,
         allow_paid: bool,
     ) -> Option<DiscoveredWorker> {
+        self.select_best_worker_excluding_tier_matching(exclude, allow_paid, |_| true)
+    }
+
+    pub fn select_best_worker_excluding_tier_matching(
+        &self,
+        exclude: Option<&str>,
+        allow_paid: bool,
+        eligible: impl Fn(&DiscoveredWorker) -> bool,
+    ) -> Option<DiscoveredWorker> {
         let guard = self.inner.lock().unwrap();
         let now = now_sec();
         let mut best: Option<(usize, DiscoveredWorker)> = None;
@@ -440,14 +455,19 @@ impl Registry {
             if guard.down_workers.contains(&w.id) {
                 continue;
             }
+            if let Some(&cooling_until) = guard.worker_cooldowns.get(&w.id) {
+                if now < cooling_until {
+                    continue;
+                }
+            }
             if exclude == Some(w.id.as_str()) {
                 continue;
             }
             if !allow_paid && w.cost_tier == KeyCostTier::MeteredPaid {
                 continue;
             }
-            let eligible = (w.agent == "pi" && w.key_name.is_none()) || w.key_name.is_some();
-            if !eligible {
+            let routable = (w.agent == "pi" && w.key_name.is_none()) || w.key_name.is_some();
+            if !routable || !eligible(w) {
                 continue;
             }
             let headroom = Self::headroom_in(&guard, &w.provider, now);
@@ -479,7 +499,44 @@ impl Registry {
     }
 
     pub fn is_worker_down(&self, worker_id: &str) -> bool {
-        self.inner.lock().unwrap().down_workers.contains(worker_id)
+        let guard = self.inner.lock().unwrap();
+        guard.down_workers.contains(worker_id)
+            || guard.worker_cooldowns.get(worker_id).is_some_and(|until| now_sec() < *until)
+    }
+
+    /// Mark a worker as health-degraded for a short cooldown period.
+    /// During cooldown, the worker will be excluded from selection.
+    pub fn mark_worker_degraded(&self, worker_id: &str, cooldown_s: u64) {
+        let mut guard = self.inner.lock().unwrap();
+        let until = now_sec() + cooldown_s as f64;
+        guard.worker_cooldowns.insert(worker_id.to_string(), until);
+    }
+
+    /// Check if a worker is currently in cooldown.
+    pub fn is_worker_in_cooldown(&self, worker_id: &str) -> bool {
+        let guard = self.inner.lock().unwrap();
+        let now = now_sec();
+        guard
+            .worker_cooldowns
+            .get(worker_id)
+            .is_some_and(|&until| now < until)
+    }
+
+    /// A non-infrastructure outcome breaks the consecutive-failure streak.
+    pub fn record_worker_outcome(&self, worker_id: &str, infra_failure: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        let count = guard.consecutive_infra_failures.entry(worker_id.to_string()).or_default();
+        if infra_failure {
+            *count += 1;
+            if *count >= 3 {
+                // Release the lock before using the shared cooldown helper.
+                *count = 0;
+                drop(guard);
+                self.mark_worker_degraded(worker_id, 600);
+            }
+        } else {
+            *count = 0;
+        }
     }
 
     pub fn select_best_worker(&self) -> Option<DiscoveredWorker> {
@@ -491,6 +548,7 @@ impl Registry {
             .workers
             .iter()
             .filter(|w| !guard.down_workers.contains(&w.id))
+            .filter(|w| !guard.worker_cooldowns.get(&w.id).is_some_and(|until| now_sec() < *until))
             .filter(|w| w.cost_tier != KeyCostTier::MeteredPaid)
             .collect();
 
@@ -513,7 +571,8 @@ impl Registry {
             .workers
             .iter()
             .filter(|w| {
-                if guard.down_workers.contains(&w.id) {
+                if guard.down_workers.contains(&w.id)
+                    || guard.worker_cooldowns.get(&w.id).is_some_and(|until| now < *until) {
                     return false;
                 }
                 let Some(slot) = &w.key_name else {
@@ -779,6 +838,40 @@ mod tests {
             stores: vec![],
             keychain_slots: vec![],
         }
+    }
+
+    #[test]
+    fn infra_streak_cools_worker_and_all_selection_paths_recover_after_expiry() {
+        let disc = sample_discovery();
+        let cfg = Config::default();
+        let reg = Registry::new(&disc, &cfg);
+        for _ in 0..2 { reg.record_worker_outcome("pi:groq", true); }
+        assert!(!reg.is_worker_in_cooldown("pi:groq"));
+        reg.record_worker_outcome("pi:groq", true);
+        assert!(reg.is_worker_in_cooldown("pi:groq"));
+        assert!(reg.is_worker_down("pi:groq"));
+        let until = reg.inner.lock().unwrap().worker_cooldowns["pi:groq"];
+        assert!((599.0..=600.0).contains(&(until - now_sec())));
+        reg.refresh(&disc, &cfg);
+        assert!(reg.is_worker_in_cooldown("pi:groq"));
+        assert_ne!(reg.select_best_worker_excluding_tier(None, false).unwrap().id, "pi:groq");
+        reg.mark_worker_down("pi:nim", true);
+        assert!(reg.select_best_worker().is_none());
+        assert!(reg.find_fallback_worker(&BTreeSet::new(), Some("groq")).is_none());
+        reg.inner.lock().unwrap().worker_cooldowns.insert("pi:groq".into(), now_sec() - 1.0);
+        assert!(!reg.is_worker_in_cooldown("pi:groq"));
+        assert_eq!(reg.select_best_worker_excluding_tier(None, false).unwrap().id, "pi:groq");
+    }
+
+    #[test]
+    fn non_infra_outcomes_break_the_failure_streak() {
+        let reg = Registry::new(&sample_discovery(), &Config::default());
+        for _ in 0..2 { reg.record_worker_outcome("pi:groq", true); }
+        reg.record_worker_outcome("pi:groq", false);
+        for _ in 0..2 { reg.record_worker_outcome("pi:groq", true); }
+        assert!(!reg.is_worker_in_cooldown("pi:groq"));
+        reg.record_worker_outcome("pi:groq", true);
+        assert!(reg.is_worker_in_cooldown("pi:groq"));
     }
 
     #[test]

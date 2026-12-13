@@ -86,3 +86,15 @@ Before marking a change done, check whether it alters any behavior described in 
 A change that touches `core/src/` behavior without touching the docs that describe it is not done. `./scripts/check.sh` runs the test/eval suite; doc sync is a manual gate you self-enforce before calling it complete.
 
 Worktree gate dependencies: root and depth-3 package directories borrow base `node_modules`; root `.venv` is linked and activated for gates. Gates set `CARGO_TARGET_DIR` to the base crate/workspace target (or a shared repo-hashed cache for other layouts). Dependency paths are excluded from review and applied diffs, including staged links.
+
+### Runtime worker failures (14 Dec 2026)
+
+Non-pinned runs retry once on the next eligible worker for `upstream_400_tool_schema`,
+`provider_400`, `provider_502`, `rate_limited_429`, `key_cooling`, and `execution_timeout`,
+respecting paid approval. The replacement run records `failover_from`; the original keeps
+its failure and links the replacement in its steps. CLI/MCP, graph and overnight completion
+consumers follow the replacement result; local CLI waits allow both attempts plus cleanup.
+Three consecutive infrastructure failures
+exclude a worker for 10 minutes and mark it unhealthy in snapshots. Other outcomes reset
+the streak; cooldowns survive registry refresh but reset on daemon restart. Compact
+`lb_status` snapshots omit discovered host jobs; `detail=full` retains them.
