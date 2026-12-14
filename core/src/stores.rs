@@ -130,13 +130,41 @@ fn walk_json(
     }
 }
 
+pub(crate) fn text_entry(line: &str) -> Option<(&str, &str, char)> {
+    let position = line.find(['=', ':'])?;
+    let delimiter = line.as_bytes()[position] as char;
+    Some((&line[..position], &line[position + 1..], delimiter))
+}
+
+/// Decode literal credential fields without expanding variables or executing shell syntax.
+pub(crate) fn text_value(raw: &str, delimiter: char) -> String {
+    let raw = raw.trim();
+    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return inner.to_string();
+    }
+    if delimiter == ':' {
+        if let Ok(value) = serde_json::from_str::<String>(raw) { return value; }
+    }
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut output = String::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' && chars.peek().is_some_and(|c| matches!(c, '\\' | '"' | '$' | '`')) {
+                output.push(chars.next().unwrap());
+            } else { output.push(c); }
+        }
+        return output;
+    }
+    raw.to_string()
+}
+
 fn scan_text(text: &str, source: &str, out: &mut Vec<StoreKey>) {
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((k, v)) = line.split_once('=').or_else(|| line.split_once(':')) else {
+        let Some((k, v, _)) = text_entry(line) else {
             continue;
         };
         let name = k.trim().trim_start_matches("export ").trim().trim_matches('"');
@@ -217,9 +245,9 @@ pub fn resolve_store_value(home: &Path, source: &str, name: &str) -> Option<Stri
     }
     for raw in text.lines() {
         let line = raw.trim();
-        if let Some((k, v)) = line.split_once('=') {
+        if let Some((k, v, delimiter)) = text_entry(line) {
             let key = k.trim().trim_start_matches("export ").trim();
-            let val = v.trim().trim_matches('"').trim_matches('\'');
+            let val = text_value(v, delimiter);
             if key == name && !val.is_empty() {
                 return Some(val.to_string());
             }

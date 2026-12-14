@@ -229,6 +229,23 @@ Creates a git worktree under `~/.lingonberry/worktrees/wt-<run_id>/`. Dispatch p
 - **Don't** expect agent auto-invocation — agents call tools explicitly.
 - **Don't** print or log key *values* — only key slot names (e.g., `NIM_1`).
 
+### Refresh rotated provider credentials
+
+Run `lingonberry-core keys refresh --dry-run` to list only slot names and
+`changed`/`unchanged` verdicts. Run `lingonberry-core keys refresh` to apply.
+The authenticated HTTP equivalent is `POST /api/keys/refresh` (preview:
+`POST /api/keys/refresh?dry_run=true`). Sources follow dispatch precedence:
+process environment, global environment files, then configured fnox profiles.
+Keychain labels/normalized slot suffixes and external worker field names match
+source names; unnamed fields use a provider source only when unique. Missing or
+ambiguous sources are unchanged. Existing JSON fields and env/YAML entries are
+preserved outside the changed values. Changed files (including Linux
+`secrets.env` and Keychain metadata) receive timestamped `.backup-*` copies,
+then same-directory atomic replacements with mode `0600`. Unchanged files are
+untouched. Keychain items use the OS update operation. Successful apply resets
+key cooldowns through the existing reset behavior; previews never reset them.
+Backups contain previous secrets; retain and protect them like the originals.
+
 ---
 
 ## 10. Quick Reference Card

@@ -132,7 +132,7 @@ pub fn known_provider(id: &str) -> Option<(&'static str, Option<&'static str>, O
 }
 
 /// Names from the `fnox list` table. The first column is the key name; values are never listed.
-fn parse_fnox_list(table: &str) -> Vec<String> {
+pub(crate) fn parse_fnox_list(table: &str) -> Vec<String> {
     table
         .lines()
         .filter_map(|l| l.split_whitespace().next())
@@ -217,7 +217,7 @@ pub fn env_files(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
-fn read_env_var_from_file(path: &Path, target_name: &str) -> Option<String> {
+pub(crate) fn read_env_var_from_file(path: &Path, target_name: &str) -> Option<String> {
     let content = fs::read_to_string(path).ok()?;
     for raw in content.lines() {
         let line = raw.trim();
@@ -226,7 +226,7 @@ fn read_env_var_from_file(path: &Path, target_name: &str) -> Option<String> {
         }
         if let Some((k, v)) = line.split_once('=') {
             let key_name = k.trim().strip_prefix("export ").unwrap_or(k.trim()).trim();
-            let val = v.trim().trim_matches('"').trim_matches('\'');
+            let val = crate::stores::text_value(v, '=');
             if key_name == target_name && !val.is_empty() {
                 if looks_secret(key_name) && val.len() >= 8 {
                     FNOX_RESOLVED

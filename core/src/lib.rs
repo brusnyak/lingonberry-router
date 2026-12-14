@@ -14,6 +14,8 @@ pub mod transcript_scan;
 pub mod hermes;
 pub mod hygiene;
 pub mod keychain;
+pub mod keys_refresh;
+pub mod secret_file;
 pub mod library;
 pub mod lint;
 pub mod mcp;

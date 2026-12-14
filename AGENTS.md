@@ -23,6 +23,7 @@ lingonberry-core run "Review auth guard" --worker pi:nim --model nvidia/nemotron
 | `brief "<task>" [--hook] [--rerank]` | Return `< 1.5 KB` top-3 matched skills/commands/hooks/loops/agents (or empty on abstain) |
 | `doctor` | Readiness + 24h per-worker health check (`exit 1` if configured workers cannot answer) |
 | `discover` | Print discovered agents, keys, providers, and workers |
+| `keys refresh [--dry-run]` | Re-sync persisted provider slots from configured fnox/environment sources; redacted preview, atomic 0600 file writes with timestamped backups, then key cooldown reset |
 | `route "<prompt>" [--read-only]` | Compute routing receipt (dry-run) |
 | `run "<prompt>" [--worker] [--model] [--gate]` | Execute task (`done` requires passing gate; ungated finishes as `unverified`) |
 | `do "<task>" [--read-only] [--gate] [--dry-run]` | Plain delegation: fills worker (`pi:nim`), isolated worktree, `test` gate, playbook |

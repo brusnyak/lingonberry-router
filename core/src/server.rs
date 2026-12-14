@@ -3721,6 +3721,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/load", get(get_load))
         .route("/keys/:name/reset", post(post_key_reset))
         .route("/api/keys/:name/reset", post(post_key_reset))
+        .route("/keys/refresh", post(post_keys_refresh))
+        .route("/api/keys/refresh", post(post_keys_refresh))
         .route("/api/keys/:name/rpm", post(post_key_rpm))
         .route("/runs", get(get_runs))
         .route("/api/runs", get(get_runs))
@@ -4402,6 +4404,31 @@ async fn post_key_reset(
         Json(serde_json::json!({ "ok": true, "snapshot": state.build_snapshot() })).into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct KeysRefreshQuery {
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn post_keys_refresh(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<KeysRefreshQuery>,
+) -> impl IntoResponse {
+    let cfg = state.config.lock().unwrap().clone();
+    let result = tokio::task::spawn_blocking(move || crate::keys_refresh::refresh(&cfg, query.dry_run)).await;
+    match result {
+        Ok(Ok(slots)) => {
+            if !query.dry_run {
+                let disc = state.discovery.lock().unwrap().clone();
+                for name in disc.keys.values().flatten() { state.registry.clear_cooldown(name); }
+            }
+            Json(serde_json::json!({"ok": true, "slots": slots})).into_response()
+        }
+        _ => (StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"ok": false, "error": "key refresh failed"}))).into_response(),
     }
 }
 
@@ -8076,7 +8103,7 @@ mod tests {
         let st = test_state();
         assert_ne!(st.proxy_token, st.api_token);
         let auth = format!("Bearer {}", st.proxy_token);
-        for (path, blocked) in [("/api/run", true), ("/api/jobs", true), ("/shutdown", true), ("/v1/chat/completions", false)] {
+        for (path, blocked) in [("/api/run", true), ("/api/keys/refresh", true), ("/api/jobs", true), ("/shutdown", true), ("/v1/chat/completions", false)] {
             let resp = build_router(st.clone())
                 .oneshot(
                     Request::builder()
@@ -8095,7 +8122,7 @@ mod tests {
 
     #[tokio::test]
     async fn mutating_routes_require_bearer_token() {
-        for path in ["/shutdown", "/kill/1", "/api/jobs/kill/1", "/api/run"] {
+        for path in ["/shutdown", "/kill/1", "/api/jobs/kill/1", "/api/run", "/api/keys/refresh", "/keys/refresh"] {
             let app = build_router(test_state());
             let resp = app
                 .oneshot(

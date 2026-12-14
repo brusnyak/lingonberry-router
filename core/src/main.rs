@@ -47,7 +47,7 @@ const HELP_COMMANDS: &str = "Commands by task:
  - Choose:     brief, skills, prompts, route
  - Run:        run, fanout, inspect, kill, do
  - Wire up:    init, self-config, delegate-gate, mcp, serve, trust
- - Diagnose:   doctor, discover, check, hygiene
+ - Diagnose:   doctor, discover, keys, check, hygiene
  - Improve:    hermes, graph, eval-chop";
 
 #[derive(Parser)]
@@ -116,6 +116,15 @@ enum PromptsSubcommand {
 }
 
 #[derive(Subcommand)]
+enum KeysSubcommand {
+    /// Refresh stored slots; preview emits only slot names and changed/unchanged verdicts
+    Refresh {
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum GraphSubcommand {
     /// Export a stored GraphBuilder DAG as Mermaid or DOT
     Export {
@@ -141,6 +150,11 @@ enum HermesSubcommand {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Re-sync persisted provider keys from configured fnox profiles and environment
+    Keys {
+        #[command(subcommand)]
+        command: KeysSubcommand,
+    },
     /// Initialize ~/.lingonberry/config.json, bearer token, mini-harness, and pi-rust proxy
     Init {
         #[arg(long)]
@@ -550,6 +564,41 @@ async fn main() -> Result<()> {
     lingonberry_core::discovery::ensure_tool_path();
     let cli = Cli::parse();
     match cli.command {
+        Commands::Keys { command: KeysSubcommand::Refresh { dry_run } } => {
+            let cfg = load_config()?;
+            let results = lingonberry_core::keys_refresh::refresh(&cfg, dry_run)?;
+            if !dry_run {
+                // Key cooldowns live in the daemon. Reuse its authenticated reset route.
+                let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(2)).build()?;
+                let token = match std::env::var("LINGONBERRY_API_TOKEN").ok().filter(|v| !v.trim().is_empty()) {
+                    Some(token) => Some(token),
+                    None => match std::fs::read_to_string(api_token_path()) {
+                        Ok(token) => Some(token),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(_) => anyhow::bail!("keys refreshed, but cannot read owner token for cooldown reset"),
+                    },
+                };
+                if let Some(token) = token {
+                    let disc = scan_discovery();
+                    for name in disc.keys.values().flatten() {
+                        let mut url = reqwest::Url::parse(&format!("http://127.0.0.1:{}/api/keys/", cfg.port))?;
+                        url.path_segments_mut().map_err(|_| anyhow::anyhow!("invalid daemon URL"))?.pop_if_empty().push(name).push("reset");
+                        match client.post(url).bearer_auth(token.trim()).send().await {
+                            Ok(response) if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND => {},
+                            Ok(_) => anyhow::bail!("keys refreshed, but daemon rejected cooldown reset"),
+                            Err(e) if e.is_connect() => break, // No running daemon means no live cooldowns.
+                            Err(_) => anyhow::bail!("keys refreshed, but daemon cooldown reset failed"),
+                        }
+                    }
+                } else {
+                    match client.get(format!("http://127.0.0.1:{}/health", cfg.port)).send().await {
+                        Err(e) if e.is_connect() => {},
+                        _ => anyhow::bail!("keys refreshed, but owner token unavailable for daemon cooldown reset"),
+                    }
+                }
+            }
+            for result in results { println!("{} {}", result.slot, result.verdict); }
+        }
         Commands::Init { force, yes, wizard } => {
             let cfg_path = write_default_config(force)?;
             let _ = ensure_api_token()?;

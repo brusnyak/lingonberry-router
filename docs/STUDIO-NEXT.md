@@ -5,6 +5,46 @@ Superseded historical proposals and old specs live in [archive/](./archive/). Th
 
 ## Product Contract (Locked 7 Dec 2026)
 
+### Provider key refresh (14 Dec 2026, implementation contract)
+
+Problem/user/evidence: rotating fnox/environment keys leaves provider settings
+and worker stores stale; only cooldown reset exists. Implement `keys refresh
+[--dry-run]` and authenticated `POST /api/keys/refresh`. Match existing Keychain
+labels/slot suffixes and worker fields to configured sources; use a provider
+fallback only when a single source exists. Missing/ambiguous sources remain
+unchanged. Never output values, prefixes or hashes. Compare SHA-256 in memory,
+skip unchanged slots, back up overwritten files and replace via same-directory
+0600 temp files and rename. Reset key cooldowns after success, never in dry-run.
+Acceptance: fake-value tempdir tests for redaction, atomic replacement, backups,
+unchanged files; full core cargo test. No live credential changes, commits/pushes.
+
+Implemented: shared refresh service, CLI and authenticated HTTP aliases; fnox
+profiles/config and process/global env sources; provider/account-safe matching;
+Keychain OS updates, Linux fallback and metadata backups, external JSON/env/YAML
+updates. Text values round-trip without shell expansion. CLI reaches the running
+daemon through authenticated reset routes; missing owner auth is an error when
+a daemon is online. Dry-run has no writes or cooldown resets.
+
+Validation: `cargo test --manifest-path core/Cargo.toml --test keys_refresh`
+passes both isolated CLI/HTTP tests using fake fnox/environment/store values.
+Focused library commands with filters `keys_refresh`, `secret_file::tests`,
+`keychain::tests::linux_fallback`, `mutating_routes_require_bearer_token`, and
+`proxy_token_cannot_reach_owner_routes` pass (5, 6, 1, 1, 1 tests respectively).
+`git diff --check` passes. No live credentials were refreshed.
+
+Open: full `cargo test --manifest-path core/Cargo.toml` finished with 270 passed,
+3 failed, 2 ignored (exit 101), blocked by the same
+three existing nested Seatbelt failures documented below:
+`mcp_fanout_and_run_honor_explicit_worker_and_model_or_reject`,
+`read_only_profile_blocks_writes_in_the_worktree`,
+`seatbelt_profile_parses_and_denies_fake_credential_reads`.
+The requested outside-sandbox rerun was rejected with `approval request failed`.
+Ticket creation also failed on the vault's `.ticket.lock` write, and escalation
+returned `approval request failed`; no ticket was created. Exact blocked command:
+`/Users/yegor/.claude/scripts/ticket open --title 'Lingonberry keys refresh with atomic backups and redacted dry-run' --agent codex --model gpt-6 --scope 'core keys refresh CLI and HTTP; fake-value tests; docs; no live credential mutation, commit or push' --area lingonberry`.
+Completion remains partial until the full suite and required ticket log can run
+with the necessary host/vault permissions. No tests were skipped to claim green.
+
 1. **CLI-First Control Plane (`lingonberry` / `lingonberry-core`):** Owns 100% of setup, MCP/hook wiring, Keychain/key slots, context hygiene (`check`), asset lookup (`brief` / `skills` / `prompts`), gated execution (`run` / `fanout`), and debugging (`doctor` / `inspect` / `kill`).
 2. **Menu Bar (`LingonberryBar`) = Pure Oversight + Minimal Analytics:** Oversees live orchestration (`Caller -> Router -> Worker`), session state & execution (gate verdict, worktree diff, kill/apply), **full selection & load** (**skill, command, hook, loop, prompt** — what was matched, loaded/read, used, or abstained), and minimal analytics (24h worker pass rate, selection funnel, key headroom). Setup wizards, Kiro specs, overnight tickets, and Hermes proposal clutter are out of scope.
 3. **Parent Objective (GitHub Issue #16):** Dry-run `lb_plan` task compiler remains the structural target once the core selection, MCP adoption, and delegation loops below pass their gates. No dispatch from plans (`lb_run` and `lb_fanout` stay separate).

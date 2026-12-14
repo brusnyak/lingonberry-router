@@ -149,6 +149,7 @@ Verified: graph builder tests, server graph create/pause/resume roundtrip, MCP f
 | `init [--force] [--yes] [--wizard]` | Create config, token, mini-harness, pi proxy |
 | `doctor [--strict] [--cwd <path>]` | Read-only health check |
 | `discover [--cwd <path>] [--profile <name>]` | Print discovered agents, keys, providers, workers |
+| `keys refresh [--dry-run]` | Sync persisted provider slots from configured fnox profiles and environment; reset live daemon key cooldowns after success |
 | `route <prompt> [--phase plan] [--caller <name>] [--worktree] [--cwd <path>] [--profile <name>]` | Dry-run routing receipt |
 | `run <prompt> [--worker <id>] [--caller <name>] [--worktree] [--live-api] [--model <id>] [--gate <preset>] [--approve] [--read-only] [--spec <id>] [--sandbox <tier>] [--cwd <path>] [--profile <name>]` | Execute one task |
 | `fanout <p1> <p2> … [--model <id>] [--caller <name>] [--gate <preset>] [--worktree] [--approve] [--cwd <path>] [--profile <name>]` | Parallel dispatch |
