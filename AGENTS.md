@@ -96,7 +96,7 @@ its failure and links the replacement in its steps. CLI/MCP, graph and overnight
 consumers follow the replacement result; local CLI waits allow both attempts plus cleanup.
 Three consecutive infrastructure failures
 exclude a worker for 10 minutes and mark it unhealthy in snapshots. Other outcomes reset
-the streak; cooldowns survive registry refresh but reset on daemon restart. Compact
+the streak; cooldowns survive registry refresh and daemon restart via SQLite. Compact
 `lb_status` snapshots omit discovered host jobs; `detail=full` retains them.
 
 
@@ -109,3 +109,12 @@ worktree (even with no diff), and save a partial binary patch under
 `~/.lingonberry/patches/`; errors distinguish `execution_stall` from `execution_cap`.
 They are held for review rather than automatically retried. CLI and graph waits
 allow the watchdog budget and bounded cleanup.
+
+Run submission (CLI, `lb_run`, `lb_fanout`) rejects verification pipelines ending in
+`tail`, `head`, `grep`, or `cat` because they can mask the command's exit code. Use
+the bare gate command or `set -o pipefail; command | tail -6`. Write runs in isolated
+worktrees warn when the prompt names dirty or untracked base files: workers see HEAD
+only. The warning is saved in run steps, exposed as `warnings` in compact results,
+and printed on CLI stderr. Worker cooldowns are saved in SQLite by worker ID and
+expiry time, loaded on registry creation/refresh, and expired rows are removed;
+cooldowns therefore survive daemon restarts and one-shot CLI calls.

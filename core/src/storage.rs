@@ -481,6 +481,23 @@ fn matches_field_term(
 }
 
 impl SqliteStore {
+    pub fn save_worker_cooldown(&self, worker_id: &str, cooling_until: f64) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO worker_cooldowns(worker_id, cooling_until) VALUES (?1, ?2)
+             ON CONFLICT(worker_id) DO UPDATE SET cooling_until = MAX(cooling_until, excluded.cooling_until)",
+            params![worker_id, cooling_until],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_worker_cooldowns(&self, now: f64) -> Result<BTreeMap<String, f64>> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM worker_cooldowns WHERE cooling_until <= ?1", params![now])?;
+        let mut stmt = conn.prepare("SELECT worker_id, cooling_until FROM worker_cooldowns")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<BTreeMap<String, f64>>>()?)
+    }
+
     pub fn open_default() -> Result<Self> {
         let dir = lingonberry_home();
         fs::create_dir_all(&dir)?;
@@ -507,6 +524,10 @@ impl SqliteStore {
         );
         conn.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS worker_cooldowns (
+                worker_id TEXT PRIMARY KEY,
+                cooling_until REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY,
                 created_at TEXT NOT NULL,

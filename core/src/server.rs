@@ -210,7 +210,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: Config, discovery: DiscoveryData, store: SqliteStore) -> Self {
-        let registry = Registry::new(&discovery, &config);
+        let registry = Registry::with_store(&discovery, &config, store.clone());
         let mut telemetry = VecDeque::with_capacity(36);
         let sys = collect_system_info();
         let now = now_sec();
@@ -1303,6 +1303,11 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
         failed
     };
 
+    if let Some(error) = effective_gate.as_deref().and_then(|gate| crate::harness::validate_verification_gate(gate).err()) {
+        return make_rejected_run("gate_guard".into(), None, None, RunState::Failed,
+            Some("invalid_gate".into()), "Unsafe verification gate rejected".into(), error);
+    }
+
     let selected_sandbox = match selected_sandbox_res {
         Ok(tier) => tier,
         Err(reason) => {
@@ -1694,6 +1699,21 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
 
     let key_name = guard.as_ref().map(|g| g.key_name().to_string());
     let mut full_steps = steps;
+    if effective_worktree {
+        let base = cwd_path.clone().or_else(|| std::env::current_dir().ok());
+        if let Some(base) = base {
+            let warning = match crate::harness::dirty_prompt_paths(&base, &opts.prompt) {
+                Ok(paths) if !paths.is_empty() => Some(format!(
+                    "Named base files have uncommitted changes or are untracked: {}. Workers see only HEAD in isolated worktrees; these local versions are invisible to the worker.", paths.join(", "))),
+                Ok(_) => None,
+                Err(error) => Some(error),
+            };
+            if let Some(detail) = warning {
+                full_steps.push(SessionStep { ts: now + 0.2, stage: "base_files_warning".into(),
+                    title: "Base file visibility warning".into(), detail, tone: "warning".into() });
+            }
+        }
+    }
     full_steps.push(SessionStep {
         ts: now + 0.25,
         stage: "routed".into(),
@@ -6151,7 +6171,7 @@ async fn get_doctor(
     } else {
         state.discovery.lock().unwrap().clone()
     };
-    let reg = Registry::new(&disc, &cfg);
+    let reg = Registry::with_store(&disc, &cfg, state.store.clone());
     let workers = reg.list_workers();
     let readiness = build_readiness_report_with_store(&disc, &cfg, &state.store);
     let config_valid = validate_config(&cfg).is_ok();
@@ -7372,6 +7392,46 @@ mod tests {
                 assert!(!text.contains(token), "file-backed token leaked");
             }
             assert!(text.contains("[REDACTED:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn submission_rejects_masked_gate_for_run_and_fanout() {
+        let st = test_state();
+        let run = dispatch_run_async(st.clone(), DispatchOptions {
+            prompt: "Check status".into(), gate_cmd: Some("false | tail -6".into()), ..Default::default()
+        });
+        assert_eq!(run.failure_class.as_deref(), Some("invalid_gate"));
+        assert_eq!(run.state, RunState::Failed);
+        assert!(run.pid.is_none());
+        let (_, runs) = dispatch_fanout_batch(st, FanoutRequest {
+            prompts: vec!["a".into(), "b".into()], gate: Some("false | cat".into()), ..Default::default()
+        });
+        assert!(runs.iter().all(|r| r.failure_class.as_deref() == Some("invalid_gate")));
+    }
+
+    #[tokio::test]
+    async fn submission_exposes_dirty_base_warning_only_for_write_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(dir.path()).status().unwrap().success());
+        std::fs::write(dir.path().join("local.rs"), "local").unwrap();
+        let st = failover_test_state();
+        for (read_only, worktree) in [(false, true), (true, true), (false, false)] {
+            let run = dispatch_run_async(st.clone(), DispatchOptions {
+                prompt: "Summarize local.rs".into(), worker_id: Some("pi:nim".into()),
+                cwd: Some(dir.path().display().to_string()), read_only, use_worktree: worktree,
+                allow_keys: true, simulate_fault: Some("none".into()), gate_cmd: Some("none".into()),
+                ..Default::default()
+            });
+            assert_eq!(run.state, RunState::Running, "{run:?}");
+            let stored = st.store.get_run(&run.id).unwrap();
+            let warnings: Vec<_> = stored.steps.iter().filter(|s| s.stage == "base_files_warning").collect();
+            assert_eq!(warnings.len(), usize::from(!read_only && worktree));
+            let compact = crate::mcp::compact_run(&stored);
+            assert_eq!(compact["warnings"].as_array().unwrap().len(), warnings.len());
+            if !warnings.is_empty() {
+                assert!(warnings[0].detail.contains("local.rs") && warnings[0].detail.contains("HEAD"));
+            }
         }
     }
 

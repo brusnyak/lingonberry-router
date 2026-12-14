@@ -50,6 +50,7 @@ pub struct RegistryInner {
 #[derive(Clone)]
 pub struct Registry {
     inner: Arc<Mutex<RegistryInner>>,
+    store: Option<crate::storage::SqliteStore>,
 }
 
 pub struct LeaseGuard {
@@ -133,6 +134,13 @@ fn build_key_state(
 }
 
 impl Registry {
+    pub fn with_store(discovery: &DiscoveryData, cfg: &Config, store: crate::storage::SqliteStore) -> Self {
+        let mut registry = Self::new(discovery, cfg);
+        registry.store = Some(store);
+        registry.refresh(discovery, cfg);
+        registry
+    }
+
     pub fn new(discovery: &DiscoveryData, cfg: &Config) -> Self {
         let excluded: BTreeSet<&str> = cfg.excluded_agents.iter().map(String::as_str).collect();
         let mut workers: Vec<DiscoveredWorker> = build_workers(discovery)
@@ -166,6 +174,7 @@ impl Registry {
         }
 
         Self {
+            store: None,
             inner: Arc::new(Mutex::new(RegistryInner {
                 workers,
                 keys,
@@ -212,7 +221,19 @@ impl Registry {
         guard.cooldown_s = cfg.cooldown_s;
         guard.max_inflight = cfg.max_inflight_per_key;
         guard.default_worker = cfg.default_worker.clone();
-        // Preserve existing worker cooldowns on refresh
+        let now = now_sec();
+        guard.worker_cooldowns.retain(|_, until| *until > now);
+        if let Some(store) = &self.store {
+            match store.load_worker_cooldowns(now) {
+                Ok(cooldowns) => {
+                    for (id, until) in cooldowns {
+                        let entry = guard.worker_cooldowns.entry(id).or_insert(until);
+                        *entry = entry.max(until);
+                    }
+                }
+                Err(error) => eprintln!("worker cooldown reload failed: {error}"),
+            }
+        }
 
         let mut live_names = BTreeSet::new();
         for (provider, names) in &discovery.keys {
@@ -509,7 +530,13 @@ impl Registry {
     pub fn mark_worker_degraded(&self, worker_id: &str, cooldown_s: u64) {
         let mut guard = self.inner.lock().unwrap();
         let until = now_sec() + cooldown_s as f64;
-        guard.worker_cooldowns.insert(worker_id.to_string(), until);
+        let until = *guard.worker_cooldowns.entry(worker_id.to_string())
+            .and_modify(|previous| *previous = previous.max(until)).or_insert(until);
+        if let Some(store) = &self.store {
+            if let Err(error) = store.save_worker_cooldown(worker_id, until) {
+                eprintln!("worker cooldown persistence failed: {error}");
+            }
+        }
     }
 
     /// Check if a worker is currently in cooldown.
@@ -813,6 +840,24 @@ impl Registry {
 mod tests {
     use super::*;
     use crate::types::Provider;
+
+    #[test]
+    fn worker_cooldowns_persist_reload_and_expire() {
+        let store = crate::storage::SqliteStore::open_in_memory().unwrap();
+        let disc = sample_discovery();
+        let cfg = Config::default();
+        let first = Registry::with_store(&disc, &cfg, store.clone());
+        first.mark_worker_degraded("pi:groq", 600);
+        let second = Registry::with_store(&disc, &cfg, store.clone());
+        assert!(second.is_worker_down("pi:groq"));
+        first.mark_worker_degraded("pi:nim", 600);
+        second.refresh(&disc, &cfg);
+        assert!(second.is_worker_in_cooldown("pi:nim"));
+        store.save_worker_cooldown("expired", now_sec() - 1.0).unwrap();
+        second.refresh(&disc, &cfg);
+        assert!(!store.load_worker_cooldowns(now_sec()).unwrap().contains_key("expired"));
+        assert!(!second.is_worker_in_cooldown("expired"));
+    }
 
     fn sample_discovery() -> DiscoveryData {
         let mut keys = BTreeMap::new();

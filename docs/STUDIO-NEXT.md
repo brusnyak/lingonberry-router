@@ -44,6 +44,43 @@ regression and ticket logging can run. Required ticket command:
 `/Users/yegor/.claude/scripts/ticket open --title 'Progress-aware execution deadline and partial-work recovery' --agent codex --model GPT-6 --scope lingonberry-router`.
 No deployment or installed binary update was performed.
 
+### Submission reliability (14 Dec 2026, local worktree)
+
+Problem/user/evidence: CLI and MCP callers can mask a failing gate with a final
+output-filter pipeline, name base files absent from HEAD worktrees, or lose worker
+cooldowns between one-shot CLI processes. Scope: a shared submission gate validator,
+a warning step for named dirty/untracked paths in write worktree runs, and SQLite
+worker cooldown persistence loaded on registry refresh. Acceptance: focused unit
+regressions (temporary Git repo and in-memory SQLite), Rust test/build gate, doc sync.
+Implemented all three: shared gate rejection before worker launch, persisted warning
+steps plus compact `warnings` and CLI stderr, and SQLite cooldown upsert/reload/expiry.
+Validation:
+- `cargo test --locked --manifest-path core/Cargo.toml --lib -- --test-threads=1
+  --skip openrouter_proxy_gates_the_requested_model
+  --skip mcp_fanout_and_run_honor_explicit_worker_and_model_or_reject
+  --skip read_only_profile_blocks_writes_in_the_worktree
+  --skip seatbelt_profile_parses_and_denies_fake_credential_reads`: 253 passed,
+  2 ignored, 4 filtered, including all seven new regressions.
+- `cargo test --locked --manifest-path core/Cargo.toml --bin lingonberry-core`:
+  3 passed. `cargo build --locked --manifest-path core/Cargo.toml` and
+  `git diff --check` passed.
+- Initial unfiltered serial library run: 250 passed, 3 failed, 2 ignored. Failures
+  were the three excluded macOS worker/Seatbelt tests (`sandbox_apply: Operation
+  not permitted`, writable sandbox cannot write, profile cannot parse). The slow
+  proxy test passed there. Unsandboxed MCP regression retry was rejected by
+  automatic approval review (`approval request failed`); no alternate retry.
+- Isolated built CLI checks: `run 'Check status' --gate 'false | tail -6' --read-only`
+  exits 1 with the masking error and pipefail remedy. Separate `discover` and
+  `route 'Summarize status' --read-only` processes honored SQLite cooldown rows
+  and removed an expired row. All state was in temporary LINGONBERRY_HOME dirs.
+  CLI write-run stderr emitted the named-file/HEAD warning; successful worker
+  completion was unavailable (first fixture lacked HEAD; committed fixture then
+  reached a Codex app-server sandbox denial). No further attempts on this path.
+- Synced AGENTS.md, WORKFLOW.md and ARCHITECTURE_STATE.md. No install or push.
+Open: host sandbox verification and required ticket logging/close-out remain blocked.
+Ticket creation blocked by automatic approval review (`approval request failed`):
+`/Users/yegor/.claude/scripts/ticket open --title 'Lingonberry gate validation, dirty prompt warnings and persistent cooldowns' --agent codex --model gpt-6 --scope 'Three reliability fixes in core with tests and documentation sync' --area Lingonberry`.
+
 ### Runtime worker reliability (14 Dec 2026, local worktree)
 
 - Problem/user/evidence: routed callers could stop on transient provider failures, and status
@@ -58,7 +95,7 @@ No deployment or installed binary update was performed.
   CLI waits allow both attempts and bounded cleanup.
 - Three consecutive infrastructure failures cool a worker for 600 seconds. Other outcomes reset
   the streak. Selection excludes cooling workers and snapshots report them unhealthy. Cooldowns
-  survive registry refresh, expire automatically, and are in-memory (daemon restart resets them).
+  survive registry refresh, expire automatically, and persist in SQLite across daemon restarts and one-shot CLI calls.
 - Compact MCP snapshots omit discovered host jobs; full snapshots retain them.
 - Acceptance: unit tests cover six failure classes, pinning, one retry, paid approval, cooldown
   threshold/reset/expiry/selection/health, and a <10 KB compact snapshot with 300 host jobs.

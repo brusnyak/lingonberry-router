@@ -260,6 +260,8 @@ pub fn compact_run(run: &Run) -> Value {
         "gate_passed": run.gate_passed,
         "elapsed_ms": run.elapsed_ms,
         "error": tail(&run.error, 400),
+        "warnings": run.steps.iter().filter(|s| s.stage == "base_files_warning")
+            .map(|s| s.detail.as_str()).collect::<Vec<_>>(),
         "output_tail": tail(&run.output, 1200),
         "worktree_path": run.worktree_path,
         "worktree_status": run.worktree_status,
@@ -565,7 +567,7 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                 } else {
                     state.discovery.lock().unwrap().clone()
                 };
-                let reg = Registry::new(&disc, &cfg);
+                let reg = Registry::with_store(&disc, &cfg, state.store.clone());
                 let receipt = route_prompt_with_context_mode(
                     prompt,
                     phase,
@@ -852,7 +854,7 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                     } else {
                         state.discovery.lock().unwrap().clone()
                     };
-                    let reg = Registry::new(&disc, &cfg);
+                    let reg = Registry::with_store(&disc, &cfg, state.store.clone());
                     json!({
                         "scope": scope,
                         "discovery": disc,
@@ -1371,6 +1373,22 @@ mod tests {
         let hermes_payload: Value =
             serde_json::from_str(hermes_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(hermes_payload["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn mcp_submission_rejects_masked_verification_gates() {
+        let st = AppState::new(Config::default(), DiscoveryData {
+            agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(),
+            library_dirs: vec![], ssh_hosts: vec![], git_projects: vec![],
+            browsers: vec![], stores: vec![], keychain_slots: vec![],
+        }, SqliteStore::open_in_memory().unwrap());
+        let run = call_mcp_tool("lb_run", &json!({"prompt": "Check status", "gate": "false | tail -6", "wait_ms": 0}), &st).await;
+        assert_eq!(run["ok"], false);
+        assert_eq!(run["failure_class"], "invalid_gate");
+        let fanout = call_mcp_tool("lb_fanout", &json!({"prompts": ["a", "b"], "gate": "false | cat", "wait_ms": 0}), &st).await;
+        let runs = fanout["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|r| r["failure_class"] == "invalid_gate"));
     }
 
     #[tokio::test]

@@ -1141,6 +1141,84 @@ pub fn default_gate(cwd: &Path) -> GateOutcome {
 
 /// Executes a real verification gate command in `cwd`.
 /// Never marks `passed` without an actual exit code 0 execution.
+/// Reject common output filters that hide the status of the verification command.
+/// Quotes and escapes are tracked so literal pipes are not mistaken for pipelines.
+pub fn validate_verification_gate(gate: &str) -> Result<(), String> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut last_pipe = None;
+    let mut statement_start = 0;
+    let mut pipefail = false;
+    let mut chars = gate.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if escaped { escaped = false; continue; }
+        if c == '\\' && quote != Some('\'') { escaped = true; continue; }
+        if let Some(q) = quote {
+            if c == q { quote = None; }
+            continue;
+        }
+        if c == '\'' || c == '"' { quote = Some(c); continue; }
+        if c == ';' || c == '\n' {
+            let words: Vec<_> = gate[statement_start..i].split_whitespace().collect();
+            if words == ["set", "-o", "pipefail"] { pipefail = true; }
+            if words == ["set", "+o", "pipefail"] { pipefail = false; }
+            statement_start = i + c.len_utf8();
+        }
+        if c == '|' {
+            if chars.peek().is_some_and(|(_, next)| *next == '|') {
+                chars.next();
+                last_pipe = None;
+            } else {
+                last_pipe = Some((i + 1, pipefail));
+            }
+        }
+    }
+    if let Some((start, protected)) = last_pipe {
+        let command = gate[start..].trim().split_whitespace().next().unwrap_or("");
+        let command = command.trim_end_matches(';').trim_matches(['\'', '"']);
+        let command = command.rsplit('/').next().unwrap_or(command);
+        if !protected && matches!(command, "tail" | "head" | "grep" | "cat") {
+            return Err(format!("verification gate ends in a pipe to {command}, which masks the verification command's exit code; use a bare command or prefix it with `set -o pipefail;`"));
+        }
+    }
+    Ok(())
+}
+
+/// Pure matching helper; callers supply Git's dirty paths relative to the repository root.
+fn named_dirty_paths(prompt: &str, paths: &[String], root: &Path, cwd: &Path) -> Vec<String> {
+    fn named(prompt: &str, path: &str) -> bool {
+        if path.is_empty() { return false; }
+        let path_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/');
+        prompt.match_indices(path).any(|(i, _)| {
+            let suffix = &prompt[i + path.len()..];
+            let sentence_end = suffix.starts_with('.')
+                && !suffix[1..].chars().next().is_some_and(path_char);
+            !prompt[..i].chars().next_back().is_some_and(path_char)
+                && (sentence_end || !suffix.chars().next().is_some_and(path_char))
+        })
+    }
+    let mut out: Vec<_> = paths.iter().filter(|path| {
+        let absolute = root.join(path);
+        named(prompt, path) || named(prompt, &format!("./{path}"))
+            || named(prompt, &absolute.to_string_lossy())
+            || absolute.strip_prefix(cwd).ok().is_some_and(|p| {
+                named(prompt, &p.to_string_lossy()) || named(prompt, &format!("./{}", p.display()))
+            })
+    }).cloned().collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn dirty_prompt_paths(cwd: &Path, prompt: &str) -> Result<Vec<String>, String> {
+    let Some(root) = git_repo_root(cwd) else { return Ok(Vec::new()); };
+    let output = Command::new("git").args(["status", "--porcelain", "-z", "-uall"])
+        .current_dir(&root).output().map_err(|e| format!("git status failed: {e}"))?;
+    if !output.status.success() { return Err("git status failed; base file visibility could not be checked".into()); }
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    Ok(named_dirty_paths(prompt, &parse_porcelain_z(&output.stdout), &root, &cwd))
+}
+
 pub fn execute_verification_gate(gate_spec: Option<&str>, cwd: &Path) -> GateOutcome {
     let Some(spec) = gate_spec.map(str::trim).filter(|s| !s.is_empty() && *s != "none") else {
         return GateOutcome {
@@ -1296,6 +1374,48 @@ pub fn execute_verification_gate(gate_spec: Option<&str>, cwd: &Path) -> GateOut
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gate_pipeline_validation() {
+        for gate in ["cargo test | tail -6", "false|head", "test | grep ok", "false | /bin/cat", "false | tail -6;"] {
+            let error = validate_verification_gate(gate).unwrap_err();
+            assert!(error.contains("exit code") && error.contains("set -o pipefail;"));
+        }
+        for gate in ["cargo test", "test", "set -o pipefail; cargo test | tail -6", "printf 'a | cat'", "echo pipefail; false | cat"] {
+            assert_eq!(validate_verification_gate(gate).is_ok(), !gate.starts_with("echo pipefail"), "{gate}");
+        }
+    }
+
+    #[test]
+    fn dirty_path_matching_handles_absolute_subdirectory_and_boundaries() {
+        let paths = vec!["src/file.rs".into(), "src/renamed.rs".into()];
+        let root = Path::new("/repo");
+        let cwd = root.join("src");
+        for prompt in ["Fix /repo/src/file.rs", "Fix `./file.rs`", "Fix src/file.rs."] {
+            assert_eq!(named_dirty_paths(prompt, &paths, root, &cwd), vec!["src/file.rs"]);
+        }
+        assert!(named_dirty_paths("Fix src/file.rs.bak and src/myfile.rs", &paths, root, &cwd).is_empty());
+    }
+
+    #[test]
+    fn dirty_prompt_paths_from_temp_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git").args(args).current_dir(dir.path()).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        for path in ["modified.rs", "staged.rs", "clean.rs"] { std::fs::write(dir.path().join(path), "base").unwrap(); }
+        git(&["add", "."]);
+        git(&["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base"]);
+        std::fs::write(dir.path().join("modified.rs"), "dirty").unwrap();
+        std::fs::write(dir.path().join("staged.rs"), "staged").unwrap();
+        git(&["add", "staged.rs"]);
+        std::fs::write(dir.path().join("new file.rs"), "new").unwrap();
+        let paths = dirty_prompt_paths(dir.path(), "Fix `modified.rs`, staged.rs and 'new file.rs'; clean.rs too").unwrap();
+        assert_eq!(paths, vec!["modified.rs", "new file.rs", "staged.rs"]);
+        assert!(dirty_prompt_paths(dir.path(), "Fix unrelated.rs and unmodified.rs").unwrap().is_empty());
+    }
+
     #[test]
     fn git_clean_gate_fails_on_dirty_repo() {
         let dir = std::env::temp_dir().join(format!("lb-gate-{}", std::process::id()));

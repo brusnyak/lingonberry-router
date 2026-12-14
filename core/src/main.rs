@@ -501,6 +501,9 @@ async fn run_subcommand(
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     }
     let final_run = state.get_run_result(&run.id).unwrap_or(run);
+    for step in final_run.steps.iter().filter(|s| s.stage == "base_files_warning") {
+        eprintln!("warning: {}", step.detail);
+    }
     match final_run.state {
         RunState::Done => {
             if let Some(output) = &final_run.output {
@@ -641,7 +644,7 @@ async fn main() -> Result<()> {
                 scan_discovery()
             };
             let _ = index_skill_catalog(&cfg, &disc, cwd_path.as_deref(), &store);
-            let reg = Registry::new(&disc, &cfg);
+            let reg = Registry::with_store(&disc, &cfg, store.clone());
             let workers = reg.list_workers();
             let readiness = build_readiness_report_with_store(&disc, &cfg, &store);
             let token_ok = api_token_path().exists();
@@ -725,7 +728,7 @@ async fn main() -> Result<()> {
             } else {
                 scan_discovery()
             };
-            let reg = Registry::new(&disc, &cfg);
+            let reg = Registry::with_store(&disc, &cfg, store.clone());
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
@@ -753,7 +756,7 @@ async fn main() -> Result<()> {
             } else {
                 scan_discovery()
             };
-            let reg = Registry::new(&disc, &cfg);
+            let reg = Registry::with_store(&disc, &cfg, store.clone());
             let allow_paid = !cfg.paid_keys_require_approval;
             let receipt = route_prompt_with_context_mode(
                 &prompt,
