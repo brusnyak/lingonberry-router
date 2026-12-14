@@ -69,6 +69,15 @@ transactional installer. To install a previously built app without rebuilding:
 ./scripts/install_mac.sh --app "/path/to/Lingonberry Router.app"
 ```
 
+**Update from the menu bar.** Once an app with the button is installed, click **Update** in the
+popover header. It builds the local source tree (`$LINGONBERRY_SOURCE`, else
+`~/.lingonberry/source_root`, else `~/Developer/lingonberry-router`) into a staging directory with
+`./scripts/build_mac_app.sh --stage-only DIR`, then installs it with `scripts/install_app.sh`
+(verify, backup of the previous app, atomic swap, health check, rollback). It runs detached,
+because the app restarts; the log is `~/Library/Logs/Lingonberry-install.log`. The same flow runs
+from a terminal with `./scripts/install_rebuilt.sh`. It does not run the test suites (use
+`install_mac.sh` for that) and needs a toolchain with the Xcode license accepted.
+
 Packaging only: `./scripts/build_mac_app.sh --dmg`. CI exercises the installer
 transaction and builds/verifies the actual app and DMG. Release publication
 requires successful main CI for the exact tagged commit.
@@ -136,6 +145,43 @@ To minimize initial session context before testing locally on your Mac:
 | `pi:groq` | Groq | `llama-3.3-70b-versatile`, `llama-3.1-8b-instant` |
 | `pi:openrouter` | OpenRouter | `openrouter/auto` (`metered_paid`, requires `--approve`) |
 | `claude`, `codex`, `opencode`, `kilo`, `omp` | Local CLI agents | Own auth; use Lingonberry via `lingonberry check .` or MCP `lb_*` tools |
+
+### Run any agent: pinning and `custom_agents`
+
+Nothing is hard-coded to a vendor. Three ways to run something through the router:
+
+1. **Pin a built-in agent by id.** Agents listed in `excluded_agents` (default `claude`, `cline`) are never
+   chosen automatically, but `worker=claude` (optionally with `model=claude-opus-5-5`) runs them. `claude`
+   uses your setup-token from fnox (`CLAUDE_CODE_OAUTH_TOKEN`), passed only to that worker.
+2. **Define your own agent in `~/.lingonberry/config.json`.** Any command-line tool that takes a prompt:
+   ```json
+   "custom_agents": [
+     {"id": "aider", "bin": "aider", "args": ["--message", "{prompt}", "--yes"],
+      "model_args": ["--model", "{model}"], "read_only_args": ["--dry-run"],
+      "write_access": true, "cost_tier": "local", "pin_only": true}
+   ]
+   ```
+   `{prompt}`, `{model}` and `{cwd}` are substituted; if no `{prompt}` appears the prompt is appended.
+   `pin_only` (default `true`) means it only runs when you name it (`worker=aider`); set `false` to let
+   automatic routing use it. A missing executable is skipped, and an id never shadows a built-in agent.
+3. **Add an OpenAI-compatible provider.** `POST /api/keys/add` with `provider`, `api_key`, `base_url` and
+   `model` creates a `pi:<provider>` worker (a CLI form is still to do, see `docs/STUDIO-NEXT.md`).
+
+### Rotating provider keys: `keys refresh`
+
+```sh
+lingonberry-core keys refresh --dry-run   # slot names and changed/unchanged only, never a value
+lingonberry-core keys refresh             # re-sync from fnox/env, back up, write atomically (0600)
+```
+It updates the Keychain slots and the stores other agents read (for example the kilo store), compares
+SHA-256 digests in memory, skips unchanged slots and clears cooldowns afterwards. `POST /api/keys/refresh`
+does the same for the menu bar.
+
+### Discovery by other agents
+
+`GET /.well-known/mcp` (no token) returns the tool catalog and where the bearer token lives, so an MCP
+client such as Nina can find the router without hand-written config. The listener stays on loopback;
+remote clients reach it through an SSH tunnel or run the router on the same host.
 
 ---
 

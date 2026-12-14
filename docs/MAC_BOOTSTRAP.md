@@ -108,6 +108,6 @@ Once synced on macOS with at least one free key in **Menu Bar -> Setup -> Keys**
 Per project discipline, keep core routing frozen until local verification and 50 mixed smoke runs pass:
 
 1. **Measure Before/After Session Startup Tokens**: Compare initial Claude/Codex context token count before and after unbloating `CLAUDE.md` + archiving dormant skills into `~/.lingonberry/archive/skills/`.
-2. **Large Doc Section Splitting (`FEATURE_DESIGN.md`)**: If oversized rule files remain, split `CLAUDE.md` / `AGENTS.md` headings into cold-indexed skill chunks loaded on demand via `lb_skill`.
+2. **Large Doc Section Splitting (the removed FEATURE_DESIGN.md (git history))**: If oversized rule files remain, split `CLAUDE.md` / `AGENTS.md` headings into cold-indexed skill chunks loaded on demand via `lb_skill`.
 3. **Optional `--compact` Receipt Format & Web Dashboard Sync**: Once macOS + Rust core are rock-solid in daily use, optionally mirror the new Doctor/inspect views in the web UI (`src/client/`).
 

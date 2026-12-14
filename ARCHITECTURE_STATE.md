@@ -48,11 +48,11 @@ One local reasoning router for coding agents and free/local model pools on macOS
 |---|---------|--------|-------|
 | 4 | Capability-based routing | Implemented (`~/.lingonberry/capabilities.json`) | Done |
 | 5 | Graph orchestration | Implemented (`core/src/graph_builder.rs`, `server.rs`, `storage.rs`) | Done |
-| 6 | Hygiene cron | Research only (`core/DATA_HYGIENE_RESEARCH.md`) | Not implemented |
+| 6 | Hygiene cron | Research only (the removed research doc (git history)) | Not implemented |
 | 7 | Windows/Linux tray framework | Decision pending | `tray/` archived |
 
 ### Pre-existing uncommitted changes (not mine)
-`core/src/{agents, channels, config, discovery, mcp, server, storage}.rs` + Swift UI files. Per `NEXT-SESSION.md`, commit or stash before dispatching any build from a worktree.
+`core/src/{agents, channels, config, discovery, mcp, server, storage}.rs` + Swift UI files. Commit or stash before dispatching any build from a worktree.
 
 ---
 
@@ -253,14 +253,14 @@ python3 core/scripts/run_eval.py
 ### What needs decisions (open questions from SPEC-PLAN.md)
 1. Windows/Linux tray framework: `tray-rs`, `tauri`, or minimal webview? Recommendation: `tray-rs`.
 2. HTTP auth: required or optional for loopback? Recommendation: optional, read from env/file if present.
-3. Capability-based routing (research only) — not yet in code. Decide whether to implement Pattern 1/2 from `CAPABILITY_ROUTING_RESEARCH.md`.
+3. Capability-based routing (research only) — not yet in code. Decide whether to implement Pattern 1/2 from the removed research doc (git history).
 4. Hygiene cron (research only) — `launchd` LaunchAgent, 30-day retention, 7-day worktree prune, markdown dedup. Not yet implemented.
 
 ---
 
 ## 8. Recommended Order of Work (Part 0 → Part 1)
 
-Per `PLAN-injection.md` and `NEXT-SESSION.md`:
+Design notes (PLAN-injection.md, removed 14 Dec 2026, see git history):
 
 **Part 0 (useful without delegation):**
 1. ✅ Feature 0: Dedupe FTS rows — done
@@ -273,7 +273,7 @@ Per `PLAN-injection.md` and `NEXT-SESSION.md`:
 6. Capability-based routing (research → implementation)
 7. Hygiene cron (research → implementation)
 
-**Delegation packets** (from PLAN-injection.md):
+**Delegation packets** (from the removed PLAN-injection.md, see git history):
 - Packet A: steps 1-2 (core/src)
 - Packet B: step 3
 - Packet C: step 4 after A and B
@@ -306,7 +306,7 @@ Value-first adoption confirmed: claude discovers and calls `lb_brief`/`lb_skill`
 
 3. **Response size:** The search output currently includes full `payload_json`, `sha256`, `est_tokens`, `tags`. Trim to id/name/description/score/source_kind only. Approve?
 
-4. **Capability routing:** The research doc (`CAPABILITY_ROUTING_RESEARCH.md`) has full Rust sketches but nothing is implemented. Should I implement Pattern 1/2 now, or keep it as reference for Part 1?
+4. **Capability routing:** The research doc (the removed research doc (git history)) has full Rust sketches but nothing is implemented. Should I implement Pattern 1/2 now, or keep it as reference for Part 1?
 
 5. **Writer narrative:** For the new session, I recommend starting with the eval baseline numbers (above), then fixing features 1-3 in order. Each feature gates on `cargo test --locked` plus the eval command.
 
