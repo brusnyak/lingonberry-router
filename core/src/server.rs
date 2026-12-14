@@ -2337,6 +2337,13 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
                         cmd.env("LINGONBERRY_READ_ONLY", "1");
                     }
                     cmd.env("LINGONBERRY_RUN_ID", &run_id);
+                    // The claude CLI authenticates with the owner's setup-token. Workers get a cleared
+                    // environment, so pass exactly that one credential (never logged, never echoed).
+                    if worker.agent == "claude" {
+                        if let Some(token) = claude_oauth_token(&state) {
+                            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
+                        }
+                    }
                     if let Some(ref gid) = graph_id_for_task {
                         cmd.env("LINGONBERRY_GRAPH_ID", gid);
                     }
@@ -2929,6 +2936,24 @@ fn finish_worker_attempt(state: &AppState, run_id: &str, mut opts: DispatchOptio
     Some(retry)
 }
 
+/// Resolves the owner's Claude setup-token through fnox, scoped by the router config. The value is
+/// only ever placed in the child's environment.
+fn claude_oauth_token(state: &AppState) -> Option<String> {
+    let cfg = state.config.lock().unwrap().clone();
+    let scope = crate::types::EnvScope {
+        cwd: None,
+        project_hash: None,
+        trusted: false,
+        fnox_config_path: cfg.fnox_config_path.clone(),
+        fnox_profiles: cfg.fnox_profiles.clone(),
+        extra_env_files: Vec::new(),
+        fnox_non_interactive: true,
+    };
+    crate::env_scope::run_fnox_scoped(&["get", "CLAUDE_CODE_OAUTH_TOKEN"], &scope)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 // Keep worker runtime setup separate from scoped run/proxy injections.
 fn configure_worker_runtime_env(cmd: &mut TokioCommand) {
     cmd.env_clear();
@@ -2995,7 +3020,8 @@ fn build_worker_cli_args(
 ) -> Vec<String> {
     match agent {
         "claude" => {
-            let mut a = vec!["-p".to_string()];
+            // Headless worker: keep no transcript on disk (the OS sandbox denies writes under ~/.claude).
+            let mut a = vec!["-p".to_string(), "--no-session-persistence".to_string()];
             if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
                 a.push("--model".into());
                 a.push(m.to_string());
