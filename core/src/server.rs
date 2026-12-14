@@ -3740,6 +3740,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/kill/:pid", post(post_kill))
         .route("/version", get(get_version))
         .route("/api/version", get(get_version))
+        .route("/.well-known/mcp", get(get_well_known_mcp))
         .route("/shutdown", post(post_shutdown))
         .route("/api/rescan", post(post_rescan))
         .route("/api/route", post(post_route))
@@ -4203,7 +4204,11 @@ async fn guard(
     let path = req.uri().path().to_string();
     let is_proxy = path.starts_with("/v1/");
     let mutating = matches!(*req.method(), Method::POST | Method::PUT | Method::DELETE);
-    let is_public_probe = !mutating && matches!(path.as_str(), "/health" | "/version" | "/api/version");
+    let is_public_probe = !mutating
+        && matches!(
+            path.as_str(),
+            "/health" | "/version" | "/api/version" | "/.well-known/mcp"
+        );
 
     if !is_public_probe && origin.is_some() && !owner_origin {
         return (StatusCode::FORBIDDEN, "browser origins cannot modify state or spend keys")
@@ -4322,6 +4327,63 @@ async fn get_version() -> Json<VersionResp> {
         version: env!("CARGO_PKG_VERSION"),
         exe_mtime: 0.0,
     })
+}
+
+/// Well-known MCP server discovery document (unauthenticated, no secret values).
+/// Clients authenticate MCP sessions with a bearer token read from `token_file`;
+/// this document only advertises the server, its tools and the transport hints.
+async fn get_well_known_mcp() -> impl IntoResponse {
+    let catalog = crate::mcp::mcp_tools_catalog();
+    let tools = catalog
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "name": t["name"].as_str().unwrap_or(""),
+                        "description": one_line(t["description"].as_str().unwrap_or("")),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Json(serde_json::json!({
+        "name": "lingonberry-core",
+        "version": env!("CARGO_PKG_VERSION"),
+        "tools": tools,
+        "transport": {
+            "hints": [
+                "stdio: `lingonberry-core mcp` — local MCP stdio server",
+                "HTTP: POST /api/mcp — JSON-RPC 2.0, bearer token from ~/.lingonberry/api.token",
+                "GET /.well-known/mcp — this document, no authentication"
+            ],
+            "endpoints": { "stdio": "lingonberry-core mcp", "http_rpc": "/api/mcp" }
+        },
+        "auth": "bearer",
+        "token_file": "~/.lingonberry/api.token",
+    }))
+}
+
+/// Collapse a description to a single line: whitespace runs become one space, no newlines.
+fn one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 async fn post_shutdown(State(state): State<AppState>) -> impl IntoResponse {
@@ -7924,6 +7986,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(jobs.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn well_known_mcp_is_public_leaks_no_secrets_and_lists_catalog_tools() {
+        let st = test_state();
+        let app = build_router(st.clone());
+
+        // No bearer token: the well-known document is a public probe.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/.well-known/mcp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["name"], "lingonberry-core");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["auth"], "bearer");
+        assert_eq!(body["token_file"], "~/.lingonberry/api.token");
+
+        let tools = body["tools"].as_array().expect("tools is an array");
+        assert!(!tools.is_empty());
+        let mut names = Vec::new();
+        for tool in tools {
+            let name = tool["name"].as_str().expect("tool has a name").to_string();
+            let desc = tool["description"].as_str().expect("tool has a description");
+            assert!(!desc.is_empty(), "tool {name} has an empty description");
+            assert!(!desc.contains('\n'), "tool {name} description is not one line");
+            names.push(name);
+        }
+        for expected in ["lb_brief", "lb_skill", "lb_run", "lb_fanout", "lb_status"] {
+            assert!(names.contains(&expected.to_string()), "missing tool {expected}");
+        }
+
+        // No secret values in the body: neither token may appear.
+        let body_text = String::from_utf8_lossy(&bytes);
+        assert!(!body_text.contains(&st.api_token));
+        assert!(!body_text.contains(&st.proxy_token));
     }
 
     #[tokio::test]

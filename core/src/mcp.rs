@@ -27,7 +27,7 @@ pub fn mcp_tools_catalog() -> Value {
             {
                 "name": "lb_brief",
                 "annotations": { "title": "Find the right skill or agent", "readOnlyHint": true, "openWorldHint": false },
-                "description": "Call FIRST for any debugging, refactoring, code review, security audit, planning, research, design, testing, deployment or large-sweep task, and before spawning a subagent. Returns the owner's installed skill, command, hook, loop or agent that fits (max 3, under 1.5 KB) with why, or nothing when nothing fits. Local unless the owner enabled smart_select, which sends the task and asset descriptions to NVIDIA NIM; rerank=true also approves that.",
+                "description": "Call FIRST for any non-trivial task (debugging, refactoring, code review, security audit, planning, research, design, testing, deployment, or a large read-only sweep), and before spawning a generic subagent. Returns the owner's installed skill, command, hook, loop or agent that fits (max 3, under 1.5 KB) with why, or nothing when nothing fits. Local unless the owner enabled smart_select, which sends the task and asset descriptions to NVIDIA NIM; rerank=true also approves that. For bulk or read-only work prefer lb_run/lb_fanout with a gate command (test, build, or your own); without a gate the result is only 'unverified'.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -234,9 +234,9 @@ fn log_mcp_call(tool: &str, args: &Value) {
 /// Shown to the model at session start (Claude Code loads at most 4,096 chars; key facts first).
 /// Says what category of task this server handles, when to call it, and what it returns.
 pub const MCP_INSTRUCTIONS: &str = "Lingonberry Router picks the right skill, command, hook, loop, subagent, worker and model for a task, then delegates it with proof.\n\
-BEFORE you start any debugging, refactoring, code review, security audit, planning, research, design, testing, deployment or large read-only sweep, call lb_brief once with the task in your own words. It is local, fast and returns at most 3 matches under 1.5 KB: the owner's installed playbooks for exactly this kind of work. Always load matched skills with lb_skill (never raw file Read) so secret redaction and read telemetry apply; if lb_brief returns nothing, proceed normally.\n\
-BEFORE you spawn a generic subagent, check lb_brief for a specialist and consider lb_run: bounded read-only or bulk work goes to a cheaper worker in an isolated git worktree with a gate command (test, build or your own); without a gate the result is only 'unverified'. Keep judgement and edits in your own session. Use lb_fanout for 2+ independent subtasks and lb_status for workers, key headroom and health.\n\
-Skip it for chat, questions, one-line edits and arithmetic. Always re-run the gate yourself before reporting done.";
+CALL lb_brief FIRST for any non-trivial task (debugging, refactoring, code review, security audit, planning, research, design, testing, deployment, or a large read-only sweep). It is local, fast and returns at most 3 matches under 1.5 KB: the owner's installed playbooks for exactly this kind of work. Always load matched skills with lb_skill (never raw file Read) so secret redaction and read telemetry apply; if lb_brief returns nothing, proceed normally.\n\
+PREFER lb_run (one bounded task) or lb_fanout (2+ independent subtasks or a GraphBuilder DAG) with a gate command over spawning a generic subagent. Read-only and bulk work runs on a cheaper worker in an isolated git worktree; without a gate the result is only 'unverified', so re-run the gate yourself before reporting done. Use dry_run=true for a routing receipt without running.\n\
+Skip it for chat, questions, one-line edits and arithmetic. Use lb_status for workers, key headroom and health; use lb_skill to read a skill on demand.";
 
 /// High-signal run summary for agents: the full record (cooked prompt, steps, raw prompt echoed
 /// three times) was ~22 KB. Anything larger stays available through `inspect <run-id>`.

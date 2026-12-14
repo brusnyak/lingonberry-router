@@ -3344,7 +3344,7 @@ mod tests {
     #[test]
     fn mcp_instructions_fit_claude_code_cap_and_lead_with_the_trigger() {
         assert!(crate::mcp::MCP_INSTRUCTIONS.len() <= 4096);
-        let i = crate::mcp::MCP_INSTRUCTIONS.find("call lb_brief once").expect("trigger sentence");
+        let i = crate::mcp::MCP_INSTRUCTIONS.find("CALL lb_brief FIRST").expect("trigger sentence");
         assert!(i < 700, "the trigger must come early; clients may truncate");
     }
 
