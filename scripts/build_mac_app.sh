@@ -101,10 +101,13 @@ cp "$ROOT_DIR/scripts/install_app.sh" "$APP_DIR/Contents/Resources/install_app.s
 VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$CORE_DIR/Cargo.toml" | head -1)"
 REVISION="$(git -C "$ROOT_DIR" rev-parse HEAD 2>/dev/null || echo "dev")"
 BUILD="$(git -C "$ROOT_DIR" rev-list --count HEAD 2>/dev/null || echo "1")"
+SOURCE_STATUS="$(git -C "$ROOT_DIR" status --porcelain --untracked-files=normal 2>/dev/null || echo unknown)"
+DIRTY=false
+if [[ -n "$SOURCE_STATUS" ]]; then DIRTY=true; fi
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_DIR/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD" "$APP_DIR/Contents/Info.plist"
-printf '{"version":"%s","revision":"%s","architecture":"%s"}\n' \
-  "$VERSION" "$REVISION" "$(uname -m)" > "$APP_DIR/Contents/Resources/build-info.json"
+printf '{"version":"%s","revision":"%s","architecture":"%s","dirty":%s}\n' \
+  "$VERSION" "$REVISION" "$(uname -m)" "$DIRTY" > "$APP_DIR/Contents/Resources/build-info.json"
 
 if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
   ICONSET_PARENT="$(mktemp -d)"

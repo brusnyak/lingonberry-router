@@ -335,9 +335,9 @@ pub fn proxy_token_path() -> PathBuf {
 }
 
 /// Create with private permissions before exposing contents; never follow a file symlink.
-fn open_private_file(path: &std::path::Path) -> std::io::Result<fs::File> {
+fn open_private_file(path: &std::path::Path, writable: bool) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
-    options.read(true).write(true).create(true);
+    options.read(true).write(writable).create(writable);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -349,19 +349,24 @@ fn open_private_file(path: &std::path::Path) -> std::io::Result<fs::File> {
         return Err(std::io::Error::other("credential symlink refused"));
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
         return Err(std::io::Error::other("credential must be a regular file"));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        if writable {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        } else if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::other("credential must be owner-only"));
+        }
     }
     Ok(file)
 }
 
 pub(crate) fn write_private_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    let mut file = open_private_file(path)?;
+    let mut file = open_private_file(path, true)?;
     file.set_len(0)?;
     file.write_all(contents.as_bytes())
 }
@@ -381,10 +386,16 @@ fn load_api_token() -> Result<String> {
             return Ok(t.to_string());
         }
     }
-    let home = lingonberry_home();
-    fs::create_dir_all(&home)?;
     let path = api_token_path();
-    let mut file = open_private_file(&path)?;
+    // Sandboxed MCP clients can authenticate to the running daemon with read-only state access.
+    if let Ok(mut file) = open_private_file(&path, false) {
+        let mut existing = String::new();
+        if file.read_to_string(&mut existing).is_ok() && existing.trim().len() >= 16 {
+            return Ok(existing.trim().to_owned());
+        }
+    }
+    fs::create_dir_all(lingonberry_home())?;
+    let mut file = open_private_file(&path, true)?;
     let mut existing = String::new();
     if file.read_to_string(&mut existing).is_ok() {
         let trimmed = existing.trim();
@@ -423,7 +434,7 @@ fn load_proxy_token() -> Result<String> {
     let home = lingonberry_home();
     fs::create_dir_all(&home)?;
     let path = proxy_token_path();
-    let mut file = open_private_file(&path)?;
+    let mut file = open_private_file(&path, true)?;
     let mut existing = String::new();
     if file.read_to_string(&mut existing).is_ok() {
         let trimmed = existing.trim();

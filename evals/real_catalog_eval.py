@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Selection eval against the REAL indexed catalog (not the fixture).
 Cases: evals/real_cases.json  [{"q","ok":[names],"kind"}]; ok=[] means "no skill needed".
-Gate: top3 >= 90% of positives, false suggestions <= 20% of negatives."""
-import json, os, subprocess, sys, time
+Gate: top3 >= 90% of positives, false suggestions <= 20% of negatives.
+With --release, also require held-out top3 >= 80% and false suggestions <= 10%."""
+import argparse, json, os, subprocess, sys, time
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--release", action="store_true", help="Enforce the holdout and false-suggestion gates for releases.")
+args = parser.parse_args()
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.environ.get("LB_BIN") or os.path.join(ROOT, "core/target/debug/lingonberry-core")
 cases = json.load(open(os.path.join(ROOT, "evals/real_cases.json")))
@@ -26,6 +31,9 @@ for c in cases:
         if hits: miss.append((c["q"][:50], "NONE", hits[:3]))
 for m in miss: print("miss", m)
 print(f"positives {pos}: top1 {h1} top3 {h3} ({100*h3/pos:.0f}%) | negatives {neg}: false {fp} | worst {worst:.2f}s")
-gate = h3 / pos >= 0.9 and fp / max(neg, 1) <= 0.2
-print(f"holdout (paraphrases, aliases NOT tuned on them, report only): top3 {hh}/{hp}")
+gate = h3 / pos >= 0.9 and fp / max(neg, 1) <= (0.1 if args.release else 0.2)
+if args.release:
+    gate = gate and hp > 0 and hh / hp >= 0.8
+holdout_mode = "release gate" if args.release else "report only"
+print(f"holdout (untuned paraphrases, {holdout_mode}): top3 {hh}/{hp}")
 print("GATE:", "PASS" if gate else "FAIL"); sys.exit(0 if gate else 1)

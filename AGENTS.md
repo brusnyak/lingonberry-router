@@ -23,6 +23,8 @@ lingonberry-core run "Review auth guard" --worker pi:nim --model nvidia/nemotron
 | `brief "<task>" [--hook] [--rerank]` | Return `< 1.5 KB` top-3 matched skills/commands/hooks/loops/agents (or empty on abstain) |
 | `doctor` | Readiness + 24h per-worker health check (`exit 1` if configured workers cannot answer) |
 | `discover` | Print discovered agents, keys, providers, and workers |
+| `provider add <id> --base-url <url> [--model <m>] [--cost-tier <t>]` | Register a provider through the running local daemon. Pipe its key on stdin. |
+| `provider list` | List registered providers and their key slot counts |
 | `keys refresh [--dry-run]` | Re-sync persisted provider slots from configured fnox/environment sources; redacted preview, atomic 0600 file writes with timestamped backups, then key cooldown reset |
 | `route "<prompt>" [--read-only]` | Compute routing receipt (dry-run) |
 | `run "<prompt>" [--worker] [--model] [--gate]` | Execute task (`done` requires passing gate; ungated finishes as `unverified`) |
@@ -37,21 +39,19 @@ lingonberry-core run "Review auth guard" --worker pi:nim --model nvidia/nemotron
 ## Workers & Reranker
 ```
 pi:nim         → NVIDIA NIM pool (+ optional nvidia/nemotron-3.5-rerank-1b reranker)
-               Default model by task class: Ultra (nvidia/nemotron-3-ultra-550b-a55b)
-               for reasoning classes (research_plan, security_audit, debug_fix,
-               engineering_build); Super (nvidia/nemotron-3.5-super-vl-120b-a12b)
-               for light classes (general_synthesis, summaries, chat).
-               Explicit --model always wins.
+               Default: Super (nvidia/nemotron-3.5-super-vl-120b-a12b).
+               Ultra (nvidia/nemotron-3-ultra-550b-a55b) is opt-in. Explicit --model wins.
 pi:google      → gemini-2.5-flash / gemini-2.5-pro
 pi:deepseek    → deepseek-chat / deepseek-reasoner
 pi:groq        → llama-3.3-70b-versatile / llama-3.1-8b-instant
 pi:openrouter  → openrouter/auto (metered_paid, requires --approve)
 claude, codex, opencode, kilo, omp  → Local CLIs (own auth)
+Any other OpenAI-compatible provider → register via `provider add <id> --base-url <url>`
 ```
 
 OpenRouter tiers use one shared `harness::model_cost_tier` classifier: exact `openrouter/free` or a `:free` suffix means `free_tier`; other/missing IDs mean `metered_paid`. Key-pool status uses the worker’s configured/default model; dispatch and proxy checks use the requested model. This rule takes precedence over key/provider/catalog tier declarations.
 
-Setting `smart_select` to true in the router config lets NVIDIA NIM models choose skills in `brief` (task text and asset descriptions leave the machine). Any failure falls back to word search.
+`brief` uses local retrieval by default. Per-call `--rerank` or MCP `rerank=true` approves sending the task and matched asset metadata to the provider. Rerank failure falls back to local search.
 
 ## Lean MCP Surface (5 Tools)
 Configure once (or via **Setup → Self-Config**):
@@ -59,6 +59,8 @@ Configure once (or via **Setup → Self-Config**):
 {"mcpServers":{"lingonberry":{"command":"lingonberry-core","args":["mcp"]}}}
 ```
 Exposes 5 compact tools (`lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_status`) to keep agent context tiny while enforcing strict worker/model routing, gates, worktrees, and budget guards.
+
+Self-config now wires Claude Code, Codex CLI, OpenCode (`opencode.jsonc` `mcp.servers.*`), OMP, and Cline. Run `lingonberry-core self-config --apply` to register the MCP server across all installed agents from one place.
 
 ## Configuration & Evals
 - State: `~/.lingonberry/` (`LINGONBERRY_HOME`), token `~/.lingonberry/api.token` (`0600`), Keychain `lingonberry-router`
@@ -125,3 +127,12 @@ only. The warning is saved in run steps, exposed as `warnings` in compact result
 and printed on CLI stderr. Worker cooldowns are saved in SQLite by worker ID and
 expiry time, loaded on registry creation/refresh, and expired rows are removed;
 cooldowns therefore survive daemon restarts and one-shot CLI calls.
+
+Workers start only after SQLite records the run and its receipt together. A storage rejection returns
+`run_storage_unavailable` and starts no subprocess. CLI and MCP fanout preserve input order and one
+result per branch. MCP reports a mixed batch as running while any branch is active and includes the
+number of failed branches. Worktree writes default to verification regardless of the suggested skill.
+`fanout --execution-timeout-s` uses the same 5..3600 bounds as MCP and the HTTP fanout endpoint.
+Stdio MCP clients can authenticate with read-only access to the existing owner token. If the
+daemon reply is missing or invalid after forwarding, `mcp_daemon_response_unknown` means the
+daemon may already have admitted the task. Check `lb_status` or run history before resubmitting.

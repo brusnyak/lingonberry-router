@@ -202,9 +202,19 @@ fn discussion_query(query: &str) -> bool {
     if query.trim_start().starts_with('/') {
         return false;
     }
-    let padded = format!(" {} ", tokenize_alnum(query).join(" "));
+    let tokens = tokenize_alnum(query);
+    let prefix = |words: &[&str]| tokens.len() >= words.len()
+        && tokens.iter().zip(words).all(|(token, word)| token == word);
+    if prefix(&["what", "does"]) || prefix(&["how", "many"])
+        || prefix(&["should", "we"]) || prefix(&["should", "i"])
+        || (tokens.len() <= 10 && tokens.iter().any(|t| t == "rename")
+            && tokens.windows(2).any(|pair| pair[0] == "local" && pair[1] == "variable"))
+    {
+        return true;
+    }
+    let padded = format!(" {} ", tokens.join(" "));
     [
-        "what do you think", "what you think", "your thoughts", "should we", "should i",
+        "what do you think", "what you think", "your thoughts", "but should we", "but should i",
         "not sure", "discuss", "discussion", "why do we", "why are we",
     ]
     .iter()
@@ -794,11 +804,24 @@ impl SqliteStore {
         self.insert_run_unless_cancelled(run).map(|_| ())
     }
 
+    pub fn admit_run(&self, run: &Run, receipt: &Receipt) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::write_receipt(&tx, receipt)?;
+        anyhow::ensure!(Self::write_run(&tx, run)?, "run is already cancelled");
+        tx.commit()?;
+        Ok(())
+    }
+
     // The condition belongs in the write statement: CLI and daemon use separate
     // connections, so checking get_run before writing cannot protect cancellation.
     fn insert_run_unless_cancelled(&self, run: &Run) -> Result<bool> {
-        let json = serde_json::to_string(run)?;
         let conn = self.conn.lock().unwrap();
+        Self::write_run(&conn, run)
+    }
+
+    fn write_run(conn: &Connection, run: &Run) -> Result<bool> {
+        let json = serde_json::to_string(run)?;
         let changed = conn.execute(
             "INSERT OR REPLACE INTO runs (
                 id, created_at, worker, caller, key_name, model, provider,
@@ -1511,8 +1534,12 @@ impl SqliteStore {
     }
 
     pub fn insert_receipt(&self, receipt: &Receipt) -> Result<()> {
-        let json = serde_json::to_string(receipt)?;
         let conn = self.conn.lock().unwrap();
+        Self::write_receipt(&conn, receipt)
+    }
+
+    fn write_receipt(conn: &Connection, receipt: &Receipt) -> Result<()> {
+        let json = serde_json::to_string(receipt)?;
         conn.execute(
             "INSERT OR REPLACE INTO receipts (receipt_id, created_at, payload_json) VALUES (?1, ?2, ?3)",
             params![receipt.receipt_id, receipt.created_at, json],
@@ -1525,13 +1552,8 @@ impl SqliteStore {
             .get_receipt(receipt_id)
             .ok_or_else(|| anyhow::anyhow!("receipt {receipt_id} not found"))?;
         f(&mut receipt);
-        let json = serde_json::to_string(&receipt)?;
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO receipts (receipt_id, created_at, payload_json) VALUES (?1, ?2, ?3)",
-            params![receipt.receipt_id, receipt.created_at, json],
-        )?;
-        Ok(())
+        Self::write_receipt(&conn, &receipt)
     }
 
     /// Backfill execution outcomes onto the routing receipt so the audit trail records

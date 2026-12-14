@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use lingonberry_core::agents::{
     apply_self_config_targets, build_brief_response, build_brief_response_with_options,
@@ -16,8 +16,8 @@ use lingonberry_core::config::{
 };
 use lingonberry_core::cron::kill_os_pid;
 use lingonberry_core::discovery::{
-    configure_pi_rust, recommended_pi_install_cmd, redact_secrets, resolve_key_value_with_scope,
-    scan_discovery,
+    configure_pi_rust, recommended_pi_install_cmd,
+    redact_secrets, resolve_key_value_with_scope, scan_discovery,
     scan_discovery_with_scope,
 };
 use lingonberry_core::env_scope::{check_workspace_trust, resolve_env_scope, trust_workspace_dir};
@@ -46,7 +46,7 @@ const HELP_COMMANDS: &str = "Commands by task:
 
  - Choose:     brief, skills, prompts, route
  - Run:        run, fanout, inspect, kill, do
- - Wire up:    init, self-config, delegate-gate, mcp, serve, trust
+ - Wire up:    init, self-config, delegate-gate, mcp, serve, trust, provider
  - Diagnose:   doctor, discover, keys, check, hygiene
  - Improve:    hermes, graph, eval-chop";
 
@@ -125,6 +125,24 @@ enum KeysSubcommand {
 }
 
 #[derive(Subcommand)]
+enum ProviderSubcommand {
+    /// Register an OpenAI-compatible provider: name, base URL, optional default model and cost tier
+    Add {
+        provider: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        cost_tier: Option<String>,
+    },
+    /// List registered providers and their key slots
+    List,
+}
+
+#[derive(Subcommand)]
 enum GraphSubcommand {
     /// Export a stored GraphBuilder DAG as Mermaid or DOT
     Export {
@@ -154,6 +172,11 @@ enum Commands {
     Keys {
         #[command(subcommand)]
         command: KeysSubcommand,
+    },
+    /// Register a new OpenAI-compatible provider so / can use it without raw HTTP calls
+    Provider {
+        #[command(subcommand)]
+        command: ProviderSubcommand,
     },
     /// Initialize ~/.lingonberry/config.json, bearer token, mini-harness, and pi-rust proxy
     Init {
@@ -271,6 +294,9 @@ enum Commands {
     /// Dispatch multiple prompts in parallel across pooled keys/workers
     Fanout {
         prompts: Vec<String>,
+        /// Hard execution cap per branch, including verification (5 to 3600 seconds)
+        #[arg(long, value_parser = clap::value_parser!(u64).range(5..=3600))]
+        execution_timeout_s: Option<u64>,
         /// Explicit worker id to pin across all fanout branches (e.g. pi:nim)
         #[arg(long)]
         worker: Option<String>,
@@ -506,15 +532,12 @@ async fn run_subcommand(
         },
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_s);
-    while state
-        .get_run_result(&run.id)
-        .map(|r| r.state == RunState::Running || r.state == RunState::Leased)
-        .unwrap_or(true)
+    while state.submitted_run_result(&run).state.is_active()
         && std::time::Instant::now() < deadline
     {
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     }
-    let final_run = state.get_run_result(&run.id).unwrap_or(run);
+    let final_run = state.submitted_run_result(&run);
     for step in final_run.steps.iter().filter(|s| s.stage == "base_files_warning") {
         eprintln!("warning: {}", step.detail);
     }
@@ -598,6 +621,42 @@ async fn main() -> Result<()> {
                 }
             }
             for result in results { println!("{} {}", result.slot, result.verdict); }
+        }
+        Commands::Provider { command: ProviderSubcommand::Add { provider, label, base_url, model, cost_tier } } => {
+            use std::io::{BufRead, IsTerminal};
+            let stdin = std::io::stdin();
+            if stdin.is_terminal() {
+                anyhow::bail!("pipe the provider API key on stdin");
+            }
+            let mut key = String::new();
+            stdin.lock().read_line(&mut key)?;
+            if key.trim().is_empty() {
+                anyhow::bail!("provider API key on stdin was empty");
+            }
+            let cfg = load_config()?;
+            let response = shared_http_client()
+                .post(format!("http://127.0.0.1:{}/api/keys/add", cfg.port))
+                .bearer_auth(ensure_api_token()?)
+                .json(&serde_json::json!({
+                    "provider": provider, "label": label, "base_url": base_url,
+                    "model": model, "cost_tier": cost_tier, "api_key": key.trim(),
+                }))
+                .send().await
+                .context("could not reach the local router daemon")?;
+            let status = response.status();
+            let payload: serde_json::Value = response.json().await?;
+            if !status.is_success() || payload["ok"] != true {
+                anyhow::bail!("provider registration failed ({status}): {}",
+                    redact_secrets(payload["error"].as_str().unwrap_or("no error detail")).replace(key.trim(), "[redacted]"));
+            }
+            let slot = payload["slot"].as_str().context("router did not return a key slot")?;
+            println!("provider '{provider}' registered as {slot}");
+        }
+        Commands::Provider { command: ProviderSubcommand::List } => {
+            let disc = scan_discovery();
+            for (prov, names) in &disc.keys {
+                println!("{}: {} key slots", prov, names.len());
+            }
         }
         Commands::Init { force, yes, wizard } => {
             let cfg_path = write_default_config(force)?;
@@ -938,6 +997,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Fanout {
+            execution_timeout_s,
             worker,
             model,
             prompts,
@@ -959,12 +1019,12 @@ async fn main() -> Result<()> {
             } else {
                 scan_discovery()
             };
-            let wait_s = 2 * 3600 + 65;
+            let wait_s = 2 * execution_timeout_s.unwrap_or(3600) + 65;
             let state = AppState::new(cfg, disc, store);
             let (_group, dispatched) = dispatch_fanout_batch(
                 state.clone(),
                 FanoutRequest {
-                    execution_timeout_s: None,
+                    execution_timeout_s,
                     prompts,
                     caller,
                     worker,
@@ -981,29 +1041,15 @@ async fn main() -> Result<()> {
                     fnox_profiles: profiles,
                 },
             );
-            let ids: Vec<String> = dispatched.into_iter().map(|r| r.id).collect();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_s);
-            while std::time::Instant::now() < deadline && ids.iter().any(|id| {
-                state
-                    .get_run_result(id)
-                    .map(|r| r.state == RunState::Running || r.state == RunState::Leased)
-                    .unwrap_or(false)
-            }) {
+            while std::time::Instant::now() < deadline
+                && dispatched.iter().any(|run| state.submitted_run_result(run).state.is_active())
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             }
-            for id in &ids {
-                if let Some(run) = state.get_run_result(id).filter(|r| matches!(r.state, RunState::Running | RunState::Leased)) {
-                    if let Some(tx) = run.pid.and_then(|pid| state.active_cancels.lock().unwrap().remove(&pid)) {
-                        let _ = tx.send(());
-                    }
-                    state.store.set_run_failure_class(&run.id, Some("fanout_wait_timeout".into()));
-                    state.store.finish_run_with_gate(&run.id, RunState::Failed, None, Some(false), Some("not_run"),
-                        Some("fanout wait deadline exceeded; worktree preserved for review".into()), None, None, None);
-                }
-            }
-            let final_runs: Vec<_> = ids.iter().filter_map(|id| state.get_run_result(id)).collect();
+            let final_runs: Vec<_> = dispatched.iter().map(|run| state.submitted_run_result(run)).collect();
             println!("{}", serde_json::to_string_pretty(&final_runs)?);
-            if final_runs.len() != ids.len() || final_runs.is_empty() || final_runs.iter().any(|r| {
+            if final_runs.is_empty() || final_runs.iter().any(|r| {
                 r.state != RunState::Done && !(accept_unverified && r.state == RunState::Unverified)
             }) {
                 std::process::exit(1);

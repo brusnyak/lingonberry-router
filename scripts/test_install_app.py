@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the installer transaction with fake bundles/commands, never real apps."""
+from contextlib import closing
 import os
 from pathlib import Path
 import subprocess
@@ -15,7 +16,7 @@ class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.home = self.root / "home"
         self.bin = self.home / ".cargo/bin"
         self.bin.mkdir(parents=True)
@@ -45,7 +46,12 @@ class InstallerTests(unittest.TestCase):
             "lsof": 'exit 1',
             "pgrep": 'exit 1',
             "open": '[ "${FAIL_OPEN:-0}" != 1 ] || exit 1\ntouch "$HOME/started"',
-            "curl": 'exit 0',
+            "curl": '''
+if [[ "$*" != *"/api/mcp"* ]]; then exit 0; fi
+read -r header
+[[ "$header" == "Authorization: Bearer test-token" && "${FAIL_MCP:-0}" != 1 ]] || exit 22
+printf '%s\n' '{"result":{"tools":[{"name":"lb_brief"},{"name":"lb_skill"},{"name":"lb_run"},{"name":"lb_fanout"},{"name":"lb_status"}]}}'
+''',
             "ln": '[ "${FAIL_LINK:-0}" != 1 ] || exit 1\nexec /bin/ln "$@"',
         }.items():
             self.command(self.mocks / name, body)
@@ -66,6 +72,7 @@ class InstallerTests(unittest.TestCase):
 
     def install(self, launch=False, **overrides):
         env = dict(os.environ, HOME=str(self.home), PATH=f"{self.mocks}:/usr/bin:/bin")
+        env.pop("LINGONBERRY_HOME", None)
         env.update(overrides)
         args = [
             "/bin/bash", str(INSTALLER), "--app", str(self.source),
@@ -135,10 +142,31 @@ class InstallerTests(unittest.TestCase):
 
     def test_foreign_port_owner_is_not_stopped(self):
         self.command(self.mocks / "lsof", 'if [[ "$*" == *"-d txt"* ]]; then echo n/other/server; else echo 12345; fi')
-        result = self.install()
+        result = self.install(launch=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("another executable", result.stderr)
         self.assertEqual(self.core_version(), "lingonberry-core old")
+
+    def test_isolated_offline_upgrade_leaves_default_listener_and_uses_custom_state(self):
+        daemon = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(daemon.wait)
+        self.addCleanup(daemon.kill)
+        default_core = self.home / ".local/bin/lingonberry-core"
+        self.command(self.mocks / "lsof", f'if [[ "$*" == *"-d txt"* ]]; then echo "n{default_core}"; else echo {daemon.pid}; fi')
+        custom_state = self.root / "isolated-state"
+        custom_state.mkdir()
+        (custom_state / "config.json").write_text('{"isolated":true}')
+        with closing(sqlite3.connect(custom_state / "router.db")) as db:
+            self.db.backup(db)
+        result = self.install(LINGONBERRY_HOME=str(custom_state))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(daemon.poll())
+        self.assertEqual(self.core_version(), "lingonberry-core new")
+        backup = next((self.root / "backups").iterdir())
+        self.assertEqual((backup / "config.json").read_text(), '{"isolated":true}')
+        self.assertFalse((backup / "api.token").exists())
+        with sqlite3.connect(backup / "router.db") as db:
+            self.assertEqual(db.execute("select value from retained").fetchone()[0], "history")
 
     def test_launch_failure_restores_old_install(self):
         result = self.install(launch=True, FAIL_OPEN="1")
@@ -151,6 +179,16 @@ class InstallerTests(unittest.TestCase):
         self.command(self.mocks / "lsof", body)
         result = self.install(launch=True, TEST_CORE=str(self.dest / "Contents/MacOS/lingonberry-core"))
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_healthy_daemon_with_broken_mcp_restores_old_install(self):
+        body = '[[ -f "$HOME/started" ]] || exit 1\nif [[ "$*" == *"-d txt"* ]]; then echo "n$TEST_CORE"; else echo 99999999; fi'
+        self.command(self.mocks / "lsof", body)
+        result = self.install(launch=True, FAIL_MCP="1", TEST_CORE=str(self.dest / "Contents/MacOS/lingonberry-core"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("authenticated MCP check", result.stderr)
+        self.assertEqual(self.core_version(), "lingonberry-core old")
+        self.assertFalse((self.bin / "lingonberry-core").is_symlink())
+        self.assertEqual(self.db.execute("select value from retained").fetchone()[0], "history")
 
     def test_healthy_foreign_daemon_triggers_rollback(self):
         body = '[[ -f "$HOME/started" ]] || exit 1\nif [[ "$*" == *"-d txt"* ]]; then echo n/other/server; else echo 99999999; fi'

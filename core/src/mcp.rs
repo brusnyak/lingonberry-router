@@ -313,27 +313,15 @@ pub async fn handle_mcp_request(req: &Value, state: &AppState) -> Value {
     })
 }
 
-async fn wait_for_runs(state: &AppState, run_ids: &[String], wait_ms: u64) -> Vec<crate::types::Run> {
-    let cap_ms = wait_ms.min(120_000);
-    if cap_ms > 0 {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(cap_ms);
-        while std::time::Instant::now() < deadline {
-            let still_active = run_ids.iter().any(|rid| {
-                state
-                    .get_run_result(rid)
-                    .map(|r| r.state == RunState::Running || r.state == RunState::Leased)
-                    .unwrap_or(false)
-            });
-            if !still_active {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+async fn wait_for_runs(state: &AppState, submitted: &[crate::types::Run], wait_ms: u64) -> Vec<crate::types::Run> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms.min(120_000));
+    loop {
+        let runs: Vec<_> = submitted.iter().map(|run| state.submitted_run_result(run)).collect();
+        if tokio::time::Instant::now() >= deadline || runs.iter().all(|run| !run.state.is_active()) {
+            return runs;
         }
+        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(40))).await;
     }
-    run_ids
-        .iter()
-        .filter_map(|rid| state.get_run_result(rid))
-        .collect()
 }
 
 fn map_legacy_tool<'a>(tool_name: &'a str, args: &Value) -> (&'a str, Value) {
@@ -635,12 +623,12 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                 },
             );
             let wait_ms = args["wait_ms"].as_u64().unwrap_or(15_000);
-            let final_run = wait_for_runs(state, &[run.id.clone()], wait_ms)
+            let final_run = wait_for_runs(state, std::slice::from_ref(&run), wait_ms)
                 .await
                 .into_iter()
                 .next()
                 .unwrap_or(run);
-            let running = matches!(final_run.state, RunState::Running | RunState::Leased);
+            let running = final_run.state.is_active();
             let ok = final_run.state == RunState::Done || running;
             json!({
                 "ok": ok,
@@ -819,18 +807,17 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                 },
             );
             let wait_ms = args["wait_ms"].as_u64().unwrap_or(15_000);
-            let ids: Vec<String> = initial_runs.iter().map(|r| r.id.clone()).collect();
-            let runs = wait_for_runs(state, &ids, wait_ms).await;
+            let runs = wait_for_runs(state, &initial_runs, wait_ms).await;
             let failed_count = runs
                 .iter()
-                .filter(|r| matches!(r.state, RunState::Failed | RunState::Blocked | RunState::Escalated | RunState::Killed | RunState::Unverified))
+                .filter(|r| !r.state.is_active() && r.state != RunState::Done)
                 .count();
-            let running = runs.iter().any(|r| matches!(r.state, RunState::Running | RunState::Leased));
+            let running = runs.iter().any(|r| r.state.is_active());
             let ok = !runs.is_empty() && failed_count == 0;
             json!({
                 "ok": ok,
                 "failed_count": failed_count,
-                "status": if failed_count > 0 { "failed" } else if running { "running" } else { "done" },
+                "status": if running { "running" } else if ok { "done" } else { "failed" },
                 "fanout_group": group,
                 "runs": runs,
             })
@@ -1040,7 +1027,7 @@ async fn wait_for_daemon_if_needed(port: u16, spawned: &mut bool) -> bool {
 /// Thin stdio-to-daemon JSON-RPC 2.0 proxy so Claude/Codex/OpenCode MCP sessions do not
 /// duplicate `AppState`, SQLite connections, `sysinfo`, or discovery caches in RAM.
 /// Answers `initialize` and `tools/list` immediately (<1ms) while warming the daemon in the
-/// background, and falls back to an in-process `AppState` if the daemon is unreachable.
+/// background. Local fallback is only safe before forwarding a request to the daemon.
 pub async fn proxy_mcp_stdio_to_daemon(cfg: &Config) -> anyhow::Result<()> {
     let port = cfg.port;
     let mut daemon_spawned = false;
@@ -1072,20 +1059,44 @@ pub async fn proxy_mcp_stdio_to_daemon(cfg: &Config) -> anyhow::Result<()> {
         let resp_val = if let Some(static_resp) = handle_mcp_static_method(&req) {
             static_resp
         } else {
-            let daemon_up = token.is_some() && wait_for_daemon_if_needed(port, &mut daemon_spawned).await;
-            let proxied = if daemon_up {
-                let tok = token.as_deref().unwrap_or("");
-                match client.post(&url).bearer_auth(tok).json(&req).send().await {
-                    Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
-                    _ => None,
+            let daemon_up = wait_for_daemon_if_needed(port, &mut daemon_spawned).await;
+            match (daemon_up, token.as_deref()) {
+                (true, Some(tok)) => {
+                    let response = client
+                        .post(&url)
+                        .bearer_auth(tok)
+                        .json(&req)
+                        .timeout(std::time::Duration::from_secs(135))
+                        .send()
+                        .await;
+                    let reply = match response {
+                        Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+                        _ => None,
+                    };
+                    // The daemon may already have admitted the task even if its reply was lost.
+                    reply.filter(|reply| {
+                        reply["jsonrpc"] == "2.0"
+                            && reply.get("id") == req.get("id")
+                            && (reply.get("result").is_some() || reply.get("error").is_some())
+                    }).unwrap_or_else(|| json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "error": {
+                            "code": -32000,
+                            "message": "Router daemon returned no usable MCP reply. Check lb_status or run history before resubmitting.",
+                            "data": { "failure_class": "mcp_daemon_response_unknown" }
+                        }
+                    }))
                 }
-            } else {
-                None
-            };
-
-            match proxied {
-                Some(v) => v,
-                None => {
+                (true, None) => json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": {
+                        "code": -32000,
+                        "message": "Router daemon is reachable but its MCP token is unavailable."
+                    }
+                }),
+                (false, _) => {
                     if local_fallback.is_none() {
                         let disc = crate::discovery::scan_discovery();
                         if let Ok(store) = crate::storage::SqliteStore::open_default()
@@ -1196,7 +1207,10 @@ mod tests {
     use crate::types::DiscoveryData;
 
     fn test_mcp_state() -> AppState {
-        let store = SqliteStore::open_in_memory().unwrap();
+        test_mcp_state_with_store(SqliteStore::open_in_memory().unwrap())
+    }
+
+    fn test_mcp_state_with_store(store: SqliteStore) -> AppState {
         let mut keys = BTreeMap::new();
         keys.insert("nim".into(), vec!["NIM_1".into(), "NIM_2".into()]);
         let disc = DiscoveryData {
@@ -1211,6 +1225,53 @@ mod tests {
             keychain_slots: vec![],
         };
         AppState::new(with_stub_proxy(Config::default()), disc, store)
+    }
+
+    #[tokio::test]
+    async fn fanout_returns_every_branch_when_storage_rejects_submission() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("router.db");
+        let st = test_mcp_state_with_store(SqliteStore::open_path(&db).unwrap());
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_run BEFORE INSERT ON runs
+             WHEN NEW.prompt = 'Refuse this run'
+             BEGIN SELECT RAISE(FAIL, 'test write failure'); END;",
+        ).unwrap();
+
+        let args = json!({
+            "prompts": ["Refuse this run", "Refuse this run"],
+            "worker": "pi:nim",
+            "read_only": true,
+            "wait_ms": 1000
+        });
+        let response = call_mcp_tool("lb_fanout", &args, &st).await;
+        assert_eq!(response["status"], "failed");
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["failed_count"], 2);
+        let runs = response["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        for run in runs {
+            assert_eq!(run["failure_class"], "run_storage_unavailable");
+            assert_eq!(run["gate_status"], "not_run");
+            assert!(run["pid"].is_null());
+            assert!(run["receipt_id"].is_null());
+        }
+        assert!(st.active_cancels.lock().unwrap().is_empty());
+        assert!(st.store.list_runs().is_empty());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM receipts", [], |row| row.get::<_, u32>(0)).unwrap(), 0);
+
+        let response = call_mcp_tool("lb_fanout", &json!({
+            "prompts": ["Refuse this run", "Record this rejection"],
+            "worker": "nonexistent-worker",
+            "read_only": true,
+            "wait_ms": 0
+        }), &st).await;
+        assert_eq!(response["failed_count"], 2);
+        assert_eq!(response["runs"][0]["failure_class"], "run_storage_unavailable");
+        assert_eq!(response["runs"][1]["failure_class"], "worker_not_found");
+        assert_eq!(st.store.list_runs().len(), 1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM receipts", [], |row| row.get::<_, u32>(0)).unwrap(), 1);
     }
 
     #[tokio::test]

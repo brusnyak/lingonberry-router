@@ -699,7 +699,8 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
                 .providers
                 .get(prov)
                 .map(|p| p.base_url.clone())
-                .filter(|u| !u.is_empty()),
+                .filter(|u| !u.is_empty())
+                .or_else(|| known_provider(prov).map(|(url, _, _)| url.to_string())),
             model: default_model,
             write_access: true,
             path: pi_agent.and_then(|a| a.path.clone()),

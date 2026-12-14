@@ -4,7 +4,7 @@ use crate::harness::MINI_HARNESS_SKILLS;
 use crate::registry::Registry;
 use crate::storage::SqliteStore;
 use crate::types::{
-    BriefFailureHint, BriefHit, BriefResponse, CookedPromptInfo, DiscoveredWorker, DiscoveryData,
+    BriefFailureHint, BriefHit, BriefResponse, CognitiveMode, CookedPromptInfo, DiscoveredWorker, DiscoveryData,
     EnvScope, KeyCostTier, Receipt, ReceiptAlternativeScore, ReceiptArtifacts, ReceiptContent,
     ReceiptDependencies, ReceiptDecision, ReceiptExclusion, ReceiptExclusionSummary,
     ReceiptIdentity, ReceiptLocation, ReceiptSelection, SelfConfigPlan, SelfConfigTarget,
@@ -109,12 +109,13 @@ struct DiscoveredSkill {
     name: String,
     description: String,
     path: String,
-    #[allow(dead_code)]
-    body: String,
+    aliases: Vec<String>,
+    tags: Vec<String>,
+    negative_triggers: Vec<String>,
 }
 
 pub const CHUNK_CHARS: usize = 12_000;
-const SKILL_BODY_CHARS: usize = 4_000;
+
 pub const WORKER_ORDER: &[&str] = &["pi", "jcode", "omp", "opencode", "kilo", "codex", "claude"];
 const STOPWORDS: &[&str] = &[
     "that", "this", "with", "from", "your", "have", "will", "into", "about", "just", "make",
@@ -278,29 +279,21 @@ fn scan_local_skills(library_dirs: &[String]) -> Vec<DiscoveredSkill> {
             }
             let skill_file = p.join("SKILL.md");
             if let Ok(text) = fs::read_to_string(&skill_file) {
-                let slice: String = text.chars().take(1200).collect();
-                let body: String = text.chars().take(SKILL_BODY_CHARS).collect();
-                let mut name = entry.file_name().to_string_lossy().into_owned();
-                let mut desc = String::new();
-                for line in slice.lines() {
-                    let trimmed = line.trim();
-                    if let Some(rest) = trimmed.strip_prefix("name:") {
-                        name = rest.trim().trim_matches('"').trim_matches('\'').to_string();
-                    } else if let Some(rest) = trimmed.strip_prefix("description:") {
-                        desc = rest.trim().trim_matches('"').trim_matches('\'').to_string();
-                    }
-                }
+                let meta = crate::library::parse_frontmatter(&text);
                 skills.push(DiscoveredSkill {
-                    name,
-                    description: desc,
+                    name: meta.name.unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned()),
+                    description: meta.description.unwrap_or_default(),
                     path: skill_file.to_string_lossy().into_owned(),
-                    body,
+                    aliases: meta.aliases,
+                    tags: meta.tags,
+                    negative_triggers: meta.negative_triggers,
                 });
             }
         }
     }
     skills
 }
+
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComplexityTier {
@@ -473,12 +466,21 @@ pub fn cook_prompt_with_catalog(
         .map(|s| s.search_skills_brief(raw_prompt, 3))
         .unwrap_or_default();
 
-    let local_skills = scan_local_skills(&discovery.library_dirs);
+    let local_skills = if store.is_none() { scan_local_skills(&discovery.library_dirs) } else { Vec::new() };
     let mut scored_skills: Vec<(f64, DiscoveredSkill)> = Vec::new();
     for sk in local_skills {
-        let score = semantic_bm25_score(&skill_tokens, &format!("{} {}", sk.name, sk.description));
-        if score >= skill_confidence_floor {
-            scored_skills.push((score, sk));
+        // Score against the skill's own metadata: name, aliases, tags, description, negative_triggers (excluded)
+        let mut match_src = format!("{} {} {}", sk.name, sk.description, sk.aliases.join(" "));
+        if !sk.tags.is_empty() {
+            match_src.push_str(&format!(" {}", sk.tags.join(" ")));
+        }
+        let s = semantic_bm25_score(&skill_tokens, &match_src);
+        let has_negative = sk.negative_triggers.iter().any(|trigger| {
+            let words = word_tokens(trigger);
+            !words.is_empty() && words.is_subset(&tokens)
+        });
+        if s >= skill_confidence_floor && !has_negative {
+            scored_skills.push((s, sk));
         }
     }
     scored_skills.sort_by(|a, b| {
@@ -499,7 +501,7 @@ pub fn cook_prompt_with_catalog(
         }
     }
     let fallback_score = archetypes.iter()
-        .find(|(cls, ..)| *cls == task_class)
+        .find(|(class, ..)| *class == task_class)
         .map(|(_, _, lexicon, ..)| semantic_bm25_score(&skill_tokens, lexicon))
         .unwrap_or(0.0);
     if selected_skills.is_empty() && store.is_none() && fallback_score >= skill_confidence_floor {
@@ -562,15 +564,14 @@ pub fn cook_prompt_with_catalog(
 
     let sanitized = redact_secrets(raw_prompt.trim());
     let skill_block = match &selected_body {
-        Some(body) => format!("\n[Skill Guide: {selected_skill}]\n{}\n", redact_secrets(body)),
+        Some(body) => format!("
+[Skill Guide: {selected_skill}]
+{}
+", redact_secrets(body)),
         None => String::new(),
     };
     let cooked_prompt = format!(
-        "[Task Ledger · Mode: {phase} · Complexity: {} · Loop: {workflow_loop} · Class: {task_class}]\n\
-         [Skills: {} · Planned Gate: {gate_policy}]\n\
-         [Context Roots: {}]{skill_block}\n\
-         [Execution Directive: Non-interactive automated run. Do not greet or ask open questions; execute cleanly, inspect real files/symbols before claiming anything, and return concise verifiable results.]\n\
-         Objective: {sanitized}",
+        "[Task Ledger · Mode: {phase} · Complexity: {} · Loop: {workflow_loop} · Class: {task_class}]\n         [Skills: {} · Planned Gate: {gate_policy}]\n         [Context Roots: {}]{skill_block}\n         [Execution Directive: Non-interactive automated run. Do not greet or ask open questions; execute cleanly, inspect real files/symbols before claiming anything, and return concise verifiable results.]\n         Objective: {sanitized}",
         complexity.as_str(),
         selected_skills.join(", "),
         retrieval_sources.join(", ")
@@ -778,11 +779,24 @@ pub fn route_prompt_with_context_mode(
     allow_paid: bool,
     store: Option<&crate::storage::SqliteStore>,
     cwd: Option<&std::path::Path>,
-    _read_only: bool,
+    read_only: bool,
 ) -> Receipt {
     let workers = registry.list_workers();
     let mut exclusions = Vec::new();
     let mut candidates: Vec<DiscoveredWorker> = workers.clone();
+
+    if use_worktree && !read_only {
+        let read_only_workers: Vec<_> = candidates.iter().filter(|w| !w.write_access)
+            .map(|w| w.id.clone()).collect();
+        if !read_only_workers.is_empty() {
+            exclusions.push(ReceiptExclusion {
+                candidate_id: read_only_workers.join(", "),
+                code: "WRITE_ACCESS_REQUIRED".into(),
+                evidence: "the caller requested a writable worktree".into(),
+            });
+            candidates.retain(|w| w.write_access);
+        }
+    }
 
     let down_ids: Vec<String> = candidates
         .iter()
@@ -872,38 +886,21 @@ pub fn route_prompt_with_context_mode(
         }
     }
 
-    let status_map: BTreeMap<String, String> = registry
-        .key_status()
-        .into_iter()
-        .map(|k| (k.name, k.status))
-        .collect();
     let cooling: Vec<String> = candidates
         .iter()
-        .filter(|w| {
-            w.key_name
-                .as_deref()
-                .and_then(|s| status_map.get(s))
-                .map(|st| st == "down")
-                .unwrap_or(false)
-        })
+        .filter(|w| registry.all_cooling_for(Some(&w.provider)).is_some())
         .map(|w| w.id.clone())
         .collect();
     if !cooling.is_empty() {
         exclusions.push(ReceiptExclusion {
             candidate_id: cooling.join(", "),
-            code: "KEY_COOLDOWN".to_string(),
-            evidence: "key resting on cooldown after previous failure".to_string(),
+            code: "KEY_COOLDOWN".into(),
+            evidence: "all keys for this provider are on cooldown".into(),
         });
-        candidates.retain(|w| {
-            w.key_name
-                .as_deref()
-                .and_then(|s| status_map.get(s))
-                .map(|st| st != "down")
-                .unwrap_or(true)
-        });
+        candidates.retain(|w| !cooling.contains(&w.id));
     }
 
-    let cooked = cook_prompt(prompt, discovery, phase, use_worktree);
+    let cooked = cook_prompt_with_catalog(prompt, discovery, phase, use_worktree, store);
     let complexity_tier = if cooked.task_class == "engineering_build" {
         "complex"
     } else if cooked.task_class == "security_audit" {
@@ -911,13 +908,12 @@ pub fn route_prompt_with_context_mode(
     } else {
         "moderate"
     };
-    let (cognitive_mode, _stage_signals) = crate::chopper::classify_development_stage(
-        prompt,
-        cwd,
-        store,
-        false,
-        complexity_tier,
-    );
+    let cognitive_mode = match phase {
+        "execute" | "fanout" if read_only => CognitiveMode::Gather,
+        "execute" | "fanout" => CognitiveMode::Execute,
+        "gather" | "plan" | "decide" | "verify" | "monitor" => CognitiveMode::from_str(phase),
+        _ => crate::chopper::classify_development_stage(prompt, cwd, store, false, complexity_tier).0,
+    };
     let mut steering_hints: Vec<String> = word_tokens(prompt).into_iter().collect();
     steering_hints.push(cooked.task_class.clone());
     let steering_rules = crate::spec_engine::load_matching_steering(
@@ -1448,7 +1444,7 @@ pub fn build_self_config_plan(
     let opencode_mcp_path = home
         .join(".config")
         .join("opencode")
-        .join("opencode.json")
+        .join("opencode.jsonc")
         .to_string_lossy()
         .into_owned();
     let codex_mcp_path = home
@@ -1482,10 +1478,12 @@ pub fn build_self_config_plan(
 
     let opencode_snippet = serde_json::to_string_pretty(&serde_json::json!({
         "mcp": {
-            "lingonberry-router": {
-                "type": "local",
-                "command": [&exe_bin, "mcp"],
-                "enabled": true
+            "servers": {
+                "lingonberry-router": {
+                    "type": "local",
+                    "command": [&exe_bin, "mcp"],
+                    "enabled": true
+                }
             }
         }
     }))
@@ -1613,7 +1611,7 @@ pub fn build_self_config_plan(
             snippet: codex_toml_block,
         },
         SelfConfigTarget {
-            target: "OpenCode Native MCP (~/.config/opencode/opencode.json)".into(),
+            target: "OpenCode Native MCP (~/.config/opencode/opencode.jsonc)".into(),
             scope: "opencode-mcp".into(),
             path: opencode_mcp_path.clone(),
             status: if applied.contains(&opencode_mcp_path)

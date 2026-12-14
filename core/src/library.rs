@@ -35,14 +35,14 @@ pub fn archive_skills_root() -> PathBuf {
 }
 
 #[derive(Default)]
-struct ParsedAssetMeta {
+pub(crate) struct ParsedAssetMeta {
     kind: Option<String>,
-    name: Option<String>,
-    description: Option<String>,
+    pub(crate) name: Option<String>,
+    pub(crate) description: Option<String>,
     use_case: Option<String>,
-    aliases: Vec<String>,
-    tags: Vec<String>,
-    negative_triggers: Vec<String>,
+    pub(crate) aliases: Vec<String>,
+    pub(crate) tags: Vec<String>,
+    pub(crate) negative_triggers: Vec<String>,
     invocation: Option<String>,
     gate: Option<String>,
     body: String,
@@ -134,7 +134,7 @@ fn finalize_block_scalar(lines: Vec<String>, is_folded: bool) -> Option<String> 
     }
 }
 
-fn parse_frontmatter(raw: &str) -> ParsedAssetMeta {
+pub(crate) fn parse_frontmatter(raw: &str) -> ParsedAssetMeta {
     let mut meta = ParsedAssetMeta::default();
     let mut body = raw;
 
@@ -320,6 +320,8 @@ fn default_aliases_for_name(name: &str) -> &'static [&'static str] {
             "flaky test",
             "bisect",
             "stack trace",
+            "startup error",
+            "state update",
         ],
         "architecture-first-build" => &[
             "architecture first",
@@ -341,6 +343,7 @@ fn default_aliases_for_name(name: &str) -> &'static [&'static str] {
             "look for bugs in my code",
         ],
         "roast" | "critique" => &[
+            "tear apart this plan",
             "tear apart",
             "find what kills it",
             "poke holes",
@@ -351,6 +354,13 @@ fn default_aliases_for_name(name: &str) -> &'static [&'static str] {
             "is it really done",
             "double check it works",
             "verify before claiming done",
+            "before saying it is fixed",
+            "verify the build",
+        ],
+        "founder-pricing" | "pricing-strategy" => &[
+            "what price",
+            "price to charge",
+            "set a price",
         ],
         "test-driven-development" | "tdd-workflow" => &[
             "failing test first",

@@ -279,7 +279,7 @@ async fn deadline_vs_stall() {
     let final_run = terminal(&state, id).await;
     assert_eq!(expired, 1, "progress extended the hard deadline");
     assert_eq!(class.as_deref(), Some("execution_timeout"));
-    assert_eq!(final_run.failure_class.as_deref(), Some("execution_timeout"));
+    assert_eq!(final_run.failure_class.as_deref(), Some("execution_cap"));
     assert!(final_run.elapsed_ms.unwrap() < 6000);
     // Bound a caller's budget, rather than allowing an unbounded implementation run.
     let result = mcp(&state, "lb_run", json!({"prompt":"simple task", "worker":"codex",

@@ -11,6 +11,96 @@ use std::fs;
 use tempfile::tempdir;
 use tower::ServiceExt;
 
+#[tokio::test]
+async fn stdio_reports_unknown_admission_when_a_daemon_reply_is_lost() {
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    const TOKEN: &str = "test-router-owner-token";
+    let dir = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config {
+        port: listener.local_addr().unwrap().port(),
+        ..Config::default()
+    };
+    fs::write(dir.path().join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    let token_path = dir.path().join("api.token");
+    fs::write(&token_path, TOKEN).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+
+    let daemon = tokio::spawn(async move {
+        let app = Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route("/api/mcp", post(|headers: HeaderMap, Json(request): Json<Value>| async move {
+                if headers.get("authorization").and_then(|value| value.to_str().ok())
+                    != Some("Bearer test-router-owner-token") {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                match request["id"].as_u64() {
+                    Some(1) => StatusCode::BAD_GATEWAY.into_response(),
+                    Some(2) => Json(json!({ "jsonrpc": "2.0", "id": 99, "result": {} })).into_response(),
+                    _ => Json(json!({ "jsonrpc": "2.0", "id": 3, "result": { "confirmed": true } })).into_response(),
+                }
+            }));
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let state_dir = dir.path().to_path_buf();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut bridge = Command::new(env!("CARGO_BIN_EXE_lingonberry-core"))
+            .arg("mcp")
+            .env("LINGONBERRY_HOME", state_dir)
+            .env_remove("LINGONBERRY_MCP_LOCAL")
+            .env_remove("LINGONBERRY_API_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = bridge.stdin.take().unwrap();
+        for id in 1..=3 {
+            writeln!(stdin, "{}", json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {
+                    "name": "lb_fanout",
+                    "arguments": {
+                        "prompts": ["First branch", "Second branch"],
+                        "worker": "no-such-worker-for-mcp-test",
+                        "read_only": true,
+                        "wait_ms": 0
+                    }
+                }
+            })).unwrap();
+        }
+        drop(stdin);
+        bridge.wait_with_output().unwrap()
+    }).await.unwrap();
+    daemon.abort();
+    assert!(output.status.success());
+    let replies: Vec<Value> = String::from_utf8(output.stdout).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 3);
+    for (index, reply) in replies[..2].iter().enumerate() {
+        assert_eq!(reply["id"], (index + 1) as u64);
+        assert_eq!(reply["error"]["data"]["failure_class"], "mcp_daemon_response_unknown");
+    }
+    assert_eq!(replies[2]["result"]["confirmed"], true);
+    assert!(!dir.path().join("router.db").exists(), "no local dispatch database may be opened");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(token_path).unwrap().permissions().mode() & 0o777, 0o400);
+    }
+}
+
 /// Unrelated skills so IDF behaves like a real catalog (the brief abstains on 1-2 documents).
 fn filler_vault() -> String {
     static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();

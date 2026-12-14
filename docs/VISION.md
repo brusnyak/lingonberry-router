@@ -17,6 +17,18 @@ and offer the right bundle at the right moment.
 
 This is the first layer, not the whole product.
 
+## What Lingonberry owns
+
+Use the client's native agent and skill integration, the existing worker harnesses, and SQLite
+for local run history. Lingonberry selects an eligible worker, applies the caller's cost and
+workspace policy, and returns a durable receipt with the verification outcome. Consider replacing
+a component when a repeatable test shows the replacement improves completion, latency, or
+maintenance for that job.
+
+The current priority is one reliable path from FreeHand submission to a verified result. Expand
+default delegation to more clients once that path holds up on longer tasks and fresh sessions
+show that agents use the results. Follow the [current acceptance checks](STUDIO-NEXT.md#remaining-acceptance-checks).
+
 ## Rules
 - Scan everything; activate little. Nothing is deleted. Anything outside the core stays findable.
 - Discussion and mixed prompts get no suggestion.

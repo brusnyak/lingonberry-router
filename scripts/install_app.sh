@@ -9,6 +9,7 @@ if [[ "$(basename "$(dirname "$0")")" == Resources ]]; then
 fi
 APPLICATIONS=/Applications
 BACKUPS="$HOME/Library/Application Support/Lingonberry Router/backups"
+ROUTER_STATE="${LINGONBERRY_HOME:-$HOME/.lingonberry}"
 LAUNCH=1
 BIN_DIR="$HOME/.local/bin"
 CUSTOM_BIN=0
@@ -36,6 +37,7 @@ CORE="$SOURCE/Contents/MacOS/lingonberry-core"
 codesign --verify --deep --strict "$SOURCE"
 [[ "$("$CORE" --version)" == 'lingonberry-core '* ]] || fail 'unexpected core executable'
 mkdir -p "$APPLICATIONS" "$BACKUPS"
+APPLICATIONS="$(cd "$APPLICATIONS" && pwd -P)"
 DEST="$APPLICATIONS/$APP_NAME"
 [[ "$SOURCE" != "$DEST" ]] || fail 'run the installer from the downloaded/staged app, not the installed app'
 BACKUP="$(mktemp -d "$BACKUPS/upgrade-$(date +%Y%m%d-%H%M%S)-XXXXXX")"
@@ -70,8 +72,17 @@ if [[ -n "$PID" ]]; then
   [[ "$PID" != *$'\n'* ]] || fail 'multiple listeners on port 8799'
   EXE="$(lsof -a -p "$PID" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
   case "$EXE" in
-    "$DEST/Contents/MacOS/lingonberry-core"|"$HOME/.cargo/bin/lingonberry-core"|"$HOME/.local/bin/lingonberry-core"|/usr/local/bin/lingonberry-core|/opt/homebrew/bin/lingonberry-core) ;;
-    *) fail "port 8799 belongs to another executable: $EXE" ;;
+    "$DEST/Contents/MacOS/lingonberry-core") ;;
+    *)
+      if [[ "$LAUNCH" -eq 0 && "$CUSTOM_BIN" -eq 1 && "$APPLICATIONS" != /Applications ]]; then
+        # An offline install with its own bundle and CLI paths has no claim on the live listener.
+        PID=""
+      else
+        case "$EXE" in
+          "$HOME/.cargo/bin/lingonberry-core"|"$HOME/.local/bin/lingonberry-core"|/usr/local/bin/lingonberry-core|/opt/homebrew/bin/lingonberry-core) ;;
+          *) fail "port 8799 belongs to another executable: $EXE" ;;
+        esac
+      fi ;;
   esac
 fi
 
@@ -141,14 +152,14 @@ if [[ -n "$PID" ]]; then
 fi
 
 # SQLite's online backup includes committed WAL data; copying the .db alone does not.
-if [[ -f "$HOME/.lingonberry/router.db" ]]; then
+if [[ -f "$ROUTER_STATE/router.db" ]]; then
   backup_db="${BACKUP//\'/\'\'}/router.db"
-  sqlite3 "$HOME/.lingonberry/router.db" "VACUUM INTO '$backup_db';"
+  sqlite3 "$ROUTER_STATE/router.db" "VACUUM INTO '$backup_db';"
   chmod 600 "$BACKUP/router.db"
 fi
 for name in config.json api.token; do
-  if [[ -f "$HOME/.lingonberry/$name" ]]; then
-    cp -p "$HOME/.lingonberry/$name" "$BACKUP/$name"
+  if [[ -f "$ROUTER_STATE/$name" ]]; then
+    cp -p "$ROUTER_STATE/$name" "$BACKUP/$name"
     chmod 600 "$BACKUP/$name"
   fi
 done
@@ -179,6 +190,20 @@ if [[ "$LAUNCH" -eq 1 ]]; then
   [[ -n "$new_pid" && "$new_pid" != *$'\n'* ]] || fail 'cannot identify the new daemon'
   new_exe="$(lsof -a -p "$new_pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | head -1)"
   [[ "$new_exe" == "$BUNDLED_CORE" ]] || fail "healthy listener uses another core: $new_exe"
+  token_file="$ROUTER_STATE/api.token"
+  [[ -r "$token_file" ]] || fail 'installed daemon has no readable MCP token'
+  mcp_token="$(tr -d '\r\n' < "$token_file")"
+  [[ -n "$mcp_token" ]] || fail 'installed daemon has an empty MCP token'
+  if ! tools="$(printf 'Authorization: Bearer %s\n' "$mcp_token" |
+    curl --fail --silent --max-time 3 --noproxy '*' --header @- \
+      --header 'Content-Type: application/json' \
+      --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+      http://127.0.0.1:8799/api/mcp)"; then
+    fail 'installed daemon failed the authenticated MCP check'
+  fi
+  for tool in lb_brief lb_skill lb_run lb_fanout lb_status; do
+    [[ "$tools" == *"\"$tool\""* ]] || fail "installed daemon is missing MCP tool $tool"
+  done
 fi
 trap - EXIT
 printf '  \033[38;5;161m●\033[0m Installed %s\n' "$DEST"

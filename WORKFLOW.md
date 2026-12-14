@@ -86,7 +86,7 @@ For parallel fanout / DAG branches with disjoint `path_globs` + gate checks.
 | `pi:groq` | `llama-3.3-70b-versatile` | General, cheap |
 
 **Default `pi:nim` model by task class** (when `--model` not specified):
-- Reasoning classes (`research_plan`, `security_audit`, `debug_fix`, `engineering_build`) → Ultra (`nvidia/nemotron-3-ultra-550b-a55b`)
+- NIM defaults to Super across task classes. Select Ultra with `--model nvidia/nemotron-3-ultra-550b-a55b`.
 - Light classes (`general_synthesis`, `summaries`, `chat`) → Super (`nvidia/nemotron-3.5-super-vl-120b-a12b`)
 - Explicit `--model` always wins. Choice visible in routing receipt with reason string.
 
@@ -204,12 +204,33 @@ Add to your MCP client config:
 }
 ```
 
-Exposed tools: `lingonberry_route`, `lingonberry_discover`, `lingonberry_snapshot`, `lingonberry_self_config`.
+Exposed tools: `lb_brief`, `lb_skill`, `lb_run`, `lb_fanout`, `lb_status`.
+
+The bridge reads the existing owner token without writing it. If a forwarded call returns
+`mcp_daemon_response_unknown`, inspect `lb_status` or the run history before sending it again.
 
 Example (agent calls tool explicitly):
 ```
-lingonberry_route({ prompt: "Refactor auth", worker: "claude", gate: "test" })
+lb_brief({ task: "Refactor auth" })
+lb_run({ prompt: "Refactor auth", worker: "claude", gate: "test" })
 ```
+
+For OpenCode, add under `mcp.servers`:
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "lingonberry-router": {
+        "type": "local",
+        "command": ["lingonberry-core", "mcp"],
+        "enabled": true
+      }
+    }
+  }
+}
+```
+
+Or run `lingonberry-core self-config --apply` to wire all installed agents at once.
 
 ---
 
@@ -312,3 +333,22 @@ only. The warning is saved in run steps, exposed as `warnings` in compact result
 and printed on CLI stderr. Worker cooldowns are saved in SQLite by worker ID and
 expiry time, loaded on registry creation/refresh, and expired rows are removed;
 cooldowns therefore survive daemon restarts and one-shot CLI calls.
+
+### Verify a retry or update
+
+- Submit a read-only batch with `fanout --read-only --execution-timeout-s 30 --gate 'git diff --check'`
+  and a workspace `--cwd`. Check the status of each branch before resubmitting anything. A
+  `run_storage_unavailable` admission rejection means the branch never started. If the run's current
+  status cannot be read after admission, inspect its run ID before retrying.
+- `provider add` uses the running local daemon and reads the key from stdin. For a custom provider,
+  pass `--base-url` and optionally `--model` if model discovery cannot choose one. Use an owned
+  `--label` to distinguish key slots.
+- Build with `./scripts/build_mac_app.sh --stage-only <directory>` and verify the bundle signature and
+  build metadata. The installer checks the bundled daemon's identity and authenticates an MCP
+  `tools/list` call before accepting an upgrade launched by the installer.
+- To rehearse replacing a signed app bundle without restarting the live app, pass
+  `--no-launch --applications-dir <scratch-apps> --bin-dir <scratch-bin> --backup-dir <scratch-backups>`
+  to `scripts/install_app.sh --app <staged-app>`. Set `LINGONBERRY_HOME` to isolated state. Reinstall
+  the backup's `previous.app` into the same scratch paths to check restoration.
+- With a freshly indexed local catalog, `python3 evals/real_catalog_eval.py --release` also
+  gates on held-out paraphrases and the release false-suggestion threshold.

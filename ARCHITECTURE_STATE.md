@@ -28,6 +28,22 @@ One local reasoning router for coding agents and free/local model pools on macOS
   including untracked files and commits relative to the worktree's base HEAD. Unknown diff
   inspection preserves the gate-derived state.
 
+### Reliability update
+
+- Run admission is one SQLite transaction over the run and receipt. CLI, MCP, and the graph runner
+  retain the submission result if the stored row cannot be read. The run supervisor owns deadlines
+  and cancellation, including cancellation before a worker slot is available.
+- The MCP bridge opens an existing owner-only API token read-only. Local fallback is available
+  before forwarding. Once a request reaches the daemon transport, an unusable reply returns
+  `mcp_daemon_response_unknown` so the bridge cannot replay a potentially admitted task.
+- Routing uses the caller's phase for planning and execution receipts and preserves read-only mode.
+  A candidate excluded by the routing policy cannot be restored by generic lease fallback. Provider
+  routing can still use healthy sibling keys when one key is cooling.
+- The staged macOS bundle records its Git revision and dirty status. The installer requires the
+  expected bundled listener and an authenticated MCP tool list to accept a launched upgrade.
+  Offline installation to custom app and CLI paths leaves the separate default listener running.
+  The installer uses `LINGONBERRY_HOME` for both state backup and token lookup.
+
 ### Completed this session
 - **FTS dedup fix** (`core/src/storage.rs::replace_skills_catalog`): `skills_fts` now dedupes by `id` before inserting. Keeps highest-priority `source_kind` (`cold_vault` > `global` > `mini_harness`).
 - **Feature 1 — Eval gate pass**: All four gates pass — Precision@1 0.86 (≥0.70), Nothing accuracy 0.78 (≥0.70), duplicates 0/31, max response 1293 bytes (≤1500).
