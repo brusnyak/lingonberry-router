@@ -13,6 +13,37 @@ Superseded historical proposals and old specs live in [archive/](./archive/). Th
 
 ## State (7 Dec 2026, branch `agent/studio-compile`, committed; installed on the owner's Mac)
 
+### Progress-aware execution deadline (14 Dec 2026, local worktree)
+
+Problem/user/evidence: active routed workers were killed at the initial CLI window,
+losing recoverable work. Scope: replace the fixed wall with a pure tested activity
+watchdog, forward fanout hard caps, preserve stalled/capped worktrees and patches,
+and align CLI/graph waits. Acceptance: deadline boundary tests, MCP schema and
+propagation tests, real worker progress/stall/cap regression, Rust build/test gate.
+
+Execution deadlines are progress-aware: `cli_timeout_s` remains the initial window;
+recent worker log output or `last_activity_at` extends the check by `stall_timeout_s`
+(default 120s), bounded by a 3600s total cap. Callers may set `execution_timeout_s`
+(5..3600) as a hard cap, including verification; `lb_fanout` forwards it to every
+branch. Stalled or capped runs stop as blocked with `needs_approval`, retain their
+worktree (even with no diff), and save a partial binary patch under
+`~/.lingonberry/patches/`; errors distinguish `execution_stall` from `execution_cap`.
+They are held for review rather than automatically retried. CLI and graph waits
+allow the watchdog budget and bounded cleanup.
+
+Validation: `cargo build --locked --manifest-path core/Cargo.toml` passed.
+`cargo test --locked --manifest-path core/Cargo.toml --lib -- --skip mcp_fanout_and_run_honor_explicit_worker_and_model_or_reject --skip read_only_profile_blocks_writes_in_the_worktree --skip seatbelt_profile_parses_and_denies_fake_credential_reads --skip openrouter_proxy_gates_the_requested_model`
+passed (246 passed, 2 ignored, 4 filtered). The unrestricted suite encountered three
+macOS sandbox launch failures; the OpenRouter proxy test stalled and the suite was
+interrupted. The real worker regression is explicitly ignored in ordinary runs;
+it could not launch `sandbox-exec` inside the outer sandbox. Run on the host with
+`cargo test --locked --manifest-path core/Cargo.toml --lib execution_watchdog -- --ignored --nocapture`.
+Automatic approval review rejected the host-permission test and required ticket
+creation; no alternative route was attempted. Close-out is partial until the host
+regression and ticket logging can run. Required ticket command:
+`/Users/yegor/.claude/scripts/ticket open --title 'Progress-aware execution deadline and partial-work recovery' --agent codex --model GPT-6 --scope lingonberry-router`.
+No deployment or installed binary update was performed.
+
 ### Runtime worker reliability (14 Dec 2026, local worktree)
 
 - Problem/user/evidence: routed callers could stop on transient provider failures, and status

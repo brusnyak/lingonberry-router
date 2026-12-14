@@ -246,6 +246,12 @@ pub fn detect_stalls_and_loops(
         let age_s = DateTime::parse_from_rfc3339(&run.created_at)
             .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds())
             .unwrap_or(idle_s);
+        // A live dispatch owns its activity watchdog, process kill and patch snapshot.
+        // Recovery must not publish a terminal failure while that task is preserving work.
+        if run.log_path.is_some() && run.execution_timeout_s
+            .is_some_and(|s| age_s <= s.clamp(5, 3600) as i64 + 60) {
+            continue;
+        }
         let dead_pid = run.os_pid.map(|pid| pid > 0 && !is_os_pid_alive(pid)).unwrap_or(false);
         let hard_expired = run.execution_timeout_s
             .map(|s| age_s >= s.clamp(5, 3600) as i64).unwrap_or(false);
@@ -484,6 +490,14 @@ mod tests {
         store.insert_run(&r).unwrap();
         assert_eq!(detect_stalls_and_loops(&store, &registry, &cfg), 0);
         assert_eq!(store.get_run(&r.id).unwrap().state, RunState::Running);
+        // A live watchdog owns cap termination and gets time to preserve its patch.
+        r.execution_timeout_s = Some(120);
+        r.log_path = Some("watchdog-managed.log".into());
+        store.insert_run(&r).unwrap();
+        assert_eq!(detect_stalls_and_loops(&store, &registry, &cfg), 0);
+        assert_eq!(store.get_run(&r.id).unwrap().state, RunState::Running);
+        r.execution_timeout_s = None;
+        r.log_path = None;
         // Active streaming heartbeat keeps an old run alive cleanly.
         r.created_at = (Utc::now() - chrono::Duration::seconds(500)).to_rfc3339();
         r.last_activity_at = Some(Utc::now().to_rfc3339());

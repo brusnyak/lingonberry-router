@@ -645,6 +645,15 @@ impl WorktreeHandle {
         out.unwrap_or_else(|_| (vec!["diff review panicked".into()], None))
     }
 
+    /// Snapshot a stopped worker without allowing Git filters to block recovery indefinitely.
+    pub fn save_patch_bounded(&self, budget: std::time::Duration) -> Option<PathBuf> {
+        let previous = APPLY_DEADLINE.with(|d| d.get());
+        APPLY_DEADLINE.with(|d| d.set(Some(std::time::Instant::now() + budget)));
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.save_patch()));
+        APPLY_DEADLINE.with(|d| d.set(previous));
+        out.ok().flatten()
+    }
+
     /// Save the worktree diff next to the other patches so a held run can be applied by hand.
     pub fn save_patch(&self) -> Option<PathBuf> {
         let diff = self.staged_diff(&["--binary"])?;
@@ -1737,8 +1746,11 @@ mod apply_risk_tests {
         std::fs::remove_file(wt.worktree_path.join("gone.txt")).unwrap();
         let r = wt.review_risk("");
         assert!(r.iter().any(|x| x.contains("gone.txt")), "{r:?}");
-        let patch = wt.save_patch().expect("patch saved");
-        assert!(std::fs::read_to_string(patch).unwrap().contains("gone.txt"));
+        std::fs::write(wt.worktree_path.join("partial.txt"), "partial worker output\n").unwrap();
+        let patch = wt.save_patch_bounded(std::time::Duration::from_secs(5)).expect("patch saved");
+        let diff = std::fs::read_to_string(patch).unwrap();
+        assert!(diff.contains("gone.txt"));
+        assert!(diff.contains("+partial worker output"));
         assert!(wt.worktree_path.exists(), "worktree kept");
     }
 }

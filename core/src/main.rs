@@ -459,7 +459,7 @@ async fn run_subcommand(
     } else {
         scan_discovery()
     };
-    let wait_s = 2 * execution_timeout_s.unwrap_or(cfg.cli_timeout_s).clamp(5, 3600) + 65;
+    let wait_s = 2 * execution_timeout_s.unwrap_or(3600).clamp(5, 3600) + 65;
     let state = AppState::new(cfg, disc, store);
     let _ = build_router(state.clone());
     let run = dispatch_run_async(
@@ -907,11 +907,12 @@ async fn main() -> Result<()> {
             } else {
                 scan_discovery()
             };
-            let wait_s = 2 * cfg.cli_timeout_s.clamp(5, 3600) + 65;
+            let wait_s = 2 * 3600 + 65;
             let state = AppState::new(cfg, disc, store);
             let (_group, dispatched) = dispatch_fanout_batch(
                 state.clone(),
                 FanoutRequest {
+                    execution_timeout_s: None,
                     prompts,
                     caller,
                     worker,

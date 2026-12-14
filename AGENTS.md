@@ -98,3 +98,14 @@ Three consecutive infrastructure failures
 exclude a worker for 10 minutes and mark it unhealthy in snapshots. Other outcomes reset
 the streak; cooldowns survive registry refresh but reset on daemon restart. Compact
 `lb_status` snapshots omit discovered host jobs; `detail=full` retains them.
+
+
+Execution deadlines are progress-aware: `cli_timeout_s` remains the initial window;
+recent worker log output or `last_activity_at` extends the check by `stall_timeout_s`
+(default 120s), bounded by a 3600s total cap. Callers may set `execution_timeout_s`
+(5..3600) as a hard cap, including verification; `lb_fanout` forwards it to every
+branch. Stalled or capped runs stop as blocked with `needs_approval`, retain their
+worktree (even with no diff), and save a partial binary patch under
+`~/.lingonberry/patches/`; errors distinguish `execution_stall` from `execution_cap`.
+They are held for review rather than automatically retried. CLI and graph waits
+allow the watchdog budget and bounded cleanup.

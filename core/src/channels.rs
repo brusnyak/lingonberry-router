@@ -401,6 +401,7 @@ pub fn parse_and_execute_channel_command(
                 let (grp, runs) = dispatch_fanout_batch(
                     state.clone(),
                     FanoutRequest {
+                        execution_timeout_s: None,
                         prompts: vec![item.prompt],
                         caller: Some(skey),
                         worker: None,
@@ -472,6 +473,7 @@ pub fn parse_and_execute_channel_command(
                 let (grp, runs) = dispatch_fanout_batch(
                     state.clone(),
                     FanoutRequest {
+                        execution_timeout_s: None,
                         prompts,
                         caller: Some(skey.clone()),
                         worker: None,

@@ -1037,6 +1037,26 @@ pub fn effective_worktree_default(explicit: Option<bool>, read_only: bool, cwd: 
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DeadlineDecision {
+    Extend,
+    Kill,
+}
+
+/// The initial window is handled by the caller; a hard cap always wins over activity.
+fn execution_deadline_decision(
+    elapsed: u64,
+    last_activity_age: u64,
+    stall_s: u64,
+    cap_s: u64,
+) -> DeadlineDecision {
+    if elapsed >= cap_s || last_activity_age >= stall_s {
+        DeadlineDecision::Kill
+    } else {
+        DeadlineDecision::Extend
+    }
+}
+
 pub fn dispatch_run_async(state: AppState, opts: DispatchOptions) -> Run {
     dispatch_run_attempt(state, opts, None)
 }
@@ -1702,8 +1722,12 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
         tone: "active".into(),
     });
 
-    let cli_timeout_s = opts.execution_timeout_s.unwrap_or(cfg.cli_timeout_s).clamp(5, 3600);
-    let execution_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(cli_timeout_s);
+    let cap_s = opts.execution_timeout_s.unwrap_or(3600).clamp(5, 3600);
+    let cli_timeout_s = cfg.cli_timeout_s.clamp(5, 3600).min(cap_s);
+    let stall_s = cfg.stall_timeout_s.clamp(1, 3600);
+    let execution_started = tokio::time::Instant::now();
+    let initial_deadline = execution_started + std::time::Duration::from_secs(cli_timeout_s);
+    let execution_deadline = execution_started + std::time::Duration::from_secs(cap_s);
     let run_id = Uuid::new_v4().to_string()[..8].to_string();
     let pid = state.next_pid.fetch_add(1, Ordering::Relaxed);
     // Persist the execution pid on the routing receipt for who-traceability.
@@ -1759,7 +1783,7 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
         log_path: None,
         pgid: None,
         last_activity_at: Some(Utc::now().to_rfc3339()),
-        execution_timeout_s: Some(cli_timeout_s),
+        execution_timeout_s: Some(cap_s),
         worktree_status: None,
     };
     let _ = state.store.insert_run(&run);
@@ -1816,7 +1840,7 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
         let _completion = AttemptCompletion { state: state.clone(), run_id: run_id.clone() };
         let run_started = std::time::Instant::now();
         let _slot_permit = match tokio::time::timeout_at(
-            execution_deadline, state.swarm.acquire_worker_slot(),
+            initial_deadline, state.swarm.acquire_worker_slot(),
         ).await {
             Ok(permit) => permit,
             Err(_) => {
@@ -2334,11 +2358,7 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
                                 run_id.clone(),
                             );
 
-                            let wait_res = tokio::time::timeout_at(
-                                execution_deadline,
-                                child.wait(),
-                            )
-                            .await;
+                            let wait_res = child.wait().await;
                             state.active_os_pids.lock().unwrap().remove(&pid);
                             state.store.release_run_os_pid(&run_id);
                             if let Some(f) = docker_env_file.take() { let _ = std::fs::remove_file(f); }
@@ -2363,7 +2383,7 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
                             };
 
                             match wait_res {
-                                Ok(Ok(status)) if status.success() => {
+                                Ok(status) if status.success() => {
                                     if let Some(g) = guard.take() {
                                         g.complete(true, None);
                                     }
@@ -2379,7 +2399,7 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
                                     .await;
                                     return;
                                 }
-                                Ok(Ok(status)) => {
+                                Ok(status) => {
                                     if let Some(g) = guard.take() {
                                         g.complete(false, None);
                                     }
@@ -2419,7 +2439,7 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
                                     );
                                     return;
                                 }
-                                Ok(Err(err)) => {
+                                Err(err) => {
                                     if let Some(g) = guard.take() {
                                         g.complete(false, None);
                                     }
@@ -2433,30 +2453,6 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
                                         Some("not_run"),
                                         Some(format!("CLI wait error: {err}")),
                                         None,
-                                        None,
-                                        None,
-                                    );
-                                    return;
-                                }
-                                Err(_) => {
-                                    kill_process_group_or_pid(child_os_pid, child_os_pid).await;
-                                    if let Some(g) = guard.take() {
-                                        g.complete(false, None);
-                                    }
-                                    let elapsed_ms = run_started.elapsed().as_millis() as u64;
-                                    let partial = read_log_tail(&log_file_path, 8192);
-                                    state.store.set_run_failure_class(&run_id, Some("execution_timeout".into()));
-                                    state.store.finish_run_with_gate(
-                                        &run_id,
-                                        RunState::Failed,
-                                        Some(elapsed_ms),
-                                        Some(false),
-                                        Some("not_run"),
-                                        Some(format!(
-                                            "{} timed out after {}s",
-                                            worker.agent, cli_timeout_s
-                                        )),
-                                        partial,
                                         None,
                                         None,
                                     );
@@ -2734,18 +2730,57 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
             );
         };
 
+        let watchdog = async {
+            let mut deadline = initial_deadline;
+            loop {
+                tokio::time::sleep_until(deadline).await;
+                let elapsed = execution_started.elapsed().as_secs();
+                let activity_age = state.store.get_run(&run_id)
+                    .and_then(|r| r.last_activity_at)
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                    .map(|t| (Utc::now() - t.with_timezone(&Utc)).num_seconds().max(0) as u64)
+                    .unwrap_or(elapsed);
+                let log_age = std::fs::metadata(&log_file_path).ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(elapsed);
+                if execution_deadline_decision(elapsed, activity_age.min(log_age), stall_s, cap_s)
+                    == DeadlineDecision::Kill {
+                    break if elapsed >= cap_s { "execution_cap" } else { "execution_stall" };
+                }
+                deadline = (tokio::time::Instant::now() + std::time::Duration::from_secs(stall_s))
+                    .min(execution_deadline);
+            }
+        };
         tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(execution_deadline) => {
+            reason = watchdog => {
                 let os_pid = state.active_os_pids.lock().unwrap().remove(&pid);
                 let pgid_val = *active_pgid.lock().unwrap();
                 kill_process_group_or_pid(pgid_val.or(os_pid), os_pid).await;
                 state.active_cancels.lock().unwrap().remove(&pid);
+                state.store.release_run_os_pid(&run_id);
                 let partial = read_log_tail(&log_file_path, 8192);
-                state.store.set_run_failure_class(&run_id, Some("execution_timeout".into()));
-                state.store.finish_run_with_gate(&run_id, RunState::Failed,
+                let recovery = if let Some(wt) = &worktree_handle {
+                    // Mark held before any snapshot operation; even an empty or unreadable diff
+                    // must never fall through to clean_noop cleanup or automatic failover.
+                    state.store.set_run_worktree_status(&run_id, Some("needs_approval".into()), None);
+                    let snapshot_wt = WorktreeHandle {
+                        repo_root: wt.repo_root.clone(), worktree_path: wt.worktree_path.clone(),
+                    };
+                    let patch = tokio::task::spawn_blocking(move ||
+                        snapshot_wt.save_patch_bounded(std::time::Duration::from_secs(30))
+                    ).await.ok().flatten();
+                    match patch {
+                        Some(path) => format!("worktree kept at {}; patch {}", wt.worktree_path.display(), path.display()),
+                        None => format!("worktree kept at {}; patch snapshot failed", wt.worktree_path.display()),
+                    }
+                } else {
+                    "no isolated worktree; existing files retained".into()
+                };
+                state.store.set_run_failure_class(&run_id, Some(reason.into()));
+                state.store.finish_run_with_gate(&run_id, RunState::Blocked,
                     Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
-                    Some(format!("one-shot deadline exceeded {}s", cli_timeout_s)), partial, None, None);
+                    Some(format!("{reason}: stall window {stall_s}s, hard cap {cap_s}s; {recovery}")), partial, None, None);
             }
             _ = &mut cancel_rx => {
                 let os_pid = state.active_os_pids.lock().unwrap().remove(&pid);
@@ -4699,6 +4734,7 @@ async fn post_run(
 
 #[derive(Default)]
 pub struct FanoutRequest {
+    pub execution_timeout_s: Option<u64>,
     pub prompts: Vec<String>,
     pub caller: Option<String>,
     pub worker: Option<String>,
@@ -4747,6 +4783,7 @@ pub fn dispatch_fanout_batch(state: AppState, req: FanoutRequest) -> (String, Ve
                 worker_id: w_id,
                 model_override: requested_model.clone(),
                 phase: "fanout".into(),
+                execution_timeout_s: req.execution_timeout_s,
                 use_worktree: req.worktree && !req.read_only,
                 simulate_fault: None,
                 live_api: live,
@@ -4804,6 +4841,7 @@ async fn post_fanout(
     let (group, runs) = dispatch_fanout_batch(
         state.clone(),
         FanoutRequest {
+            execution_timeout_s: None,
             prompts,
             caller: body.caller,
             worker: body.worker,
@@ -5522,12 +5560,7 @@ pub async fn run_graph_step_wave(state: AppState, execution_id: String, graph: G
         }
 
         if !agent_nodes.is_empty() {
-            let node_timeout_s = state
-                .config
-                .lock()
-                .unwrap()
-                .cli_timeout_s
-                .clamp(30, 900);
+            let node_timeout_s = 2 * 3600 + 65;
             let mut pending_runs: Vec<(GraphNode, Run)> = Vec::with_capacity(agent_nodes.len());
             for node in agent_nodes {
                 let prompt_text = node
@@ -7339,6 +7372,110 @@ mod tests {
                 assert!(!text.contains(token), "file-backed token leaked");
             }
             assert!(text.contains("[REDACTED:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn fanout_forwards_execution_timeout_to_each_run() {
+        let st = failover_test_state();
+        for cap in [5, 900, 3600] {
+            let (_, runs) = dispatch_fanout_batch(st.clone(), FanoutRequest {
+                prompts: vec!["Summarize alpha".into(), "Summarize beta".into()],
+                worker: Some("pi:nim".into()), allow_keys: true,
+                execution_timeout_s: Some(cap), live_api: Some(false),
+                ..Default::default()
+            });
+            assert_eq!(runs.len(), 2);
+            for run in runs {
+                assert_eq!(run.execution_timeout_s, Some(cap), "{run:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn execution_deadline_extends_only_recent_activity_before_cap() {
+        use DeadlineDecision::{Extend, Kill};
+        assert_eq!(execution_deadline_decision(300, 0, 120, 3600), Extend);
+        assert_eq!(execution_deadline_decision(300, 119, 120, 3600), Extend);
+        assert_eq!(execution_deadline_decision(300, 120, 120, 3600), Kill);
+        assert_eq!(execution_deadline_decision(300, 301, 120, 3600), Kill);
+        assert_eq!(execution_deadline_decision(3599, 0, 120, 3600), Extend);
+        assert_eq!(execution_deadline_decision(3600, 0, 120, 3600), Kill);
+        assert_eq!(execution_deadline_decision(3601, 0, 120, 3600), Kill);
+        assert_eq!(execution_deadline_decision(600, 0, 120, 600), Kill);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires host process/sandbox permissions; run explicitly with --ignored"]
+    async fn execution_watchdog_preserves_partial_work_and_extends_active_workers() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("LB_DEADLINE_FIXTURE").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "server::tests::execution_watchdog_preserves_partial_work_and_extends_active_workers", "--ignored", "--nocapture"])
+                .env("LB_DEADLINE_FIXTURE", "1").env("LINGONBERRY_HOME", home.path())
+                .status().unwrap();
+            assert!(status.success(), "isolated watchdog regression failed");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [vec!["init", "-q"], vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@local"]] {
+            assert!(std::process::Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        }
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-qm", "base"]] {
+            assert!(std::process::Command::new("git").args(args).current_dir(&repo).status().unwrap().success());
+        }
+        for (case, script, cap, expected) in [
+            ("stall", "echo partial > new.txt\nsleep 30", 20, Some("execution_stall")),
+            ("cap", "echo partial > new.txt\nwhile true; do echo working; sleep 0.2; done", 6, Some("execution_cap")),
+            ("active", "echo partial > new.txt\nfor i in 1 2 3 4 5 6 7; do echo working; sleep 1; done", 15, None),
+        ] {
+            let bin = tmp.path().join(case);
+            std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let st = test_state();
+            let mut disc = st.discovery.lock().unwrap().clone();
+            disc.agents.push(crate::types::Agent { id: "claude".into(), path: Some(bin.to_string_lossy().into_owned()) });
+            *st.discovery.lock().unwrap() = disc.clone();
+            let mut cfg = st.config.lock().unwrap();
+            cfg.cli_timeout_s = 5;
+            cfg.stall_timeout_s = 2;
+            cfg.excluded_agents.clear();
+            st.registry.refresh(&disc, &cfg);
+            drop(cfg);
+            let run = dispatch_run_async(st.clone(), DispatchOptions {
+                prompt: "Summarize status".into(), worker_id: Some("claude".into()),
+                use_worktree: true, cwd: Some(repo.to_string_lossy().into_owned()),
+                execution_timeout_s: Some(cap), sandbox_tier: Some("worktree_only".into()),
+                gate_cmd: Some("none".into()), ..Default::default()
+            });
+            let result = tokio::time::timeout(std::time::Duration::from_secs(25), async {
+                loop {
+                    let r = st.store.get_run(&run.id).unwrap();
+                    if !matches!(r.state, RunState::Running | RunState::Leased) { break r; }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(result.failure_class.as_deref(), expected, "{case}: {result:?}");
+            if let Some(reason) = expected {
+                assert_eq!(result.state, RunState::Blocked);
+                assert_eq!(result.worktree_status.as_deref(), Some("needs_approval"));
+                let wt = PathBuf::from(result.worktree_path.unwrap());
+                assert!(wt.join("new.txt").exists());
+                let patch = crate::config::lingonberry_home().join("patches")
+                    .join(format!("{}.patch", wt.file_name().unwrap().to_string_lossy()));
+                assert!(std::fs::read_to_string(patch).unwrap().contains("+partial"));
+                assert!(result.error.unwrap().contains(reason));
+                assert!(!repo.join("new.txt").exists());
+            } else {
+                assert_eq!(result.state, RunState::Unverified, "{result:?}");
+                assert!(result.elapsed_ms.unwrap() >= 7000);
+            }
         }
     }
 

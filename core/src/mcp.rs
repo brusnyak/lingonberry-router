@@ -80,7 +80,7 @@ pub fn mcp_tools_catalog() -> Value {
                         "dry_run": { "type": "boolean", "default": false },
                         "cwd": { "type": "string" },
                         "fnox_profiles": { "type": "array", "items": { "type": "string" } },
-                        "execution_timeout_s": { "type": "integer", "minimum": 5, "maximum": 3600, "description": "Hard wall-clock budget including verification; defaults to cli_timeout_s" },
+                        "execution_timeout_s": { "type": "integer", "minimum": 5, "maximum": 3600, "description": "Hard cap including verification (5..3600s); defaults to 3600s. cli_timeout_s remains the initial window" },
                         "wait_ms": { "type": "integer", "default": 15000 }
                     },
                     "required": ["prompt"]
@@ -98,6 +98,7 @@ pub fn mcp_tools_catalog() -> Value {
                         "model": { "type": "string" },
                         "caller": { "type": "string" },
                         "gate": { "type": "string" },
+                        "execution_timeout_s": { "type": "integer", "minimum": 5, "maximum": 3600, "description": "Hard cap per spawned run, including verification; defaults to 3600s. cli_timeout_s remains the initial window." },
                         "worktree": { "type": "boolean", "default": true, "description": "Default true for non-read-only runs inside a git repo." },
                         "read_only": { "type": "boolean", "default": false },
                         "approve_paid": { "type": "boolean", "default": false },
@@ -743,6 +744,13 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
                 }
             }
 
+            let execution_timeout_s = match args.get("execution_timeout_s") {
+                None => None,
+                Some(value) => match value.as_u64().filter(|v| (5..=3600).contains(v)) {
+                    Some(seconds) => Some(seconds),
+                    None => return json!({ "ok": false, "error": "execution_timeout_s must be an integer in 5..3600" }),
+                },
+            };
             let single = args["prompt"].as_str().map(str::to_string);
             let mut prompts = string_vec(&args["prompts"]);
             if prompts.is_empty() {
@@ -787,6 +795,7 @@ async fn call_mcp_tool(tool_name: &str, raw_args: &Value, state: &AppState) -> V
             let (group, initial_runs) = dispatch_fanout_batch(
                 state.clone(),
                 FanoutRequest {
+                    execution_timeout_s,
                     prompts,
                     caller: args["caller"]
                         .as_str()
@@ -1362,6 +1371,44 @@ mod tests {
         let hermes_payload: Value =
             serde_json::from_str(hermes_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(hermes_payload["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn fanout_execution_timeout_schema_and_validation() {
+        let catalog = mcp_tools_catalog();
+        let fanout = catalog["tools"].as_array().unwrap().iter()
+            .find(|t| t["name"] == "lb_fanout").unwrap();
+        let timeout = &fanout["inputSchema"]["properties"]["execution_timeout_s"];
+        assert_eq!(timeout["type"], "integer");
+        assert_eq!(timeout["minimum"], 5);
+        assert_eq!(timeout["maximum"], 3600);
+        let st = AppState::new(Config::default(), DiscoveryData {
+            agents: vec![], keys: BTreeMap::new(), providers: BTreeMap::new(),
+            library_dirs: vec![], ssh_hosts: vec![], git_projects: vec![],
+            browsers: vec![], stores: vec![], keychain_slots: vec![],
+        }, crate::storage::SqliteStore::open_in_memory().unwrap());
+        for invalid in [json!(4), json!(3601), json!(-1), json!(5.5), json!("900"), json!(null)] {
+            let response = call_mcp_tool("lb_fanout", &json!({
+                "prompts": ["a", "b"], "execution_timeout_s": invalid, "wait_ms": 0,
+            }), &st).await;
+            assert_eq!(response["ok"], false);
+            assert!(response["error"].as_str().unwrap().contains("5..3600"));
+        }
+        assert!(st.store.list_runs_summary(10).is_empty());
+        let mut discovery = st.discovery.lock().unwrap().clone();
+        discovery.keys.insert("nim".into(), vec!["NIM_FIXTURE".into()]);
+        *st.discovery.lock().unwrap() = discovery.clone();
+        st.registry.refresh(&discovery, &Config::default());
+        for cap in [5, 3600] {
+            let response = call_mcp_tool("lb_fanout", &json!({
+                "prompts": ["Summarize alpha", "Summarize beta"],
+                "worker": "pi:nim", "execution_timeout_s": cap,
+                "read_only": true, "live_api": false, "wait_ms": 2000,
+            }), &st).await;
+            let runs = response["runs"].as_array().expect("fanout dispatched");
+            assert_eq!(runs.len(), 2);
+            assert!(runs.iter().all(|r| r["execution_timeout_s"] == cap), "{response}");
+        }
     }
 
     #[tokio::test]
