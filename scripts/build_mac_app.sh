@@ -5,34 +5,48 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORE_DIR="$ROOT_DIR/core"
 SWIFT_DIR="$ROOT_DIR/ui/macos-swift"
 APP_NAME="Lingonberry Router.app"
-APP_DIR="$ROOT_DIR/dist/$APP_NAME"
 DMG_PATH="$ROOT_DIR/dist/Lingonberry-Router.dmg"
 ICON_SRC="$SWIFT_DIR/Sources/LingonberryBar/Resources/appicon_1024.png"
 
 INSTALL=0
 CREATE_DMG=0
 SKIP_CORE=0
+STAGE_ONLY=""
 
-for arg in "$@"; do
-  case "$arg" in
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --install) INSTALL=1 ;;
     --dmg) CREATE_DMG=1 ;;
     --skip-core) SKIP_CORE=1 ;;
+    --stage-only) STAGE_ONLY="$2"; shift ;;
     -h|--help)
       cat <<'EOF'
-Usage: ./scripts/build_mac_app.sh [--install] [--dmg] [--skip-core]
-  --install     Copy Lingonberry Router.app into /Applications
-  --dmg         Create drag-and-drop installer dist/Lingonberry-Router.dmg
-  --skip-core   Reuse only core/target/release/lingonberry-core
+Usage: ./scripts/build_mac_app.sh [--install] [--dmg] [--skip-core] [--stage-only DIR]
+  --install       Copy Lingonberry Router.app into /Applications
+  --dmg           Create drag-and-drop installer dist/Lingonberry-Router.dmg
+  --skip-core     Reuse only core/target/release/lingonberry-core
+  --stage-only    Build .app into DIR without installing
 EOF
       exit 0
       ;;
     *)
-      echo "error: unknown flag '$arg'" >&2
+      echo "error: unknown flag '$1'" >&2
       exit 1
       ;;
   esac
+  shift
 done
+
+if [[ -n "$STAGE_ONLY" ]]; then
+  INSTALL=0
+  CREATE_DMG=0
+fi
+
+if [[ -n "$STAGE_ONLY" ]]; then
+  APP_DIR="$(cd "$STAGE_ONLY" && pwd)/$APP_NAME"
+else
+  APP_DIR="$ROOT_DIR/dist/$APP_NAME"
+fi
 
 # Output policy: one line per step; full tool output only on failure or with VERBOSE=1.
 step() { printf '  \033[38;5;161m●\033[0m %s\n' "$1"; }
@@ -107,7 +121,7 @@ if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconuti
   sips -z 512 512   "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512.png"    >/dev/null
   sips -z 1024 1024 "$ICON_SRC" --out "$ICONSET_DIR/icon_512x512@2x.png" >/dev/null
   iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/icon.icns"
-  mv "$ICONSET_PARENT" "$ROOT_DIR/dist/icon-build-$$"
+  mkdir -p "$ROOT_DIR/dist" && mv "$ICONSET_PARENT" "$ROOT_DIR/dist/icon-build-$$"
 fi
 
 if command -v codesign >/dev/null 2>&1; then

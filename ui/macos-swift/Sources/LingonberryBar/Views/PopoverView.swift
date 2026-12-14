@@ -175,6 +175,18 @@ struct HeaderView: View {
             .focusable(false)
             .help("Refresh")
 
+            Button(action: { InstallRebuilt.confirmAndRun() }) {
+                Text("Update")
+                    .font(mono(10.5, .medium))
+                    .foregroundStyle(theme.textMuted)
+                    .padding(.horizontal, 6)
+                    .frame(height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .help("Build the local source and install it")
+
             Button(action: onQuit) {
                 Text("Quit")
                     .font(mono(10.5, .medium))
