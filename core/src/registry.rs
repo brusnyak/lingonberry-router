@@ -35,6 +35,9 @@ pub fn now_sec() -> f64 {
 
 pub struct RegistryInner {
     pub workers: Vec<DiscoveredWorker>,
+    /// Workers named in `excluded_agents`: never auto-selected, but reachable when the caller pins
+    /// them by id (`worker=claude`). Excluded means "not automatic", not "unusable".
+    pub pinned_only: Vec<DiscoveredWorker>,
     pub keys: BTreeMap<String, KeyState>,
     pub down_workers: BTreeSet<String>,
     /// Worker cooldowns: worker_id -> cooling_until timestamp (seconds since epoch)
@@ -143,21 +146,26 @@ impl Registry {
 
     pub fn new(discovery: &DiscoveryData, cfg: &Config) -> Self {
         let excluded: BTreeSet<&str> = cfg.excluded_agents.iter().map(String::as_str).collect();
-        let mut workers: Vec<DiscoveredWorker> = build_workers(discovery)
-            .into_iter()
-            .filter(|w| !excluded.contains(w.agent.as_str()))
-            .map(|mut w| {
-                w.cost_tier = crate::agents::catalog_worker_cost_tier(
-                    &cfg.capabilities_catalog,
-                    &w.id,
-                    &w.agent,
-                    w.cost_tier,
-                );
-                w.cost_tier = model_cost_tier(&w.provider, w.model.as_deref(), w.cost_tier);
-                w
-            })
-            .collect();
+        let (mut workers, mut pinned_only) = {
+            let all: Vec<DiscoveredWorker> = build_workers(discovery);
+            let (held, auto): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|w| excluded.contains(w.agent.as_str()));
+            (auto, held)
+        };
+        let fix_tier = |mut w: DiscoveredWorker| {
+            w.cost_tier = crate::agents::catalog_worker_cost_tier(
+                &cfg.capabilities_catalog,
+                &w.id,
+                &w.agent,
+                w.cost_tier,
+            );
+            w.cost_tier = model_cost_tier(&w.provider, w.model.as_deref(), w.cost_tier);
+            w
+        };
+        workers = workers.into_iter().map(&fix_tier).collect();
+        pinned_only = pinned_only.into_iter().map(&fix_tier).collect();
         workers.sort_by(|a, b| a.id.cmp(&b.id));
+        pinned_only.sort_by(|a, b| a.id.cmp(&b.id));
 
         let mut provider_rpm_caps = cfg.provider_rpm.clone();
         for kc in &discovery.keychain_slots {
@@ -177,6 +185,7 @@ impl Registry {
             store: None,
             inner: Arc::new(Mutex::new(RegistryInner {
                 workers,
+                pinned_only,
                 keys,
                 down_workers: BTreeSet::new(),
                 worker_cooldowns: BTreeMap::new(),
@@ -193,22 +202,28 @@ impl Registry {
     pub fn refresh(&self, discovery: &DiscoveryData, cfg: &Config) {
         let mut guard = self.inner.lock().unwrap();
         let excluded: BTreeSet<&str> = cfg.excluded_agents.iter().map(String::as_str).collect();
-        let mut workers: Vec<DiscoveredWorker> = build_workers(discovery)
-            .into_iter()
-            .filter(|w| !excluded.contains(w.agent.as_str()))
-            .map(|mut w| {
-                w.cost_tier = crate::agents::catalog_worker_cost_tier(
-                    &cfg.capabilities_catalog,
-                    &w.id,
-                    &w.agent,
-                    w.cost_tier,
-                );
-                w.cost_tier = model_cost_tier(&w.provider, w.model.as_deref(), w.cost_tier);
-                w
-            })
-            .collect();
+        let (mut workers, mut pinned_only) = {
+            let all: Vec<DiscoveredWorker> = build_workers(discovery);
+            let (held, auto): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|w| excluded.contains(w.agent.as_str()));
+            (auto, held)
+        };
+        let fix_tier = |mut w: DiscoveredWorker| {
+            w.cost_tier = crate::agents::catalog_worker_cost_tier(
+                &cfg.capabilities_catalog,
+                &w.id,
+                &w.agent,
+                w.cost_tier,
+            );
+            w.cost_tier = model_cost_tier(&w.provider, w.model.as_deref(), w.cost_tier);
+            w
+        };
+        workers = workers.into_iter().map(&fix_tier).collect();
+        pinned_only = pinned_only.into_iter().map(&fix_tier).collect();
         workers.sort_by(|a, b| a.id.cmp(&b.id));
+        pinned_only.sort_by(|a, b| a.id.cmp(&b.id));
         guard.workers = workers;
+        guard.pinned_only = pinned_only;
         guard.rpm_limit = cfg.rpm_per_key;
         for (prov, rpm) in &cfg.provider_rpm {
             guard.provider_rpm_caps.entry(prov.clone()).or_insert(*rpm);
@@ -273,12 +288,14 @@ impl Registry {
         self.inner.lock().unwrap().workers.clone()
     }
 
+    /// Looks a worker up by id. Includes pin-only workers (`excluded_agents`), which are never
+    /// returned by `list_workers` and so never auto-selected.
     pub fn find_worker(&self, id: &str) -> Option<DiscoveredWorker> {
-        self.inner
-            .lock()
-            .unwrap()
+        let guard = self.inner.lock().unwrap();
+        guard
             .workers
             .iter()
+            .chain(guard.pinned_only.iter())
             .find(|w| w.id == id)
             .cloned()
     }
@@ -857,6 +874,28 @@ mod tests {
         second.refresh(&disc, &cfg);
         assert!(!store.load_worker_cooldowns(now_sec()).unwrap().contains_key("expired"));
         assert!(!second.is_worker_in_cooldown("expired"));
+    }
+
+    #[test]
+    fn excluded_agents_are_pinnable_but_never_listed_for_auto_selection() {
+        let mut disc = sample_discovery();
+        disc.agents.push(crate::types::Agent {
+            id: "claude".into(),
+            path: Some("/bin/true".into()),
+        });
+        let cfg = Config::default();
+        assert!(cfg.excluded_agents.iter().any(|a| a == "claude"));
+        let reg = Registry::new(&disc, &cfg);
+        // Auto-selection pool never contains it.
+        assert!(reg.list_workers().iter().all(|w| w.agent != "claude"));
+        // An explicit pin by id still resolves it, as a local (non-metered) CLI worker.
+        let w = reg.find_worker("claude").expect("explicit pin must resolve");
+        assert_eq!(w.agent, "claude");
+        assert_eq!(w.cost_tier, KeyCostTier::Local);
+        // Refresh keeps the same contract.
+        reg.refresh(&disc, &cfg);
+        assert!(reg.list_workers().iter().all(|w| w.agent != "claude"));
+        assert!(reg.find_worker("claude").is_some());
     }
 
     fn sample_discovery() -> DiscoveryData {
