@@ -152,6 +152,13 @@ impl Registry {
                 all.into_iter().partition(|w| excluded.contains(w.agent.as_str()));
             (auto, held)
         };
+        // Owner-defined agents from config: opt-in per call (pin-only) unless the owner says otherwise.
+        for (pin_only, w) in crate::discovery::build_custom_workers(&cfg.custom_agents) {
+            if workers.iter().chain(pinned_only.iter()).any(|e| e.id == w.id) {
+                continue;
+            }
+            if pin_only { pinned_only.push(w) } else { workers.push(w) }
+        }
         let fix_tier = |mut w: DiscoveredWorker| {
             w.cost_tier = crate::agents::catalog_worker_cost_tier(
                 &cfg.capabilities_catalog,
@@ -208,6 +215,13 @@ impl Registry {
                 all.into_iter().partition(|w| excluded.contains(w.agent.as_str()));
             (auto, held)
         };
+        // Owner-defined agents from config: opt-in per call (pin-only) unless the owner says otherwise.
+        for (pin_only, w) in crate::discovery::build_custom_workers(&cfg.custom_agents) {
+            if workers.iter().chain(pinned_only.iter()).any(|e| e.id == w.id) {
+                continue;
+            }
+            if pin_only { pinned_only.push(w) } else { workers.push(w) }
+        }
         let fix_tier = |mut w: DiscoveredWorker| {
             w.cost_tier = crate::agents::catalog_worker_cost_tier(
                 &cfg.capabilities_catalog,
@@ -874,6 +888,62 @@ mod tests {
         second.refresh(&disc, &cfg);
         assert!(!store.load_worker_cooldowns(now_sec()).unwrap().contains_key("expired"));
         assert!(!second.is_worker_in_cooldown("expired"));
+    }
+
+    fn custom(id: &str, bin: &str, pin_only: bool) -> crate::config::CustomAgent {
+        crate::config::CustomAgent {
+            id: id.into(),
+            bin: bin.into(),
+            args: vec!["--message".into(), "{prompt}".into()],
+            model_args: vec!["--model".into(), "{model}".into()],
+            read_only_args: vec!["--dry".into()],
+            write_access: true,
+            cost_tier: None,
+            pin_only,
+        }
+    }
+
+    #[test]
+    fn custom_agents_become_workers_without_code_changes() {
+        let mut disc = sample_discovery();
+        disc.agents.push(crate::types::Agent { id: "codex".into(), path: Some("/bin/true".into()) });
+        let mut cfg = Config::default();
+        cfg.custom_agents = vec![
+            custom("myagent", "/bin/echo", true),
+            custom("openagent", "/bin/echo", false),
+            custom("ghost", "/definitely/not/installed", true),
+            custom("codex", "/bin/echo", false),
+        ];
+        let reg = Registry::new(&disc, &cfg);
+        // Pin-only agents resolve by id but are not in the auto pool.
+        let w = reg.find_worker("myagent").expect("custom agent must resolve");
+        assert!(w.write_access);
+        assert_eq!(w.cost_tier, KeyCostTier::Local);
+        assert!(reg.list_workers().iter().all(|w| w.id != "myagent"));
+        // Opt-in-to-auto agents join the pool.
+        assert!(reg.list_workers().iter().any(|w| w.id == "openagent"));
+        // A missing executable never creates a phantom worker; a built-in id is never shadowed.
+        assert!(reg.find_worker("ghost").is_none());
+        assert_eq!(reg.find_worker("codex").and_then(|w| w.path).as_deref(), Some("/bin/true"));
+        reg.refresh(&disc, &cfg);
+        assert!(reg.find_worker("myagent").is_some());
+    }
+
+    #[test]
+    fn custom_agent_args_expand_templates_and_always_carry_the_prompt() {
+        let ca = custom("a", "/bin/echo", true);
+        let cwd = std::path::Path::new("/tmp/w");
+        let plain = crate::discovery::custom_agent_args(&ca, None, cwd, false, "do it");
+        assert_eq!(plain, vec!["--message", "do it"]);
+        let full = crate::discovery::custom_agent_args(&ca, Some("m1"), cwd, true, "do it");
+        assert_eq!(full, vec!["--message", "do it", "--model", "m1", "--dry"]);
+        // No {prompt} anywhere: the prompt is appended so the task is never dropped.
+        let bare = crate::config::CustomAgent {
+            id: "b".into(), bin: "/bin/echo".into(), args: vec!["--yes".into(), "--dir={cwd}".into()],
+            ..Default::default()
+        };
+        let args = crate::discovery::custom_agent_args(&bare, None, cwd, false, "task");
+        assert_eq!(args, vec!["--yes", "--dir=/tmp/w", "task"]);
     }
 
     #[test]

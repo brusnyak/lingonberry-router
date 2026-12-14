@@ -737,6 +737,76 @@ pub fn build_workers(d: &DiscoveryData) -> Vec<DiscoveredWorker> {
     out
 }
 
+/// Workers for owner-defined agents (`config.custom_agents`). Returns `(pin_only, worker)` pairs; an
+/// agent whose executable cannot be found is skipped so a typo never makes a phantom worker.
+pub fn build_custom_workers(custom: &[crate::config::CustomAgent]) -> Vec<(bool, DiscoveredWorker)> {
+    let mut out = Vec::new();
+    for ca in custom {
+        let id = ca.id.trim();
+        if id.is_empty() || ca.bin.trim().is_empty() {
+            continue;
+        }
+        let path = if std::path::Path::new(&ca.bin).is_absolute() {
+            std::path::Path::new(&ca.bin).exists().then(|| ca.bin.clone())
+        } else {
+            which::which(&ca.bin).ok().map(|p| p.to_string_lossy().into_owned())
+        };
+        let Some(path) = path else { continue };
+        let tier = ca.cost_tier.as_deref().map(KeyCostTier::from_str).unwrap_or(KeyCostTier::Local);
+        out.push((
+            ca.pin_only,
+            DiscoveredWorker {
+                id: id.to_string(),
+                agent: id.to_string(),
+                key_name: None,
+                provider: id.to_string(),
+                base_url: None,
+                model: None,
+                write_access: ca.write_access,
+                path: Some(path),
+                cost_tier: tier,
+                is_remote: false,
+                ssh_host: None,
+                tunnel_port: None,
+                capabilities: crate::capabilities::probe_model_capabilities(None, id, id),
+            },
+        ));
+    }
+    out
+}
+
+/// Expands a custom agent's argument templates. `{prompt}`, `{model}` and `{cwd}` are substituted in
+/// every template argument; if no template mentions `{prompt}` the prompt is appended as the last
+/// argument, so a bare `["--yes"]` definition still receives its task.
+pub fn custom_agent_args(
+    ca: &crate::config::CustomAgent,
+    model: Option<&str>,
+    cwd: &Path,
+    read_only: bool,
+    prompt: &str,
+) -> Vec<String> {
+    let model = model.map(str::trim).filter(|m| !m.is_empty());
+    let cwd = cwd.to_string_lossy();
+    let expand = |t: &String| -> String {
+        t.replace("{prompt}", prompt)
+            .replace("{model}", model.unwrap_or(""))
+            .replace("{cwd}", &cwd)
+    };
+    let mut args: Vec<String> = ca.args.iter().map(&expand).collect();
+    if model.is_some() {
+        args.extend(ca.model_args.iter().map(&expand));
+    }
+    if read_only {
+        args.extend(ca.read_only_args.iter().map(&expand));
+    }
+    let mentions_prompt = ca.args.iter().chain(&ca.model_args).chain(&ca.read_only_args)
+        .any(|t| t.contains("{prompt}"));
+    if !mentions_prompt {
+        args.push(prompt.to_string());
+    }
+    args
+}
+
 /// Models offered to `pi` and `/v1/models` per provider: the configured default, plus known pool models.
 /// Pi speaks the native Gemini API to a provider literally named "google", which the
 /// OpenAI-compatible proxy cannot serve, so register it with Pi under an alias.

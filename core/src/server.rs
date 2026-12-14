@@ -2210,14 +2210,22 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
                     // lets read-only workers keep a shell for web research and inspection.
                     let os_sandboxed = selected_sandbox == SandboxTier::Seatbelt
                         || (selected_sandbox == SandboxTier::Bubblewrap && which::which("bwrap").is_ok());
-                    let mut args = build_worker_cli_args(
-                        &worker.agent,
-                        &worker.provider,
-                        worker.model.as_deref(),
-                        &work_dir,
-                        read_only,
-                        &worker_prompt,
-                    );
+                    let custom_agent = state.config.lock().unwrap().custom_agents.iter()
+                        .find(|c| c.id == worker.agent).cloned();
+                    let mut args = if let Some(ca) = custom_agent {
+                        crate::discovery::custom_agent_args(
+                            &ca, worker.model.as_deref(), &work_dir, read_only, &worker_prompt,
+                        )
+                    } else {
+                        build_worker_cli_args(
+                            &worker.agent,
+                            &worker.provider,
+                            worker.model.as_deref(),
+                            &work_dir,
+                            read_only,
+                            &worker_prompt,
+                        )
+                    };
                     if worker.agent == "pi" && read_only && os_sandboxed {
                         grant_sandboxed_read_only_shell(&mut args);
                     }
@@ -7968,6 +7976,38 @@ mod tests {
         });
         assert_ne!(dispatch("add a docs row").state, RunState::Blocked);
         assert_ne!(dispatch("write a FastAPI spec with a DELETE endpoint; drop results and delete the cache").state, RunState::Blocked);
+    }
+
+    #[tokio::test]
+    async fn owner_defined_agent_runs_through_dispatch_with_its_template() {
+        // Any command-line agent defined in config must run end to end, with no code change:
+        // `/bin/echo` stands in for an arbitrary tool that takes a prompt.
+        let mut cfg = Config::default();
+        cfg.custom_agents = vec![crate::config::CustomAgent {
+            id: "echoer".into(),
+            bin: "/bin/echo".into(),
+            args: vec!["got:{prompt}".into()],
+            pin_only: true,
+            ..Default::default()
+        }];
+        let discovery = test_state().discovery.lock().unwrap().clone();
+        let state = AppState::new(cfg, discovery, SqliteStore::open_in_memory().unwrap());
+        assert!(state.registry.find_worker("echoer").is_some(), "custom agent must register");
+        let run = dispatch_run_async(state.clone(), DispatchOptions {
+            prompt: "ping-7431".into(),
+            worker_id: Some("echoer".into()),
+            simulate_fault: Some("none".into()),
+            ..Default::default()
+        });
+        let mut last = run.clone();
+        for _ in 0..200 {
+            last = state.store.get_run(&run.id).unwrap_or_else(|| run.clone());
+            if !matches!(last.state, RunState::Queued | RunState::Leased | RunState::Running) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_ne!(last.state, RunState::Blocked, "{:?}", last.error);
+        assert_eq!(last.worker, "echoer");
+        assert!(last.output.as_deref().unwrap_or("").contains("ping-7431"), "{:?} / {:?}", last.output, last.error);
     }
 
     #[tokio::test]

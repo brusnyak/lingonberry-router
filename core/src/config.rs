@@ -57,8 +57,44 @@ fn default_overnight_max_runs() -> usize {
     5
 }
 
+/// A worker the owner defines in config instead of code: any command-line agent or script that takes a
+/// prompt. Argument templates may use `{prompt}`, `{model}` and `{cwd}`.
+///
+/// ```json
+/// {"id": "aider", "bin": "aider", "args": ["--message", "{prompt}", "--yes"],
+///  "model_args": ["--model", "{model}"], "write_access": true}
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct CustomAgent {
+    /// Worker id used to pin it (`worker=<id>`); also the agent name in receipts.
+    pub id: String,
+    /// Executable name on PATH, or an absolute path.
+    pub bin: String,
+    /// Arguments for every run. Must contain `{prompt}` somewhere, or the prompt is appended last.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Extra arguments added only when a model is requested.
+    #[serde(default)]
+    pub model_args: Vec<String>,
+    /// Extra arguments added only for read-only runs (e.g. a plan-only flag).
+    #[serde(default)]
+    pub read_only_args: Vec<String>,
+    /// Whether the agent may edit files in its worktree.
+    #[serde(default)]
+    pub write_access: bool,
+    /// `local` (default, a subscription or local tool), `free_tier` or `metered_paid`.
+    #[serde(default)]
+    pub cost_tier: Option<String>,
+    /// Pin-only: never chosen by automatic routing. Default true, so a new agent is opt-in per call.
+    #[serde(default = "default_true")]
+    pub pin_only: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
+    /// Owner-defined workers (see `CustomAgent`); lets any CLI agent or script run through the router.
+    #[serde(default)]
+    pub custom_agents: Vec<CustomAgent>,
     pub port: u16,
     pub default_worker: String,
     pub max_inflight_per_key: usize,
@@ -205,6 +241,7 @@ fn default_provider_rpm() -> BTreeMap<String, usize> {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            custom_agents: Vec::new(),
             port: 8799,
             default_worker: "pi".to_string(),
             max_inflight_per_key: 3,
