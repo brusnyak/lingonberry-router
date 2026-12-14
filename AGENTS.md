@@ -107,8 +107,14 @@ recent worker log output or `last_activity_at` extends the check by `stall_timeo
 branch. Stalled or capped runs stop as blocked with `needs_approval`, retain their
 worktree (even with no diff), and save a partial binary patch under
 `~/.lingonberry/patches/`; errors distinguish `execution_stall` from `execution_cap`.
-They are held for review rather than automatically retried. CLI and graph waits
-allow the watchdog budget and bounded cleanup.
+They are held for review rather than automatically retried. NIM starts checking
+inactivity after `min(cli_timeout_s, stall_timeout_s)`, retaining the hard cap and
+activity extensions. An unpinned read-only NIM `execution_stall` without a worktree
+or held recovery state may fail over once under the existing paid-approval policy.
+Write runs and held worktrees are never replayed on a stall. CLI and graph waits
+allow the watchdog budget and bounded cleanup. Seatbelt profile setup failures
+report the failing work-directory or profile path and filesystem error; runtime
+denials retain the worker's stderr.
 
 Run submission (CLI, `lb_run`, `lb_fanout`) rejects verification pipelines ending in
 `tail`, `head`, `grep`, or `cat` because they can mask the command's exit code. Use

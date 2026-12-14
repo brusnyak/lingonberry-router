@@ -1043,6 +1043,10 @@ enum DeadlineDecision {
     Kill,
 }
 
+fn first_watchdog_window(provider: &str, cli_s: u64, stall_s: u64) -> u64 {
+    if provider == "nim" { cli_s.min(stall_s) } else { cli_s }
+}
+
 /// The initial window is handled by the caller; a hard cap always wins over activity.
 fn execution_deadline_decision(
     elapsed: u64,
@@ -2223,19 +2227,22 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
                     let mut docker_env_file: Option<std::path::PathBuf> = None;
                     let use_seatbelt_wrapper = selected_sandbox == SandboxTier::Seatbelt && worker.agent != "codex";
                     let mut cmd = if use_seatbelt_wrapper {
-                        if let Some((sb_path, _)) = dirs::home_dir()
-                            .and_then(|h| write_seatbelt_profile(&worker.agent, &run_id, &h, &work_dir, read_only))
-                        {
-                            let mut c = TokioCommand::new("/usr/bin/sandbox-exec");
-                            c.arg("-f").arg(sb_path).arg(bin_path).args(&args);
-                            c
-                        } else {
-                            state.store.set_run_failure_class(&run_id, Some("sandbox_denied".into()));
-                            state.store.finish_run_with_gate(&run_id, RunState::Blocked,
-                                Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
-                                Some("Seatbelt profile unavailable or unsafe work directory; nothing was run".into()),
-                                None, None, None);
-                            return;
+                        match dirs::home_dir()
+                            .ok_or_else(|| format!("home directory unavailable for sandbox at {}", work_dir.display()))
+                            .and_then(|h| write_seatbelt_profile(&worker.agent, &run_id, &h, &work_dir, read_only)) {
+                            Ok((sb_path, _)) => {
+                                let mut c = TokioCommand::new("/usr/bin/sandbox-exec");
+                                c.arg("-f").arg(sb_path).arg(bin_path).args(&args);
+                                c
+                            }
+                            Err(err) => {
+                                state.store.set_run_failure_class(&run_id, Some("sandbox_denied".into()));
+                                state.store.finish_run_with_gate(&run_id, RunState::Blocked,
+                                    Some(run_started.elapsed().as_millis() as u64), Some(false), Some("not_run"),
+                                    Some(format!("sandbox_denied: {err}; nothing was run")),
+                                    None, None, None);
+                                return;
+                            }
                         }
                     } else if selected_sandbox == SandboxTier::Bubblewrap
                         && which::which("bwrap").is_ok()
@@ -2751,7 +2758,8 @@ fn dispatch_run_attempt(state: AppState, mut opts: DispatchOptions, retry_from: 
         };
 
         let watchdog = async {
-            let mut deadline = initial_deadline;
+            let mut deadline = execution_started + std::time::Duration::from_secs(
+                first_watchdog_window(&worker.provider, cli_timeout_s, stall_s));
             loop {
                 tokio::time::sleep_until(deadline).await;
                 let elapsed = execution_started.elapsed().as_secs();
@@ -2877,8 +2885,12 @@ impl Drop for AttemptCompletion {
 /// replacement prevents further failovers (including dispatch-time key failover).
 fn finish_worker_attempt(state: &AppState, run_id: &str, mut opts: DispatchOptions, paid_allowed: bool) -> Option<Run> {
     let run = state.store.get_run(run_id)?;
+    let nim_read_only_stall = run.provider.as_deref() == Some("nim")
+        && run.failure_class.as_deref() == Some("execution_stall")
+        && opts.read_only && run.worktree_path.is_none()
+        && run.worktree_status.as_deref() != Some("needs_approval");
     let infra_failure = matches!(run.state, RunState::Failed | RunState::Escalated | RunState::Blocked)
-        && run.failure_class.as_deref().is_some_and(is_retryable_provider_failure);
+        && (run.failure_class.as_deref().is_some_and(is_retryable_provider_failure) || nim_read_only_stall);
     state.registry.record_worker_outcome(&run.worker, infra_failure);
     if !infra_failure || opts.worker_id.as_deref().is_some_and(|id| !id.trim().is_empty())
         || run.failover_from.is_some() {
@@ -7298,6 +7310,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn openrouter_configured_nemotron_free_dispatch_needs_no_paid_approval() {
+        let model = "nvidia/nemotron-3.5-super-vl:free";
+        for explicit in [true, false] {
+            let mut disc = test_state().discovery.lock().unwrap().clone();
+            disc.keys.insert("openrouter".into(), vec!["UNSET_OPENROUTER_TEST".into()]);
+            disc.keychain_slots.push(KeychainSlotMeta {
+                slot: "UNSET_OPENROUTER_TEST".into(), provider: "openrouter".into(), label: "test".into(),
+                cost_tier: "metered_paid".into(), rpm_limit: None, base_url: None, model: Some(model.into()),
+            });
+            let st = AppState::new(Config::default(), disc, SqliteStore::open_in_memory().unwrap());
+            let run = dispatch_run_async(st, DispatchOptions {
+                prompt: "Summarize this change".into(), worker_id: explicit.then(|| "pi:openrouter".into()),
+                allow_keys: true, read_only: true, simulate_fault: Some("none".into()), ..Default::default()
+            });
+            assert_eq!(run.state, RunState::Running, "{:?}", run.error);
+            assert_eq!(run.model.as_deref(), Some(model));
+            assert_eq!(run.cost_tier.as_deref(), Some("free_tier"));
+        }
+    }
+
     #[test]
     fn synthetic_prompts_are_hidden_but_real_work_is_not() {
         assert!(is_synthetic_prompt("Generic public task, no files attached. Reply with exactly: ok"));
@@ -7463,6 +7496,41 @@ mod tests {
         assert_eq!(execution_deadline_decision(3600, 0, 120, 3600), Kill);
         assert_eq!(execution_deadline_decision(3601, 0, 120, 3600), Kill);
         assert_eq!(execution_deadline_decision(600, 0, 120, 600), Kill);
+    }
+
+    #[test]
+    fn nim_stall_check_precedes_full_cli_window() {
+        assert_eq!(first_watchdog_window("nim", 300, 120), 120);
+        assert_eq!(first_watchdog_window("nim", 60, 120), 60);
+        assert_eq!(first_watchdog_window("google", 300, 120), 300);
+    }
+
+    #[tokio::test]
+    async fn nim_stall_retries_without_replaying_partial_work() {
+        let st = failover_test_state();
+        let original = insert_failed_attempt(&st, "execution_stall");
+        assert!(finish_worker_attempt(&st, &original.id, DispatchOptions {
+            read_only: true, allow_keys: true, simulate_fault: Some("none".into()),
+            ..Default::default()
+        }, false).is_some());
+
+        let st = failover_test_state();
+        let pinned = insert_failed_attempt(&st, "execution_stall");
+        assert!(finish_worker_attempt(&st, &pinned.id, DispatchOptions {
+            worker_id: Some("pi:nim".into()), read_only: true, allow_keys: true,
+            ..Default::default()
+        }, false).is_none());
+
+        let st = failover_test_state();
+        let held = insert_failed_attempt(&st, "execution_stall");
+        st.store.set_run_worktree_status(&held.id, Some("needs_approval".into()), None);
+        assert!(finish_worker_attempt(&st, &held.id, DispatchOptions {
+            read_only: true, allow_keys: true, ..Default::default()
+        }, false).is_none());
+
+        let st = failover_test_state();
+        let write = insert_failed_attempt(&st, "execution_stall");
+        assert!(finish_worker_attempt(&st, &write.id, DispatchOptions::default(), false).is_none());
     }
 
     #[cfg(unix)]

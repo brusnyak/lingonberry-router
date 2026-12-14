@@ -220,15 +220,16 @@ fn codex_state_rules(home: &Path) -> String {
     )
 }
 
-pub fn write_seatbelt_profile(agent: &str, run_id: &str, home: &Path, worktree_path: &Path, read_only: bool) -> Option<(PathBuf, String)> {
+pub fn write_seatbelt_profile(agent: &str, run_id: &str, home: &Path, worktree_path: &Path, read_only: bool) -> Result<(PathBuf, String), String> {
     // Fail closed on root (including aliases), missing paths, and non-directories.
     // A worktree write exception for / would permit writes across the filesystem.
-    let resolved = worktree_path.canonicalize().ok()?;
+    let resolved = worktree_path.canonicalize()
+        .map_err(|e| format!("cannot resolve sandbox work directory {}: {e}", worktree_path.display()))?;
     if resolved.parent().is_none() || !resolved.is_dir() {
-        return None;
+        return Err(format!("unsafe sandbox work directory {} (resolved to {})", worktree_path.display(), resolved.display()));
     }
     let dir = lingonberry_home().join("sandboxes");
-    fs::create_dir_all(&dir).ok()?;
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create sandbox directory {}: {e}", dir.display()))?;
     let mut sbpl = build_macos_seatbelt_profile_for(agent, home, &resolved, read_only);
     if agent == "codex" {
         sbpl.push_str(&codex_state_rules(home));
@@ -237,8 +238,8 @@ pub fn write_seatbelt_profile(agent: &str, run_id: &str, home: &Path, worktree_p
     hasher.update(sbpl.as_bytes());
     let hash = format!("{:x}", hasher.finalize())[..12].to_string();
     let path = dir.join(format!("run-{run_id}-{hash}.sb"));
-    fs::write(&path, sbpl).ok()?;
-    Some((path, hash))
+    fs::write(&path, sbpl).map_err(|e| format!("cannot write sandbox profile {}: {e}", path.display()))?;
+    Ok((path, hash))
 }
 
 /// Writes `OPENAI_API_KEY=<token>` to a 0600 file so the token never appears in `docker run` argv (`ps`).
@@ -426,13 +427,23 @@ mod tests {
         for path in ["/", "/private/tmp/../..", "/./"] {
             for agent in ["pi", "codex"] {
                 for read_only in [false, true] {
-                    assert!(write_seatbelt_profile(agent, "root-test", Path::new("/Users/u"), Path::new(path), read_only).is_none());
+                    assert!(write_seatbelt_profile(agent, "root-test", Path::new("/Users/u"), Path::new(path), read_only).is_err());
                 }
             }
         }
         let profile = build_macos_seatbelt_profile(Path::new("/Users/u"), Path::new("/"), false);
         assert!(!profile.contains("  (subpath \"/\")"));
         assert!(profile.contains("(deny file-write* (subpath \"/\"))"));
+    }
+
+    #[test]
+    fn seatbelt_setup_error_names_rejected_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing-workdir");
+        for path in [Path::new("/"), missing.as_path()] {
+            let result = write_seatbelt_profile("pi", "path-error", tmp.path(), path, true);
+            assert!(format!("{result:?}").contains(path.to_str().unwrap()), "{result:?}");
+        }
     }
 
     #[test]

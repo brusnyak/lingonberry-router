@@ -13,6 +13,38 @@ Superseded historical proposals and old specs live in [archive/](./archive/). Th
 
 ## State (7 Dec 2026, branch `agent/studio-compile`, committed; installed on the owner's Mac)
 
+### Rust reliability telemetry investigation (14 Dec 2026, local worktree)
+
+Problem/user/evidence: routed workers report paid approval, timeout and sandbox
+failures in 24h telemetry. Scope: Rust core and focused regressions; no UI,
+scripts, credentials or installed-runtime changes. Acceptance: regressions fail
+before each fix and pass after; `cargo test --manifest-path core/Cargo.toml --lib`.
+
+Confirmed fixes: NIM previously waited the entire initial CLI window before its
+first stall check, and read-only stalls were excluded from one-shot failover.
+It now checks at the shorter CLI/stall window and retries only unpinned read-only
+stalls without an isolated or held worktree. Seatbelt profile setup discarded
+filesystem errors through `Option`; it now returns the failing path and cause.
+The two NIM regressions and sandbox path regression failed before these fixes and
+passed afterward. An additional configured-default dispatch test covers the exact
+OpenRouter model `nvidia/nemotron-3.5-super-vl:free`, already supported as free by
+the existing classifier and registry tests; no billing behavior change was needed.
+
+Open: code alone cannot attribute the historical OpenRouter approval failures or
+Google runtime denial to a particular deployed model/path. Current
+`execution_timeout` is emitted when a run expires waiting for a worker slot;
+the NIM stall fix does not establish the cause of the historical timeout count.
+Baseline library gate: 254 passed, 3 failed, 2 ignored. The three failures require
+`sandbox-exec` and fail under the outer sandbox. Host test permission was rejected
+with `approval request failed`. Final required library gate: 258 passed, 3 failed,
+2 ignored (exit 101); all four new tests pass, with the same three baseline
+failures: `mcp_fanout_and_run_honor_explicit_worker_and_model_or_reject`,
+`read_only_profile_blocks_writes_in_the_worktree`, and
+`seatbelt_profile_parses_and_denies_fake_credential_reads`. `git diff --check`
+passes. Partial: rerun `cargo test --manifest-path core/Cargo.toml --lib` with host
+sandbox permissions to satisfy the gate; no tests were skipped to claim success.
+Owning ticket: `T-20261205-39`. No deployment or installed binary update.
+
 ### Progress-aware execution deadline (14 Dec 2026, local worktree)
 
 Problem/user/evidence: active routed workers were killed at the initial CLI window,
@@ -28,8 +60,14 @@ recent worker log output or `last_activity_at` extends the check by `stall_timeo
 branch. Stalled or capped runs stop as blocked with `needs_approval`, retain their
 worktree (even with no diff), and save a partial binary patch under
 `~/.lingonberry/patches/`; errors distinguish `execution_stall` from `execution_cap`.
-They are held for review rather than automatically retried. CLI and graph waits
-allow the watchdog budget and bounded cleanup.
+They are held for review rather than automatically retried. NIM starts checking
+inactivity after `min(cli_timeout_s, stall_timeout_s)`, retaining the hard cap and
+activity extensions. An unpinned read-only NIM `execution_stall` without a worktree
+or held recovery state may fail over once under the existing paid-approval policy.
+Write runs and held worktrees are never replayed on a stall. CLI and graph waits
+allow the watchdog budget and bounded cleanup. Seatbelt profile setup failures
+report the failing work-directory or profile path and filesystem error; runtime
+denials retain the worker's stderr.
 
 Validation: `cargo build --locked --manifest-path core/Cargo.toml` passed.
 `cargo test --locked --manifest-path core/Cargo.toml --lib -- --skip mcp_fanout_and_run_honor_explicit_worker_and_model_or_reject --skip read_only_profile_blocks_writes_in_the_worktree --skip seatbelt_profile_parses_and_denies_fake_credential_reads --skip openrouter_proxy_gates_the_requested_model`
