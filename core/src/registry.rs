@@ -280,6 +280,14 @@ impl Registry {
             }
         }
         guard.keys.retain(|k, _| live_names.contains(k));
+        // Reuse the durable cooldown store for key and model scopes, too. No second
+        // health database or scheduler: every selector consults this registry.
+        let persisted = guard.worker_cooldowns.clone();
+        for key in guard.keys.values_mut() {
+            if let Some(until) = persisted.get(&format!("key:{}", key.name)) {
+                key.cooling_until = key.cooling_until.max(*until);
+            }
+        }
     }
 
     pub fn set_rpm_limit(&self, target: &str, rpm: usize) -> bool {
@@ -367,6 +375,16 @@ impl Registry {
             }
             if let Some(rs) = reset_after_s {
                 k.rate_reset_at = Some(now + rs as f64);
+            }
+        }
+        if let Some(key) = guard.keys.get(key_name).filter(|k| k.cooling_until > now) {
+            let until = key.cooling_until;
+            let scope = format!("key:{key_name}");
+            guard.worker_cooldowns.insert(scope.clone(), until);
+            if let Some(store) = &self.store {
+                if let Err(error) = store.save_worker_cooldown(&scope, until) {
+                    eprintln!("key cooldown persistence failed: {error}");
+                }
             }
         }
         if let Some((prov, cap)) = provider_cap_update {
@@ -491,13 +509,14 @@ impl Registry {
         exclude: Option<&str>,
         allow_paid: bool,
     ) -> Option<DiscoveredWorker> {
-        self.select_best_worker_excluding_tier_matching(exclude, allow_paid, |_| true)
+        self.select_best_worker_excluding_tier_matching(exclude, allow_paid, None, |_| true)
     }
 
     pub fn select_best_worker_excluding_tier_matching(
         &self,
         exclude: Option<&str>,
         allow_paid: bool,
+        model: Option<&str>,
         eligible: impl Fn(&DiscoveredWorker) -> bool,
     ) -> Option<DiscoveredWorker> {
         let guard = self.inner.lock().unwrap();
@@ -515,14 +534,18 @@ impl Registry {
             if exclude == Some(w.id.as_str()) {
                 continue;
             }
-            if !allow_paid && w.cost_tier == KeyCostTier::MeteredPaid {
+            if guard.worker_cooldowns.get(&Self::model_scope(&w.id, model.or(w.model.as_deref())))
+                .is_some_and(|until| now < *until) { continue; }
+            if !allow_paid && model_cost_tier(&w.provider, model.or(w.model.as_deref()), w.cost_tier)
+                == KeyCostTier::MeteredPaid {
                 continue;
             }
-            let routable = (w.agent == "pi" && w.key_name.is_none()) || w.key_name.is_some();
+            let keyed = w.agent == "pi" || w.key_name.is_some() || w.base_url.is_some();
+            let routable = w.path.is_some() || (w.base_url.is_some() && w.model.is_some());
             if !routable || !eligible(w) {
                 continue;
             }
-            let headroom = Self::headroom_in(&guard, &w.provider, now);
+            let headroom = if keyed { Self::headroom_in(&guard, &w.provider, now) } else { 1 };
             if headroom == 0 {
                 continue;
             }
@@ -554,6 +577,28 @@ impl Registry {
         let guard = self.inner.lock().unwrap();
         guard.down_workers.contains(worker_id)
             || guard.worker_cooldowns.get(worker_id).is_some_and(|until| now_sec() < *until)
+    }
+
+    fn model_scope(worker_id: &str, model: Option<&str>) -> String {
+        format!("model:{}", serde_json::json!([worker_id, model.unwrap_or("")]))
+    }
+
+    pub fn is_model_cooling(&self, worker_id: &str, model: Option<&str>) -> bool {
+        self.inner.lock().unwrap().worker_cooldowns
+            .get(&Self::model_scope(worker_id, model))
+            .is_some_and(|until| now_sec() < *until)
+    }
+
+    pub fn mark_model_degraded(&self, worker_id: &str, model: Option<&str>) {
+        self.mark_worker_degraded(&Self::model_scope(worker_id, model), 600);
+    }
+
+    pub fn mark_key_degraded(&self, key_name: &str, seconds: u64) {
+        self.mark_worker_degraded(&format!("key:{key_name}"), seconds);
+        let mut guard = self.inner.lock().unwrap();
+        if let Some(key) = guard.keys.get_mut(key_name) {
+            key.cooling_until = key.cooling_until.max(now_sec() + seconds as f64);
+        }
     }
 
     /// Mark a worker as health-degraded for a short cooldown period.
@@ -598,24 +643,7 @@ impl Registry {
     }
 
     pub fn select_best_worker(&self) -> Option<DiscoveredWorker> {
-        if let Some(w) = self.select_best_worker_excluding_tier(None, false) {
-            return Some(w);
-        }
-        let guard = self.inner.lock().unwrap();
-        let available: Vec<&DiscoveredWorker> = guard
-            .workers
-            .iter()
-            .filter(|w| !guard.down_workers.contains(&w.id))
-            .filter(|w| !guard.worker_cooldowns.get(&w.id).is_some_and(|until| now_sec() < *until))
-            .filter(|w| w.cost_tier != KeyCostTier::MeteredPaid)
-            .collect();
-
-        available
-            .iter()
-            .find(|w| w.agent == "pi" && w.key_name.is_none())
-            .or_else(|| available.iter().find(|w| w.key_name.is_none()))
-            .or_else(|| available.first())
-            .map(|w| (*w).clone())
+        self.select_best_worker_excluding_tier(None, false)
     }
 
     pub fn find_fallback_worker(
@@ -633,6 +661,8 @@ impl Registry {
                     || guard.worker_cooldowns.get(&w.id).is_some_and(|until| now < *until) {
                     return false;
                 }
+                if guard.worker_cooldowns.get(&Self::model_scope(&w.id, w.model.as_deref()))
+                    .is_some_and(|until| now < *until) { return false; }
                 let Some(slot) = &w.key_name else {
                     return false;
                 };
@@ -791,15 +821,35 @@ impl Registry {
                 k.ok += 1;
             } else {
                 k.fail += 1;
-                k.cooling_until = now_sec() + cooldown as f64;
+                k.cooling_until = k.cooling_until.max(now_sec() + cooldown as f64);
+            }
+        }
+        if !ok {
+            if let Some(key) = guard.keys.get(name) {
+                let until = key.cooling_until;
+                let scope = format!("key:{name}");
+                guard.worker_cooldowns.insert(scope.clone(), until);
+                if let Some(store) = &self.store {
+                    if let Err(error) = store.save_worker_cooldown(&scope, until) {
+                        eprintln!("key cooldown persistence failed: {error}");
+                    }
+                }
             }
         }
     }
 
     pub fn clear_cooldown(&self, name: &str) -> bool {
         let mut guard = self.inner.lock().unwrap();
-        if let Some(k) = guard.keys.get_mut(name) {
-            k.cooling_until = 0.0;
+        if guard.keys.contains_key(name) {
+            let scope = format!("key:{name}");
+            if let Some(store) = &self.store {
+                if let Err(error) = store.clear_worker_cooldown(&scope) {
+                    eprintln!("key cooldown reset failed: {error}");
+                    return false;
+                }
+            }
+            guard.keys.get_mut(name).unwrap().cooling_until = 0.0;
+            guard.worker_cooldowns.remove(&scope);
             return true;
         }
         false
@@ -871,6 +921,77 @@ impl Registry {
 mod tests {
     use super::*;
     use crate::types::Provider;
+
+    #[test]
+    fn model_and_key_cooldowns_survive_restart_without_poisoning_siblings() {
+        let store = crate::storage::SqliteStore::open_in_memory().unwrap();
+        let disc = sample_discovery();
+        let cfg = Config::default();
+        let first = Registry::with_store(&disc, &cfg, store.clone());
+        let worker = first.find_worker("pi:nim").unwrap();
+        first.mark_model_degraded(&worker.id, worker.model.as_deref());
+        first.mark_key_degraded("NIM_1", 600);
+        let restarted = Registry::with_store(&disc, &cfg, store.clone());
+        assert!(restarted.is_model_cooling(&worker.id, worker.model.as_deref()));
+        assert!(!restarted.is_model_cooling(&worker.id, Some("another-model")));
+        assert!(!restarted.is_worker_down(&worker.id));
+        assert_eq!(restarted.lease_key_in(None, Some("nim")).unwrap(), "NIM_2");
+        assert!(restarted.key_status().iter().find(|k| k.name == "NIM_1").unwrap().cooling_remaining_s > 0);
+        assert!(restarted.clear_cooldown("NIM_1"));
+        let recovered = Registry::with_store(&disc, &cfg, store);
+        assert_eq!(recovered.key_status().iter().find(|k| k.name == "NIM_1").unwrap().cooling_remaining_s, 0);
+        assert!(recovered.is_model_cooling(&worker.id, worker.model.as_deref()));
+    }
+
+    #[test]
+    fn automatic_fallback_can_use_a_local_cli_without_api_keys() {
+        let mut disc = sample_discovery();
+        disc.keys.clear();
+        disc.providers.clear();
+        disc.agents.push(crate::types::Agent { id: "codex".into(), path: Some("/bin/true".into()) });
+        let mut cfg = Config::default();
+        cfg.custom_agents = vec![custom("local-script", "/bin/echo", false)];
+        let reg = Registry::new(&disc, &cfg);
+        let fallback = reg.select_best_worker_excluding(Some("codex")).unwrap();
+        assert_eq!(fallback.id, "local-script");
+        reg.mark_model_degraded("local-script", None);
+        assert!(reg.select_best_worker_excluding(Some("codex")).is_none());
+        assert_eq!(reg.select_best_worker_excluding_tier_matching(Some("codex"), false,
+            Some("different-model"), |_| true).unwrap().id, "local-script");
+    }
+
+    #[test]
+    fn concurrent_lease_failure_cannot_shorten_auth_cooldown_and_rate_limits_persist() {
+        let store = crate::storage::SqliteStore::open_in_memory().unwrap();
+        let disc = sample_discovery();
+        let cfg = Config::default();
+        let reg = Registry::with_store(&disc, &cfg, store.clone());
+        let lease = reg.lease_guard(Some("NIM_1"), Some("nim")).unwrap();
+        reg.mark_key_degraded("NIM_1", 600);
+        lease.complete(false, Some(20));
+        assert!(reg.key_status().iter().find(|k| k.name == "NIM_1").unwrap().cooling_remaining_s > 590);
+        reg.observe_rate_headers("NIM_2", Some(10), Some(0), Some(90));
+        let restarted = Registry::with_store(&disc, &cfg, store);
+        assert!(restarted.lease_guard(None, Some("nim")).is_err());
+        assert!(restarted.key_status().iter().find(|k| k.name == "NIM_2").unwrap().cooling_remaining_s > 80);
+    }
+
+    #[test]
+    fn fallback_cost_filter_uses_requested_model_instead_of_provider_default() {
+        let mut disc = sample_discovery();
+        disc.keys.clear();
+        disc.keys.insert("openrouter".into(), vec!["CONTRACT_OR_KEY".into()]);
+        disc.keychain_slots.push(crate::types::KeychainSlotMeta {
+            slot: "CONTRACT_OR_KEY".into(), provider: "openrouter".into(), label: "fixture".into(),
+            cost_tier: "metered_paid".into(), model: Some("openai/o3".into()),
+            rpm_limit: None, base_url: None,
+        });
+        let reg = Registry::new(&disc, &Config::default());
+        assert!(reg.select_best_worker_excluding_tier_matching(None, false,
+            Some("openrouter/free"), |_| true).is_some());
+        assert!(reg.select_best_worker_excluding_tier_matching(None, false,
+            Some("openai/o3"), |_| true).is_none());
+    }
 
     #[test]
     fn worker_cooldowns_persist_reload_and_expire() {

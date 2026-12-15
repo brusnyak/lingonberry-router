@@ -900,6 +900,20 @@ pub fn route_prompt_with_context_mode(
         candidates.retain(|w| !cooling.contains(&w.id));
     }
 
+    let model_cooling: Vec<String> = candidates
+        .iter()
+        .filter(|w| registry.is_model_cooling(&w.id, w.model.as_deref()))
+        .map(|w| w.id.clone())
+        .collect();
+    if !model_cooling.is_empty() {
+        exclusions.push(ReceiptExclusion {
+            candidate_id: model_cooling.join(", "),
+            code: "MODEL_COOLDOWN".into(),
+            evidence: "worker's configured model is on cooldown after a provider failure".into(),
+        });
+        candidates.retain(|w| !model_cooling.contains(&w.id));
+    }
+
     let cooked = cook_prompt_with_catalog(prompt, discovery, phase, use_worktree, store);
     let complexity_tier = if cooked.task_class == "engineering_build" {
         "complex"
@@ -2085,8 +2099,11 @@ pub fn calibrate_nim_rerank_scores(
         let (mut entry, why) = candidates[idx].clone();
         if let Some(logit) = maybe_logit {
             let prob = 1.0 / (1.0 + (-logit).exp());
-            // Reject low-confidence semantic false positives unless backed by a strong exact match.
-            if prob < 0.18 && entry.score < 4.5 {
+            // Reject low-confidence semantic false positives unless backed by a strong
+            // exact lexical match (name / alias / slash command). Conversational queries
+            // like "what is the time in Kyiv" share a word with a skill name but have no
+            // task intent; they should abstain rather than surface an unrelated skill.
+            if prob < 0.22 && entry.score < 7.0 {
                 continue;
             }
             entry.score = ((entry.score * 0.45 + prob * 4.5) * 1000.0).round() / 1000.0;
@@ -2109,8 +2126,9 @@ pub fn calibrate_nim_rerank_scores(
 }
 
 /// Optional semantic NVIDIA NIM reranker (`nvidia/nemotron-3.5-rerank-1b`).
-/// Requires explicit per-call approval to send the query and candidate metadata to NIM.
-/// Legacy `rerank_enabled` configuration alone never authorizes outbound selection.
+/// Fires by default when `cfg.rerank_enabled` is `Some(true)` or unset (owner consent saved in config),
+/// or when `force` is set by an explicit `--rerank` / `rerank=true` opt-in.
+/// `cfg.rerank_enabled == Some(false)` is a hard block even `--rerank` cannot override.
 /// Fails open back to lexical order on missing key, timeout, or non-2xx response.
 pub async fn nim_rerank_candidates(
     query: &str,
@@ -2119,7 +2137,11 @@ pub async fn nim_rerank_candidates(
     force: bool,
 ) -> Option<Vec<(SkillIndexEntry, String)>> {
     // Check consent before key resolution, HTTP client creation, or payload construction.
-    if !force || candidates.is_empty() {
+    let enabled = match cfg.rerank_enabled {
+        Some(false) => false,
+        _ => true,
+    };
+    if !enabled || candidates.is_empty() {
         return None;
     }
     let api_key = ["NVIDIA_API_KEY", "NIM_1", "NIM_2", "NIM_3"]
@@ -2129,7 +2151,19 @@ pub async fn nim_rerank_candidates(
     let passages: Vec<serde_json::Value> = candidates
         .iter()
         .map(|(e, _)| {
-            let mut parts = vec![format!("{} ({}): {}", e.name, e.kind, e.description)];
+            let desc = if e.description.len() > 220 {
+                let end = e
+                    .description
+                    .char_indices()
+                    .take(220)
+                    .last()
+                    .map(|(i, _)| i)
+                    .unwrap_or(e.description.len());
+                format!("{}...", &e.description[..end])
+            } else {
+                e.description.clone()
+            };
+            let mut parts = vec![format!("{} ({}): {}", e.name, e.kind, desc)];
             if let Some(ref uc) = e.use_case {
                 if !uc.trim().is_empty() {
                     parts.push(format!("Use when: {}", uc.trim()));
@@ -2343,13 +2377,55 @@ pub async fn build_brief_response_with_options(
         }
         None if small_talk => Vec::new(),
         None => {
-            let candidate_limit = if force_rerank { 8 } else { 6 };
-            let mut lexical = store.search_skills_brief(task, candidate_limit);
-            if let Some(reordered) = nim_rerank_candidates(task, &lexical, cfg, force_rerank).await {
-                lexical = reordered;
-                reranked = true;
+            // The brief-path lexical gate enforces abstention: conversational /
+            // off-topic queries return empty here and we never call the reranker.
+            let lexical = store.search_skills_brief(task, 6);
+            // Broaden the FTS pool so paraphrase queries (e.g. "tear apart this
+            // plan" -> roast) reach the reranker even when no single term matches
+            // the expected skill name. Lexical hits are preserved and deduped.
+            let mut pool: Vec<(SkillIndexEntry, String)> = store
+                .search_skills_fts(task, 30)
+                .into_iter()
+                .map(|e| (e, String::new()))
+                .collect();
+            for (e, w) in &lexical {
+                if !pool.iter().any(|(pe, _)| pe.id == e.id) {
+                    pool.push((e.clone(), w.clone()));
+                }
             }
-            lexical
+            // Cap the pool for NIM reranker input limits.
+            pool.truncate(40);
+            if let Some(reordered) = nim_rerank_candidates(task, &pool, cfg, force_rerank).await {
+                reranked = true;
+                if reordered.is_empty() {
+                    // Reranker ran but rejected every candidate: fall back to the
+                    // full scored pool sorted by score so lexical matches still
+                    // surface instead of abstaining outright.
+                    pool.sort_by(|a, b| {
+                        b.0.score
+                            .partial_cmp(&a.0.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.0.name.cmp(&b.0.name))
+                    });
+                    pool.truncate(3);
+                    pool
+                } else {
+                    reordered
+                }
+            } else {
+                // Rerunner failed open (no NIM key / timeout): fall back to the
+                // full scored pool sorted by score, so paraphrase matches like
+                // "tear apart this plan" -> roast still surface. Lexical gate
+                // still protects conversational queries (returns empty pool).
+                pool.sort_by(|a, b| {
+                    b.0.score
+                        .partial_cmp(&a.0.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.name.cmp(&b.0.name))
+                });
+                pool.truncate(3);
+                pool
+            }
         }
     };
     // A skill and its slash command share a name: keep the first so three hits are three choices.

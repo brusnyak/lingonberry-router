@@ -1,4 +1,4 @@
-# Router: current state and next steps (14 Dec 2026)
+# Router: current state and next steps (15 Dec 2026)
 
 The one place for "where are we": state, what is open, what to do next. Read [VISION.md](./VISION.md)
 for why, [DELIVERY.md](./DELIVERY.md) for who does what, [../README.md](../README.md) for how to use it.
@@ -7,15 +7,58 @@ Older proposals live in [archive/](./archive/); deleted plans are in git history
 
 ## State
 
+- 15 Dec: shared worker reliability is implemented locally on `fix/router-reliability-2026-12-13`
+  (base `c69781b`, working changes). The installed app remains `f209a3b`; no public push
+  or live installation was performed. The final candidate is staged under
+  `/private/tmp/lb-final-candidate.bYTim6/Lingonberry Router.app` (ad-hoc signing).
+- Real acceptance: Google 20/20 mixed tasks passed; NIM 20/20 passed after exposing
+  the actual gate to workers. Groq stopped after two failures in each bounded matrix;
+  the final sample had two 60-second caps, with its write worktree and patch retained.
+  The aggregate provider matrix therefore remains FAIL; skipped tasks are not passes.
+- Fresh Claude + packaged skill validation passed discovery: 7/8 positives, 0/4 false
+  triggers. This measures tool discovery, not accepted dispatch or parent use.
+- Real Codex through the signed candidate completed 11 tasks (including writes and
+  fanout), then the host-load guard blocked two submissions; 7 tasks were skipped.
+  This sample is FAIL, with `load_throttled` preserved rather than bypassed.
+- Linux aarch64 with working Bubblewrap now passes the core test suite after fixing
+  file credential masking. Real-catalog release selection remains FAIL (23/28
+  validation, 10/18 holdout, 0/16 false suggestions). Keep promotion held.
+
 - The installed app is core 0.1.1 at `f209a3b`. This branch carries the in-progress reliability
   changes. External release and installation were held while acceptance checks remained open.
-- The staged arm64 candidate is
+- The earlier 14 Dec staged arm64 candidate is
   `/private/tmp/lb-reliability-stage.u4ybr0/Lingonberry Router.app`. Its build manifest records
   `f209a3b` and `dirty: true`. The bundled executable SHA-256 is
   `257225670403814749d7e903aff0db449cc8210b7b26346468c261c169156f9c`.
   `codesign --verify --deep --strict` passed. The bundle was signed ad-hoc.
 
 ## Reliability update spec
+
+### Worker-independent completion — 15 Dec scope
+
+Problem/user: coding-agent callers need the same truthful outcome and recovery contract
+for any configured CLI or OpenAI-compatible provider, without a growing set of provider
+exceptions. Existing evidence is the audit below and the silent parallel worker runs.
+The owner requested implementation and simplification, not another feature layer.
+
+Acceptance for this change:
+- Automatic fallback can use an eligible local/custom CLI as well as a keyed provider;
+  pins, model constraints, read/write capability and paid approval still apply.
+- Safe read-only stall recovery uses the same rule for every worker. Writes and held
+  work are never replayed after a stall; every caller follows the replacement result.
+- Credential failures suppress only the failing key; schema failures suppress the
+  affected worker/model. Suppression survives restart, appears in health, and clears
+  after expiry or explicit recovery; healthy sibling keys/models remain eligible.
+- A repeatable isolated acceptance runner exercises at least 20 mixed operations,
+  multiple CLI adapters and a local compatible HTTP provider, including fanout,
+  gate failure, restart/cancellation and durable records. It uses no paid services.
+- Existing safety tests pass; real-provider and fresh-client measurements are reported
+  separately from deterministic adapter tests. Real selection misses are not hidden
+  by changing holdout labels or weakening thresholds.
+
+Keep the existing registry, SQLite and dispatcher; reuse their state instead of adding
+another scheduler, model judge, embedding service or dependency. Public installation,
+push and deployment remain separate approval steps after concrete release evidence.
 
 The local CLI, FreeHand and other MCP clients need a truthful result for each submitted task.
 A write-restricted SQLite probe returned a completed fanout with zero results. Live NIM passed
@@ -89,6 +132,142 @@ selected by `LINGONBERRY_HOME`.
 | Linux arm64 Colima, `scripts/linux_smoke.sh` | Core built. Full tests remained blocked by nested Bubblewrap mount permission errors. |
 
 ## Remaining acceptance checks
+
+### Audit receipt — 15 Dec 2026 (Codex)
+
+Read-only reliability assessment against clean branch `fix/router-reliability-2026-12-13`
+at `c69781b`; no runtime code, credentials, installation or deployment changed.
+
+- Installed app manifest still records `f209a3b`, version `0.1.1`. The CLI resolves to
+  its bundled core. `GET /health` returned 200; unauthenticated `/api/snapshot` returned
+  401; authenticated snapshot and public MCP discovery responded successfully.
+- `bash scripts/check.sh` passed on native macOS: 280 Rust unit tests and 35 integration
+  tests passed (2 unit tests ignored), 12 installer tests, 11 Swift tests, Swift release
+  build, 20 web tests, web lint/build, FTS fixture 32/32 with 0/12 false suggestions,
+  and gitleaks. Log: `/private/tmp/lb-audit-check-20261215.log` (temporary).
+  The first sandboxed invocation had four Seatbelt-related failures; the native run
+  resolved those environment failures. `scripts/check.sh` is tracked as mode 100644,
+  so the documented direct invocation needs `bash` or an executable-bit correction.
+- `python3 evals/real_catalog_eval.py --release` failed on the existing real catalog:
+  validation top-three 23/28, holdout 10/18, false suggestions 0/16. Required rates
+  are 90%, 80%, and at most 10% respectively. This reran existing cases; it does not
+  replace the fresh independent holdout required below. Review accepted labels and
+  catalog drift as well as retrieval before treating every miss as a bad suggestion.
+- Real authenticated HTTP MCP `lb_run` on the installed daemon, pinned NIM Super,
+  read-only with `git rev-parse --is-inside-work-tree` as its gate, completed as
+  `done`, gate passed, output `true`, durable run `edff7180`. This is a transport and
+  worker smoke check, not evidence for complex writes or sustained parallel use.
+- The pre-smoke 24-hour SQLite window contained 211 attempts, including deliberate
+  rejection tests. Groq had 39/39 failed attempts classified `upstream_400_tool_schema`;
+  NIM included 12 stalls and 7 hard caps; OpenRouter included 8 `auth_401` failures.
+  These mixed diagnostic runs are not a production success-rate estimate. The live
+  snapshot nevertheless marked Groq and OpenRouter key slots healthy and reported
+  `dispatch_ready: true`; availability indicators need to reflect usable execution.
+- Candidate code has persistent worker-level cooldown and failover, but health still
+  needs worker/model/key-specific acceptance checks. Historical routing priors remain
+  clamped to +/-0.12 (`storage.rs::score_routing_prior`); a short worker-wide cooldown
+  alone is not proof of durable exclusion for a broken model or invalid credential.
+- `gh run list --limit 4 --json status,conclusion,headSha,name,createdAt` showed the
+  latest CI success at `3a9ca74`, not candidate `c69781b`. CI and `scripts/check.sh`
+  run the fixture selection eval, not real-catalog release or client adoption gates.
+- A separate CLI review launched inside Codex's sandbox emitted a read-only database
+  warning and produced no admitted run; it was terminated after exceeding its 120s
+  requested budget. The native daemon smoke above succeeded. Do not count this
+  sandbox-limited CLI attempt as a provider failure or a completed source review.
+
+Priority remains: reproduce silent parallel execution and complete the existing 20-run
+mixed-workload bar (at least 90% done or failed-over-to-done), verify scoped eligibility
+and honest health, pass selection/adoption release checks, then rehearse a launched
+upgrade and rollback before requesting installation. Existing offline rollback evidence
+and the green native suite do not close these live acceptance items. Tracking:
+`T-20261205-39`.
+
+### Implementation receipt — 15 Dec 2026
+
+- Shared routing now admits local/custom CLIs without fictitious API-key capacity.
+  Both completion and pre-start lease fallback preserve overload, capability, model
+  cost and write guards. The secondary selector that could resurrect an exhausted
+  worker was removed. Pins remain explicit; model cooldown may be probed by a pin.
+- Worker/model schema scopes and key cooldowns reuse the existing SQLite table.
+  Auth, ordinary failures and rate-header exhaustion persist; a concurrent failed
+  lease cannot shorten an existing cooldown. Key reset clears the durable scope.
+  Full and compact snapshots now share one health calculation and honest readiness.
+- Every writable adapter receives the actual caller gate in its prompt and receipt;
+  the router independently verifies it. This fixed the reproduced NIM newline edit
+  failure without weakening the exact-content gate. Process start is recorded as a
+  separate step for future silent-worker investigations.
+- Removed the duplicate direct-API retry, which could send one provider's model to
+  another provider. Removed the text-only maker/checker call, which could not edit
+  the worktree and therefore could not repair a failed filesystem gate. Failed gates
+  retain their work and report the actual failure instead of spending that extra call.
+- Deterministic contract matrix: 26 dispatch records across five built-in CLI adapters,
+  a custom command, unknown compatible HTTP providers, MCP fanout, gated/ungated/error
+  outcomes and one bounded API replacement. Terminal records/receipts are checked
+  through a second SQLite connection. Command: `cargo test --locked --manifest-path
+  core/Cargo.toml --test worker_contract`.
+- Real runner: `scripts/reliability_smoke.py`, stdlib only. It launches an isolated
+  daemon and synthetic Git repo, snapshots the candidate executable/hash, checks
+  exact outputs and base-applied edits independently, tests CLI submission and HTTP
+  MCP, and stops a worker after two failures. No paid approval or live-state mutation.
+  Logs: `/private/tmp/lb-live-matrix.log`, `/private/tmp/lb-live-after-gate.log`.
+- The first live matrix reproduced missing trailing newlines on NIM/Groq writes.
+  Google passed all 20 tasks. The unchanged second matrix passed all 20 NIM tasks
+  after gate feedback. Groq remained at 1/3 before its two-failure stop; its held patch
+  is under `/var/folders/nk/xbs466nx1zvfnrsj1f9cmzth0000gn/T/lb-reliability-79bobwrf/`.
+- Native macOS full check passed via `./scripts/check.sh`; executable mode fixed.
+  Final run: 325 Rust tests passed (289 unit + 36 integration), 2 ignored; 12 installer,
+  11 Swift and 20 web tests passed, with fixture evals/builds/lint/gitleaks green.
+  Final log: `/private/tmp/lb-final-all-check.log`.
+  Native ignored watchdog regression was explicitly run and passed: stalled/capped
+  writes keep their worktree and patch; active workers extend within the cap.
+  Log: `/private/tmp/lb-watchdog-native.log`.
+- Linux core gate: `ssh oracle-vm`, isolated checkout
+  `/home/ubuntu/lb-reliability.SpqKXf`, `TMPDIR` outside `/tmp`,
+  `cargo test --locked --manifest-path core/Cargo.toml`. Reproduced Bubblewrap trying
+  to mount a directory over `api.token` (`Not a directory`); fixed with a read-only
+  `/dev/null` bind for files and tmpfs for directories, including custom router homes.
+  Full suite and native credential-hiding regression passed; host services unchanged.
+  Linux final count: 287 unit + 36 integration passed, 1 ignored. The initial transfer
+  omitted the compiled-in packaged skill; it was added before the filesystem failure
+  was reproduced and fixed. Native test artifacts remain in that disposable checkout.
+- `ADOPTION_TIMEOUT=40 python3 evals/adoption_eval.py --client claude --skill --split
+  val --runs 1`: 7/8 should-trigger, 0/4 false-trigger. Negative prompts included;
+  two earlier positive probes were only a smoke test. Log:
+  `/private/tmp/lb-adoption-claude-full.log`.
+- Selection evaluator now fails separately on CLI/timeout/schema errors, including
+  negative cases; 8 evaluator regression tests pass and run in CI and the local gate.
+  Two validation-only lexical ranking experiments left top-three at 23/28; both were
+  discarded. No holdout labels, thresholds or default retrieval behavior changed.
+  Final existing release eval: 23/28 validation, 10/18 holdout, 0/16 false suggestions,
+  zero evaluation errors, FAIL. Log: `/private/tmp/lb-selection-release-final.log`.
+- `python3 scripts/reliability_smoke.py --binary <signed candidate core> --worker codex
+  --count 20 --timeout-s 60`: 11 passed, 2 host-load blocks, 7 skipped; FAIL.
+  Log: `/private/tmp/lb-live-cli.log`; immutable tested core hash:
+  `7563c8bf250de9e8225af61c40d54143f412475cbfdf19ba99f2eaa3e2275388`.
+- Final bundle rebuilt after the Linux fix, signature verified with
+  `codesign --verify --deep --strict`. Core SHA-256:
+  `4dcf268541398791f82b4489fb476e1bbcffae3a7ae69845f7d4c0f1f49d7204`.
+  Its native stdio MCP bridge passed against an isolated daemon with a read-only
+  token: health 200, unauthenticated snapshot 401, all five tools discovered and
+  authenticated compact status returned. Receipt:
+  `/var/folders/nk/xbs466nx1zvfnrsj1f9cmzth0000gn/T/lb-bundle-mcp-tkdaartx/receipt.json`.
+- Final signed bundle offline upgrade/rollback passed with isolated app/bin/state
+  directories. Verified SQLite preservation and backups, CLI links, restored old
+  binary, unchanged installed app hash and unchanged live daemon PID. Receipt:
+  `/var/folders/nk/xbs466nx1zvfnrsj1f9cmzth0000gn/T/lb-install-rehearsal-yr_ihkto/receipt.json`.
+  The first harness compared a canonical symlink target with a `/var` alias; fixing
+  that assertion completed the rehearsal without an installer change. No live
+  installation, auth change or public push was performed.
+
+Simplification decision: keep explicit routing, one durable attempt/completion path,
+worktree isolation, gates and recovery as the core. Graph/overnight/learning features
+remain optional; this work adds no new orchestration layer, dependency or model service.
+Open promotion gates are selection quality, Groq/live long-task reliability, remaining
+client adoption stages, and a real launched upgrade on the owner's installed listener.
+Public push and live installation require the owner's approval after those checks.
+Tracking remains `T-20261205-39`.
+
+### Open checks
 
 1. **Reproduce the silent worker path.** Use a clean candidate and the same public-source tasks
    through FreeHand. Compare one branch with two parallel branches. Capture lease acquisition,

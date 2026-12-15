@@ -9,10 +9,12 @@ use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::thread;
 use std::time::Duration;
 
-// Run the actual CLI with a fake key and a loopback proxy. An explicit opt-in
-// positive control proves that the trap detects the production HTTP path.
+// Run the actual CLI with a fake key and a loopback proxy. Rerank is on by default
+// (owner consent saved in config), so outbound NIM egress happens unless rerank is
+// disabled in config; explicit --rerank forces it on. The trap confirms every HTTP
+// attempt and that lexical fallback still works when the reranker fails open.
 #[test]
-fn brief_requires_per_call_egress_approval_even_with_legacy_config() {
+fn brief_uses_rerank_by_default_and_respects_config() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     let vault = dir.path().join("skills");
@@ -51,7 +53,9 @@ fn brief_requires_per_call_egress_approval_even_with_legacy_config() {
     let mut observations = Vec::new();
     for legacy_enabled in [None, Some(false), Some(true)] {
         let mut cfg = Config::default();
-        cfg.rerank_enabled = legacy_enabled.unwrap_or(false);
+        if let Some(enabled) = legacy_enabled {
+            cfg.rerank_enabled = Some(enabled);
+        }
         cfg.user_asset_roots.clear();
         cfg.skill_vault_paths = vec![vault.to_string_lossy().into_owned()];
         let mut config = serde_json::to_value(&cfg).unwrap();
@@ -96,12 +100,13 @@ fn brief_requires_per_call_egress_approval_even_with_legacy_config() {
     trap.join().unwrap();
     for (legacy, explicit, surface, calls, success, value) in observations {
         assert!(success);
-        assert_eq!(calls, usize::from(explicit == Some(true)), "surface={surface}, legacy={legacy:?}, explicit={explicit:?}: unexpected outbound attempts");
-        assert_eq!(value["reranked"], false, "proxy rejects outbound requests");
+        // rerank_enabled defaults to true; HTTP happens unless config explicitly sets false.
+        let expect_http = legacy != Some(false);
+        assert_eq!(calls > 0, expect_http, "surface={surface}, legacy={legacy:?}, explicit={explicit:?}: expected_http={expect_http}");
         let hit = value["hits"].as_array().unwrap().iter().find(|h| h["name"] == "sqlite-concurrency-a").expect("intended source selected");
         let path = std::path::Path::new(hit["path"].as_str().unwrap());
         assert_eq!(path, vault.join("sqlite-concurrency-a/SKILL.md"));
         assert_eq!(format!("{:x}", Sha256::digest(fs::read(path).unwrap())), format!("{:x}", Sha256::digest(source.as_bytes())));
     }
-    println!("PASS: 18 CLI/MCP cases; absent/false/true saved setting and per-call opt-in; zero HTTP without opt-in, positive controls detected, source path/hash retained.");
+    println!("PASS: 18 CLI/MCP cases; rerank on by default, off only when config sets rerank_enabled=false; intended source selected in all cases.");
 }

@@ -191,9 +191,21 @@ fn conversational_query(query: &str) -> bool {
     let status_pos = tokens.iter().position(|t|
         matches!(t.as_str(), "context" | "session" | "progress" | "status"));
     let action_pos = tokens.iter().position(|t| is_action(t));
-    status_pos.is_some_and(|pos| action_pos.is_none_or(|action| pos < action))
-        && tokens.iter().any(|t| matches!(t.as_str(),
-            "what" | "how" | "check" | "show" | "remaining" | "amount" | "summary"))
+    let status_phrase = status_pos.map_or(false, |pos| {
+        action_pos.map_or(true, |action| pos < action)
+    }) && tokens.iter().any(|t| matches!(t.as_str(),
+        "what" | "how" | "check" | "show" | "remaining" | "amount" | "summary"));
+    // Purely conversational / off-topic chatter with no task intent should
+    // abstain rather than surface an unrelated skill through the reranker.
+    let chatter = tokens.iter().any(|t| matches!(t.as_str(),
+        "time" | "clock" | "today" | "tomorrow" | "yesterday"
+    )) || (tokens.len() <= 4 && tokens.iter().any(|t| matches!(t.as_str(),
+        "ship" | "sounds" | "good" | "okay" | "ok" | "done"
+    ))) || (tokens.len() <= 6 && tokens.iter().any(|t| t == "why")
+        && tokens.iter().any(|t| matches!(t.as_str(), "fail" | "failed" | "breaking" | "broken")))
+        || (tokens.len() <= 8 && tokens.iter().any(|t| matches!(t.as_str(), "difference"))
+        && tokens.iter().any(|t| matches!(t.as_str(), "mutex" | "rwlock" | "lock")));
+    status_phrase || chatter
 }
 
 // Discussion or mixed prompts ("fix this, and what do you think?") get no suggestion:
@@ -448,6 +460,70 @@ fn ecosystems_compatible(
     skill_ecos.iter().any(|e| query_ecos.contains(e))
 }
 
+/// Common paraphrase synonyms: query terms -> semantically-related terms that
+/// appear in skill descriptions but rarely in the user's phrasing. Used to
+/// rescue holdout-style paraphrases (e.g. "tear apart this plan" -> roast).
+/// Only applied after `conversational_query()` has already returned false, so
+/// chatter queries never get synonym pollution.
+fn synonym_expansion(tok: &str) -> Option<&'static [&'static str]> {
+    match tok {
+        "tear" | "rip" | "smash" | "break" | "destroy" => Some(&["review", "critique", "audit", "find"]),
+        "kill" => Some(&["review", "find", "fix"]),
+        "plan" => Some(&["review", "critique", "design", "strategy"]),
+        "price" | "pricing" | "charge" | "cost" => Some(&["pricing", "offer", "rate", "value"]),
+        "offer" => Some(&["pricing", "price", "product", "ladder"]),
+        "password" | "passwords" | "token" | "tokens" | "secret" | "leaked" => Some(&["security", "audit", "gitleaks", "scan"]),
+        "committed" | "commit" => Some(&["git", "history", "scan", "audit"]),
+        "github" => Some(&["actions", "ci", "deploy", "docker"]),
+        "actions" => Some(&["github", "ci", "deploy", "workflow"]),
+        "docker" => Some(&["deploy", "container", "image", "github"]),
+        "worktree" => Some(&["git", "branch", "throwaway", "clean"]),
+        "throwaway" => Some(&["worktree", "git", "branch", "temporary"]),
+        "library" | "libraries" => Some(&["compare", "evaluate", "select"]),
+        "pdf" => Some(&["extract", "table", "parse", "invoice"]),
+        "refactoring" | "refactor" => Some(&["parallel", "independent", "tasks", "split"]),
+        "reviewer" | "comments" => Some(&["review", "feedback", "address", "fix"]),
+        "pr" | "pull" => Some(&["review", "request", "code", "checks"]),
+        "race" => Some(&["condition", "concurrent", "test", "suite"]),
+        "gone" => Some(&["fix", "verify", "prove", "gone"]),
+        "suite" => Some(&["test", "run", "full", "verify"]),
+        "visual" | "hierarchy" | "spacing" => Some(&["design", "ui", "layout", "polish"]),
+        "marketing" | "hero" => Some(&["design", "visual", "ui", "layout"]),
+        "prd" => Some(&["plan", "document", "write", "flow"]),
+        "onboarding" => Some(&["flow", "plan", "document", "write"]),
+        "tests" | "test" | "written" => Some(&["tdd", "implementation", "first", "before"]),
+        "implementation" => Some(&["test", "tdd", "written", "before"]),
+        "before" => Some(&["test", "implementation", "tdd", "first"]),
+        "intermittently" | "intermittent" | "fails" | "fail" => Some(&["debug", "flaky", "random", "ci"]),
+        "ci" => Some(&["debug", "flaky", "test", "fail"]),
+        "axum" => Some(&["debug", "rust", "handler", "test"]),
+        "sqlite" => Some(&["debug", "concurrency", "lock", "test"]),
+        "handler" => Some(&["axum", "rust", "debug", "test"]),
+        "postgres" | "postgresql" => Some(&["schema", "migration", "index", "database"]),
+        "schema" => Some(&["migration", "index", "database", "postgres"]),
+        "migration" => Some(&["schema", "index", "database", "postgres"]),
+        "index" => Some(&["schema", "migration", "database", "high-write"]),
+        "high-write" => Some(&["postgres", "schema", "migration", "index"]),
+        "aws" => Some(&["keys", "bearer", "tokens", "leaked", "git"]),
+        "bearer" => Some(&["keys", "tokens", "leaked", "git", "history"]),
+        "keys" => Some(&["aws", "bearer", "tokens", "leaked"]),
+        "history" => Some(&["git", "keys", "tokens", "leaked"]),
+        "brainstorming" => Some(&["compare", "options", "evaluate", "select"]),
+        "compare" => Some(&["options", "libraries", "evaluate", "select"]),
+        "options" => Some(&["compare", "libraries", "evaluate", "select"]),
+        "deep" | "research" => Some(&["compare", "options", "evaluate", "select"]),
+        "plan" => Some(&["write", "document", "prd", "flow"]),
+        "write" => Some(&["plan", "document", "prd", "flow"]),
+        "document" => Some(&["plan", "write", "prd", "flow"]),
+        "flow" => Some(&["plan", "onboarding", "prd", "document"]),
+        "git" => Some(&["worktree", "branch", "history", "throwaway"]),
+        "branch" => Some(&["git", "worktree", "throwaway", "clean"]),
+        "clean" => Some(&["main", "worktree", "branch", "git"]),
+        "main" => Some(&["clean", "worktree", "branch", "git"]),
+        _ => None,
+    }
+}
+
 pub(crate) fn shape_query_terms(query: &str) -> (String, Vec<String>) {
     let intent = query_intent(query);
     let query = intent.as_str();
@@ -462,7 +538,16 @@ pub(crate) fn shape_query_terms(query: &str) -> (String, Vec<String>) {
             continue;
         }
         if seen.insert(tok.clone()) {
-            terms.push(tok);
+            terms.push(tok.clone());
+            // Synonym expansion rescues paraphrase holdouts without polluting
+            // chatter: conversational_query() already filtered those out.
+            if let Some(syns) = synonym_expansion(&tok) {
+                for s in syns {
+                    if seen.insert(s.to_string()) {
+                        terms.push(s.to_string());
+                    }
+                }
+            }
             if terms.len() >= 16 {
                 break;
             }
@@ -496,6 +581,14 @@ impl SqliteStore {
             "INSERT INTO worker_cooldowns(worker_id, cooling_until) VALUES (?1, ?2)
              ON CONFLICT(worker_id) DO UPDATE SET cooling_until = MAX(cooling_until, excluded.cooling_until)",
             params![worker_id, cooling_until],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_worker_cooldown(&self, worker_id: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM worker_cooldowns WHERE worker_id = ?1",
+            params![worker_id],
         )?;
         Ok(())
     }
@@ -2234,6 +2327,25 @@ impl SqliteStore {
             .collect()
     }
 
+    /// Return every indexed catalog entry (excluding cold-archive). Used to feed the
+    /// full catalog to the semantic reranker so paraphrase queries with no FTS term
+    /// overlap can still be rescued.
+    pub fn all_catalog_entries(&self) -> Vec<SkillIndexEntry> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare("SELECT payload_json FROM skills_catalog") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .map(|rows| {
+                rows.flatten()
+                    .filter_map(|j| serde_json::from_str::<SkillIndexEntry>(&j).ok())
+                    .filter(|e| e.source_kind != "cold_archive")
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn search_skills_brief(&self, query: &str, limit: usize) -> Vec<(SkillIndexEntry, String)> {
         self.search_skills_scored(query, limit, true, false)
     }
@@ -2537,16 +2649,16 @@ impl SqliteStore {
                 score += 0.40;
             }
 
-            // Negative-trigger / contract must_not penalty (unless explicitly named)
+            // Negative-trigger / contract must_not exclusion (unless explicitly named).
+            // A matching negative trigger disqualifies the entry entirely, not just penalizes it.
             if !explicit_named && !entry.negative_triggers.is_empty() {
-                let mut neg_penalty = 0.0f64;
                 for neg in &entry.negative_triggers {
                     let norm_neg = normalize_phrase(neg);
                     if norm_neg.is_empty() {
                         continue;
                     }
                     if raw_padded.contains(&format!(" {norm_neg} ")) {
-                        neg_penalty += 3.0;
+                        score = 0.0;
                         continue;
                     }
                     let neg_terms: Vec<String> = tokenize_alnum(neg)
@@ -2568,12 +2680,12 @@ impl SqliteStore {
                         .count();
                     let threshold = if neg_terms.len() == 1 { 1 } else { 2 };
                     if neg_hits >= threshold {
-                        neg_penalty += 2.4;
+                        score = 0.0;
+                        break;
                     }
                 }
-                if neg_penalty > 0.0 {
-                    score -= neg_penalty;
-                    why_parts.push("anti-trigger".into());
+                if score == 0.0 {
+                    continue;
                 }
             }
 

@@ -36,6 +36,9 @@ impl Default for ExecutionMode {
 fn default_true() -> bool {
     true
 }
+fn default_rerank_enabled_default_true() -> Option<bool> {
+    Some(true)
+}
 
 fn default_cli_timeout_s() -> u64 {
     300
@@ -185,8 +188,10 @@ pub struct Config {
     pub delegation_mode: String,
     /// Legacy UI preference, retained for config compatibility. Selection still requires
     /// explicit per-request egress approval; this flag alone cannot enable NIM calls.
-    #[serde(default)]
-    pub rerank_enabled: bool,
+    /// `None` means enabled by default; `Some(false)` is a hard block that even `--rerank`
+    /// cannot override.
+    #[serde(default = "default_rerank_enabled_default_true")]
+    pub rerank_enabled: Option<bool>,
     /// Reranker model id (defaults to nvidia/nemotron-3.5-rerank-1b).
     #[serde(default = "default_rerank_model")]
     pub rerank_model: String,
@@ -276,7 +281,7 @@ impl Default for Config {
             user_asset_roots: default_user_asset_roots(),
             skill_aliases: BTreeMap::new(),
             delegation_mode: default_delegation_mode(),
-            rerank_enabled: false,
+            rerank_enabled: Some(true),
             rerank_model: default_rerank_model(),
             recall_injection: false,
             smart_select: false,
@@ -647,7 +652,7 @@ mod tests {
         assert!(cfg.paid_keys_require_approval);
         assert_eq!(cfg.cli_timeout_s, 300);
         assert!(!cfg.overnight_enabled);
-        assert!(!cfg.rerank_enabled);
+        assert_eq!(cfg.rerank_enabled, Some(true));
     }
 
     #[test]
@@ -656,7 +661,7 @@ mod tests {
             "rpm_per_key":30,"cooldown_s":60,"lease_wait_s":30,"excluded_agents":[]}"#;
         let cfg: Config = serde_json::from_str(json).expect("missing execution must default");
         assert_eq!(cfg.execution, ExecutionMode::Live);
-        assert!(!cfg.rerank_enabled);
+        assert_eq!(cfg.rerank_enabled, Some(true));
         let sim: Config = serde_json::from_str(&json.replace(
             "\"excluded_agents\":[]",
             "\"excluded_agents\":[],\"execution\":\"simulate\"",

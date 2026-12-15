@@ -309,16 +309,17 @@ the streak; cooldowns survive registry refresh and daemon restart via SQLite. Co
 `lb_status` snapshots omit discovered host jobs; `detail=full` retains them.
 
 
-Execution deadlines are progress-aware: `cli_timeout_s` remains the initial window;
+Execution deadlines are progress-aware: the first check uses the smaller of
+`cli_timeout_s` and `stall_timeout_s`;
 recent worker log output or `last_activity_at` extends the check by `stall_timeout_s`
 (default 120s), bounded by a 3600s total cap. Callers may set `execution_timeout_s`
 (5..3600) as a hard cap, including verification; `lb_fanout` forwards it to every
 branch. Stalled or capped runs stop as blocked with `needs_approval`, retain their
 worktree (even with no diff), and save a partial binary patch under
 `~/.lingonberry/patches/`; errors distinguish `execution_stall` from `execution_cap`.
-They are held for review rather than automatically retried. NIM starts checking
+They are held for review rather than automatically retried. Every worker starts checking
 inactivity after `min(cli_timeout_s, stall_timeout_s)`, retaining the hard cap and
-activity extensions. An unpinned read-only NIM `execution_stall` without a worktree
+activity extensions. An unpinned read-only `execution_stall` without a worktree
 or held recovery state may fail over once under the existing paid-approval policy.
 Write runs and held worktrees are never replayed on a stall. CLI and graph waits
 allow the watchdog budget and bounded cleanup. Seatbelt profile setup failures
@@ -352,3 +353,28 @@ cooldowns therefore survive daemon restarts and one-shot CLI calls.
   the backup's `previous.app` into the same scratch paths to check restoration.
 - With a freshly indexed local catalog, `python3 evals/real_catalog_eval.py --release` also
   gates on held-out paraphrases and the release false-suggestion threshold.
+
+
+### Shared worker contract (15 Dec 2026)
+
+CLI/custom and compatible API workers share bounded completion/failover. Local CLIs
+need no API-key capacity. Schema cooldowns apply to worker/model pairs; credential,
+provider and rate-limit cooldowns apply to keys and survive restart. Explicit pins
+may probe a cooled model, but cannot bypass worker-down, key, sandbox or cost guards.
+Writable workers receive the caller's actual gate; the router checks it independently.
+Failed gates retain work; text-only "repair" calls and duplicate API replay were removed.
+Full and compact status use the same health calculation. See
+[the current acceptance spec](docs/STUDIO-NEXT.md)
+for scope, evidence and remaining release gates.
+
+Checks: `./scripts/check.sh`; `cargo test --locked --manifest-path core/Cargo.toml
+--test worker_contract`; `python3 scripts/reliability_smoke.py --worker pi:nim
+--worker pi:groq --worker pi:google --count 20 --timeout-s 60` (isolated real workers;
+no paid approval). Real-catalog eval errors now fail the gate, including negatives.
+
+The live acceptance runner also accepts any configured CLI or custom worker ID via
+repeated `--worker`; `--model` is available for a single worker. It preserves temp
+state/logs, checks exact outputs and applied file contents, and stops a worker after
+two failures. Skipped tasks never count as success. The fixture matrix covers five
+built-in CLI adapters, a custom command and unknown compatible API providers; fixture
+success does not establish a real provider's availability.

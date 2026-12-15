@@ -957,7 +957,7 @@ mod tests {
 
         cfg.user_asset_roots = Vec::new(); // never read the real home
 
-        cfg.rerank_enabled = false; // never call a live reranker
+        cfg.rerank_enabled = Some(false); // never call a live reranker
         cfg.skill_vault_paths = vec![vault.to_string_lossy().into_owned()];
         let store = SqliteStore::open_in_memory().unwrap();
         let disc = test_disc();
@@ -1011,7 +1011,7 @@ mod tests {
 
         cfg.user_asset_roots = Vec::new(); // never read the real home
 
-        cfg.rerank_enabled = false; // never call a live reranker
+        cfg.rerank_enabled = Some(false); // never call a live reranker
         let disc = test_disc();
         let store = SqliteStore::open_in_memory().unwrap();
 
@@ -1054,7 +1054,7 @@ mod tests {
 
         cfg.user_asset_roots = Vec::new(); // never read the real home
 
-        cfg.rerank_enabled = false; // never call a live reranker
+        cfg.rerank_enabled = Some(false); // never call a live reranker
         let disc = test_disc();
         let store = SqliteStore::open_in_memory().unwrap();
         let home = tmp.path().join("lb-home");

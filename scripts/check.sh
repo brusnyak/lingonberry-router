@@ -4,6 +4,7 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 python3 scripts/test_install_app.py -v
+python3 -m unittest discover -s evals -p 'test_real_catalog_eval.py'
 
 cargo test --locked --manifest-path core/Cargo.toml
 cargo build --locked --manifest-path core/Cargo.toml

@@ -300,7 +300,6 @@ pub fn build_linux_bwrap_args(
     read_only: bool,
     worker_cmd: &[String],
 ) -> Vec<String> {
-    let home_s = home.to_string_lossy();
     let wt_s = worktree_path.to_string_lossy();
     let mut args: Vec<String> = vec![
         "--ro-bind".into(), "/".into(), "/".into(),
@@ -323,19 +322,22 @@ pub fn build_linux_bwrap_args(
         args.push(wt_s.to_string());
         args.push(wt_s.to_string());
     }
-    // Explicitly mask secret credential paths by mounting empty tmpfs over them if they exist
-    for sensitive in [
-        format!("{home_s}/.ssh"),
-        format!("{home_s}/.aws"),
-        format!("{home_s}/.gnupg"),
-        format!("{home_s}/.config/gh"),
-        format!("{home_s}/.lingonberry/api.token"),
-        format!("{home_s}/.lingonberry/secrets.env"),
-    ] {
-        if Path::new(&sensitive).exists() {
+    // A tmpfs mount requires a directory. Credential files need an empty file
+    // mount; using --tmpfs for api.token prevented every Linux worker starting.
+    let router = lingonberry_home();
+    let sensitive = [home.join(".ssh"), home.join(".aws"), home.join(".gnupg"),
+        home.join(".config/gh"), home.join(".lingonberry/api.token"),
+        home.join(".lingonberry/secrets.env"), home.join(".lingonberry/secrets"),
+        router.join("api.token"), router.join("secrets.env"), router.join("secrets")];
+    let mut masked = std::collections::BTreeSet::new();
+    for path in sensitive {
+        if !path.exists() || !masked.insert(path.clone()) { continue; }
+        if path.is_dir() {
             args.push("--tmpfs".into());
-            args.push(sensitive);
+        } else {
+            args.extend(["--ro-bind".into(), "/dev/null".into()]);
         }
+        args.push(path.to_string_lossy().into_owned());
     }
     args.push("--chdir".into());
     args.push(wt_s.to_string());
@@ -590,6 +592,30 @@ mod tests {
         assert!(args.contains(&"--die-with-parent".to_string()));
         assert!(args.contains(&"--unshare-pid".to_string()));
         assert!(args.contains(&"/tmp/worktree-1".to_string()));
+    }
+
+    #[test]
+    fn linux_bwrap_masks_credential_files_without_mounting_directories_over_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let work = home.join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(home.join(".lingonberry")).unwrap();
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        let token = home.join(".lingonberry/api.token");
+        fs::write(&token, "synthetic-token").unwrap();
+        fs::write(home.join(".ssh/key"), "synthetic-key").unwrap();
+        let script = format!("test ! -s '{}' && test ! -f '{}'", token.display(), home.join(".ssh/key").display());
+        let args = build_linux_bwrap_args(&home, &work, true,
+            &["/bin/sh".into(), "-c".into(), script]);
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/dev/null", token.to_str().unwrap()]));
+        assert!(args.windows(2).any(|w| w == ["--tmpfs", home.join(".ssh").to_str().unwrap()]));
+        if cfg!(target_os = "linux") && which::which("bwrap").is_ok() {
+            let result = std::process::Command::new("bwrap").args(args).output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        }
+        // Mounts must never change the owner's credential files.
+        assert_eq!(fs::read_to_string(token).unwrap(), "synthetic-token");
     }
 }
 

@@ -326,8 +326,9 @@ async fn http_cold_skill_vault_search_redaction_and_prompts_render() {
         .expect("indexed cold skill found via FTS5");
     let skill_id = first["id"].as_str().unwrap();
 
-    // A legacy enabled preference must not grant per-request HTTP egress consent.
-    state.config.lock().unwrap().rerank_enabled = true;
+    // rerank_enabled=true fires the reranker by default (owner consent saved in config);
+    // a NIM key is resolved from fnox, so rerank runs.
+    state.config.lock().unwrap().rerank_enabled = Some(true);
     // Compact HTTP brief respects 1500B cap
     let brief_resp = app
         .clone()
@@ -345,7 +346,7 @@ async fn http_cold_skill_vault_search_redaction_and_prompts_render() {
     assert!(brief_bytes.len() <= 1500, "brief exceeded 1500B: {}", brief_bytes.len());
     let brief_json: Value = serde_json::from_slice(&brief_bytes).unwrap();
     assert_eq!(brief_json["abstained"], false);
-    assert_eq!(brief_json["reranked"], false);
+    assert_eq!(brief_json["reranked"], true);
 
     // Lazy read redacts leaked secrets
     let read_body = response_json(
